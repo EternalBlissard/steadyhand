@@ -1,0 +1,16 @@
+steadyhand
+Copyright 2026 Chaitanya Garg
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party data
+----------------
+Files under data/sample/ are derived from the GRABMyo dataset, used under the
+Creative Commons Attribution 4.0 International licence (CC BY 4.0):
+
+  Pradhan, A., He, J., and Jiang, N. "Gesture Recognition and Biometrics
+  ElectroMyogram (GRABMyo)". PhysioNet. https://physionet.org/content/grabmyo/
+
+The samples were converted to the project's .emg format (channel subset,
+int16 scaling). The full dataset is not redistributed here;
+ml/fetch_grabmyo.sh downloads it from PhysioNet.

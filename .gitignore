@@ -1,0 +1,21 @@
+# build output
+build/
+*.o
+*.a
+*.ifs
+*.img
+# Lean
+lean/.lake/
+# Python
+__pycache__/
+*.pyc
+.venv/
+# data and models (fetched or generated; only data/sample/ is committed)
+data/raw/
+data/processed/
+ml/runs/
+*.pt
+# recordings
+host/sessions/
+# editor
+.vscode/
