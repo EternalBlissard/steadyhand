@@ -7,8 +7,11 @@ Status of the four planned properties:
 
 1. Force cap: `force_cap`.
 2. Bounded logical reaction: `crossing_tick` and `reachable_fresh`.
-3. No premature recovery: not started.
-4. Held-target change gating: not started.
+3. No premature recovery: step-level statement `active_only_by_streak`. The trace-level
+   statement (the streak counts consecutive valid commands since the last reset) is
+   not done.
+4. Held-target change gating: step-level statement `held_target_change`. The
+   trace-level statement about the candidate count is not done.
 
 These are statements about `step` only. They say nothing about the QNX wrapper,
 timers, the compiler, the simulator or the classifier.
@@ -204,5 +207,192 @@ theorem reachable_fresh (s : State) (h : Reachable s) : Fresh s := by
   induction h with
   | init => exact fresh_of (Or.inl rfl)
   | step s i _ ih => exact step_fresh s i ih
+
+/-! ## Property 3: no premature recovery (step level) -/
+
+theorem safe_ne_active {m : Mode} (hs : m.safe = true) (ha : m = .active) : False := by
+  subst ha; cases hs
+
+theorem tickModes_active (s : State) (h : (tickModes s).1.mode = .active) :
+    s.mode = .active := by
+  unfold tickModes at h
+  split at h <;> rename_i hm
+  · exact hm
+  · split at h
+    · cases h
+    · exact h
+  · exact h
+  · split at h
+    · split at h
+      · cases h
+      · split at h
+        · exact (safe_ne_active (backToOrigin_safe _) h).elim
+        · exact h
+    · split at h
+      · exact (safe_ne_active (backToOrigin_safe _) h).elim
+      · exact h
+
+theorem stepRejected_active (s : State) (h : (stepRejected s).1.mode = .active) :
+    s.mode = .active := by
+  unfold stepRejected at h
+  split at h <;> rename_i hm
+  · exact hm
+  · exact (safe_ne_active (backToOrigin_safe _) h).elim
+  · exact h
+  · exact h
+
+theorem stepRecoveryCommand_active (s : State) (o : Origin) (n : Nat)
+    (h : (stepRecoveryCommand s o n).1.mode = .active) : s.recoverThreshold ≤ n := by
+  unfold stepRecoveryCommand at h
+  split at h
+  · assumption
+  · cases h
+
+/-- Valid commands counted toward recovery once this command is included. -/
+def State.streakAfter (s : State) : Nat :=
+  match s.mode with
+  | .recovering => satSucc s.validStreak
+  | _ => 1
+
+theorem stepValid_active (s : State) (g : Nat) (h0 : s.mode ≠ .active)
+    (h : (stepValid s g).1.mode = .active) : s.recoverThreshold ≤ s.streakAfter := by
+  unfold stepValid at h
+  unfold State.streakAfter
+  split at h <;> rename_i hm
+  · exact absurd hm h0
+  · simp only [hm]; exact stepRecoveryCommand_active _ _ _ h
+  · simp only [hm]; exact stepRecoveryCommand_active _ _ _ h
+  · simp only [hm]; exact stepRecoveryCommand_active _ _ _ h
+
+/-- The only way into `active` from any other mode is a valid command from the
+    authorized producer that completes the required streak: `startupN` before the
+    first activation, `recoverN` afterwards. Ticks, force readings, rejected commands
+    and session replacement never grant `active`. -/
+theorem active_only_by_streak (s : State) (i : Input) (h0 : s.mode ≠ .active)
+    (h1 : (step s i).1.mode = .active) :
+    ∃ seq g c, i = .command seq g c ∧ s.validCommand seq g c = true ∧
+      s.recoverThreshold ≤ s.streakAfter := by
+  cases i with
+  | tick => exact absurd (tickModes_active s.aged h1) h0
+  | rejected => exact absurd (stepRejected_active s h1) h0
+  | force v =>
+    have h : (stepForce s v).mode = .active := h1
+    rw [stepForce_mode] at h
+    exact absurd h h0
+  | replaceSession => exact (safe_ne_active (stepReplace_safe s) h1).elim
+  | command seq g c =>
+    have h : (stepCommand s seq g c).1.mode = .active := h1
+    unfold stepCommand at h
+    split at h <;> rename_i hv
+    · have r := stepValid_active { s with lastSeq := some seq, ticksSinceValid := 0 } g h0 h
+      exact ⟨seq, g, c, rfl, hv, r⟩
+    · have h' := stepRejected_active _ h
+      rw [noteSeq_mode] at h'
+      exact absurd h' h0
+
+/-! ## Property 4: held-target change gating (step level) -/
+
+theorem toFallback_target_holding (s : State) (hh : s.holding = true) :
+    s.toFallback.1.target = s.target := by
+  unfold State.toFallback
+  rw [if_pos hh]
+  rfl
+
+theorem tickModes_target (s : State) (ha : s.mode = .active) (hh : s.holding = true) :
+    (tickModes s).1.target = s.target := by
+  unfold tickModes
+  split <;> rename_i hm
+  · split
+    · exact toFallback_target_holding s hh
+    · rfl
+  · exact absurd (ha.symm.trans hm) (by decide)
+  · exact absurd (ha.symm.trans hm) (by decide)
+  · exact absurd (ha.symm.trans hm) (by decide)
+
+theorem stepRejected_target (s : State) (ha : s.mode = .active) :
+    (stepRejected s).1.target = s.target := by
+  unfold stepRejected
+  split <;> rename_i hm
+  · rfl
+  · exact absurd (ha.symm.trans hm) (by decide)
+  · rfl
+  · rfl
+
+theorem noteSeq_target (s : State) (seq : Nat) : (s.noteSeq seq).target = s.target := by
+  unfold State.noteSeq
+  split
+  · rfl
+  · split <;> rfl
+
+theorem stepForce_target (s : State) (v : Nat) : (stepForce s v).target = s.target := by
+  unfold stepForce
+  split
+  · split <;> rfl
+  all_goals rfl
+
+theorem stepReplace_target (s : State) (ha : s.mode = .active) (hh : s.holding = true) :
+    (stepReplace s).target = s.target := by
+  unfold stepReplace
+  split <;> rename_i hm
+  · exact toFallback_target_holding s.resetSession hh
+  · exact absurd (ha.symm.trans hm) (by decide)
+  · rfl
+  · rfl
+
+theorem stepActiveCommand_target (s : State) (g : Nat) (hh : s.holding = true)
+    (ht : (stepActiveCommand s g).1.target ≠ s.target) :
+    releaseStreak ≤ s.candidateCount g ∧ (stepActiveCommand s g).1.target = g := by
+  by_cases hg : g = s.target
+  · exfalso; apply ht
+    unfold stepActiveCommand
+    rw [if_pos hg]
+    all_goals rfl
+  · by_cases hc : releaseStreak ≤ s.candidateCount g
+    · refine ⟨hc, ?_⟩
+      unfold stepActiveCommand
+      rw [if_neg hg, if_pos hh, if_pos hc]
+      all_goals rfl
+    · exfalso; apply ht
+      unfold stepActiveCommand
+      rw [if_neg hg, if_pos hh, if_neg hc]
+      all_goals rfl
+
+theorem stepValid_of_active (s : State) (g : Nat) (ha : s.mode = .active) :
+    stepValid s g = stepActiveCommand s g := by
+  unfold stepValid
+  rw [ha]
+  all_goals rfl
+
+/-- While holding in `active`, the gesture target changes only on a valid command
+    whose candidate has reached `releaseStreak` consecutive valid commands, and the
+    new target is that candidate. Ticks, force readings, rejected commands and session
+    replacement leave the held target alone. -/
+theorem held_target_change (s : State) (i : Input) (ha : s.mode = .active)
+    (hh : s.holding = true) (ht : (step s i).1.target ≠ s.target) :
+    ∃ seq g c, i = .command seq g c ∧ s.validCommand seq g c = true ∧
+      releaseStreak ≤ s.candidateCount g ∧ (step s i).1.target = g := by
+  cases i with
+  | tick => exact absurd (tickModes_target s.aged ha hh) ht
+  | rejected => exact absurd (stepRejected_target s ha) ht
+  | force v => exact absurd (stepForce_target s v) ht
+  | replaceSession => exact absurd (stepReplace_target s ha hh) ht
+  | command seq g c =>
+    have ht0 : (stepCommand s seq g c).1.target ≠ s.target := ht
+    by_cases hv : s.validCommand seq g c = true
+    · have e : stepCommand s seq g c =
+          stepActiveCommand { s with lastSeq := some seq, ticksSinceValid := 0 } g := by
+        unfold stepCommand
+        rw [if_pos hv]
+        exact stepValid_of_active _ g ha
+      rw [e] at ht0
+      have r := stepActiveCommand_target
+        { s with lastSeq := some seq, ticksSinceValid := 0 } g hh ht0
+      refine ⟨seq, g, c, rfl, hv, r.1, ?_⟩
+      show (stepCommand s seq g c).1.target = g
+      rw [e]
+      exact r.2
+    · exfalso; apply ht0
+      unfold stepCommand
+      rw [if_neg hv, stepRejected_target _ (by rw [noteSeq_mode]; exact ha), noteSeq_target]
 
 end Steadyhand
