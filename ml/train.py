@@ -15,6 +15,8 @@ from features import FEATURE_NAMES, N_FEATURES_PER_CHANNEL
 
 HIDDEN = (64, 32)
 EPOCHS = 20
+# One person's data is about 4,000 windows, so a per-participant model needs more passes.
+PER_USER_EPOCHS = 150
 BATCH = 512
 LEARNING_RATE = 1e-3
 LOG_FEATURES = ("rms", "mav", "wl")
@@ -27,6 +29,15 @@ SIX_GESTURES = {
     "pinch": 4,       # thumb and index finger opposition
     "point": 9,       # index finger extension
     "lateral": 1,     # lateral prehension (key grip)
+}
+
+# Alternative sets to compare against the planned six. GRABMyo gesture numbers.
+GESTURE_SETS = {
+    "planned six": [17, 15, 16, 4, 9, 1],
+    "lateral -> wrist extension": [17, 15, 16, 4, 9, 11],
+    "lateral -> wrist flexion": [17, 15, 16, 4, 9, 12],
+    "lateral -> supination": [17, 15, 16, 4, 9, 13],
+    "five, no lateral": [17, 15, 16, 4, 9],
 }
 
 
@@ -55,7 +66,7 @@ def preprocess(x: np.ndarray, mean: np.ndarray, std: np.ndarray) -> np.ndarray:
     return ((compress(x) - mean) / std).astype(np.float32)
 
 
-def train_mlp(x_train, y_train, n_classes: int, seed: int = 0):
+def train_mlp(x_train, y_train, n_classes: int, seed: int = 0, epochs: int = EPOCHS):
     """Train for a fixed number of epochs. No checkpoint selection, so an evaluation
     set never influences the model. Returns (model, mean, std)."""
     import torch
@@ -73,7 +84,7 @@ def train_mlp(x_train, y_train, n_classes: int, seed: int = 0):
     opt = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
     loss_fn = nn.CrossEntropyLoss()
     gen = torch.Generator().manual_seed(seed)
-    for _ in range(EPOCHS):
+    for _ in range(epochs):
         order = torch.randperm(x.shape[0], generator=gen)
         for i in range(0, x.shape[0], BATCH):
             idx = order[i : i + BATCH]

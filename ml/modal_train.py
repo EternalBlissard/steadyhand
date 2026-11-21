@@ -123,6 +123,95 @@ def train_and_report() -> dict:
     return report
 
 
+@app.function(image=image, volumes={VOL: volume}, cpu=8.0, memory=8192, timeout=3600)
+def per_user_and_gesture_sets() -> dict:
+    """Two follow-up questions, sessions 1 and 2 only:
+    A. one model per participant (train on their day 1, test on their day 2)
+    B. replacing the lateral grip, which the pooled model confuses with hand close
+    """
+    import sys
+
+    sys.path.insert(0, "/root/sh_ml")
+    import numpy as np
+    import torch
+
+    import train
+
+    torch.set_num_threads(8)
+    volume.reload()
+    data = {}
+    for s in SESSIONS:
+        for part in range(1, N_PARTICIPANTS + 1):
+            d = np.load(f"{VOL}/features/s{s}_p{part}.npz")
+            data[(s, part)] = (d["x"], d["gesture"], d["trial"])
+
+    def subset(key, gestures, trial_ok=lambda t: np.ones(len(t), dtype=bool)):
+        x, g, t = data[key]
+        m = np.isin(g, gestures) & trial_ok(t)
+        lut = {gg: i for i, gg in enumerate(gestures)}
+        return x[m], np.array([lut[v] for v in g[m]])
+
+    def pooled(gestures, tr, ev):
+        xt, yt = zip(*[subset((tr, p), gestures) for p in range(1, N_PARTICIPANTS + 1)])
+        model, mean, std = train.train_mlp(np.concatenate(xt), np.concatenate(yt), len(gestures))
+        ys, ps, cs, gs = [], [], [], []
+        for p in range(1, N_PARTICIPANTS + 1):
+            xe, ye = subset((ev, p), gestures)
+            pred, conf = train.predict(model, mean, std, xe)
+            ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
+        return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
+
+    def per_user(gestures, train_key, eval_key, train_ok=None, eval_ok=None):
+        """train_key / eval_key: functions participant -> (session, participant)."""
+        ys, ps, cs, gs = [], [], [], []
+        for p in range(1, N_PARTICIPANTS + 1):
+            xt, yt = subset(train_key(p), gestures, *([train_ok] if train_ok else []))
+            xe, ye = subset(eval_key(p), gestures, *([eval_ok] if eval_ok else []))
+            model, mean, std = train.train_mlp(xt, yt, len(gestures), seed=p,
+                                               epochs=train.PER_USER_EPOCHS)
+            pred, conf = train.predict(model, mean, std, xe)
+            ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
+        return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
+
+    report = {"note": "Sessions 1 and 2 only. Session 3 was not read.",
+              "per_user_epochs": train.PER_USER_EPOCHS, "sets": {}}
+    for name, gestures in train.GESTURE_SETS.items():
+        report["sets"][name] = {
+            "gestures": gestures,
+            "pooled_s1_to_s2": pooled(gestures, 1, 2),
+            "per_user_s1_to_s2": per_user(gestures, lambda p: (1, p), lambda p: (2, p)),
+            "per_user_s2_to_s1": per_user(gestures, lambda p: (2, p), lambda p: (1, p)),
+            "per_user_within_s1": per_user(gestures, lambda p: (1, p), lambda p: (1, p),
+                                           lambda t: t <= 5, lambda t: t >= 6),
+        }
+    os.makedirs(f"{VOL}/reports", exist_ok=True)
+    with open(f"{VOL}/reports/per_user_and_gesture_sets.json", "w") as f:
+        json.dump(report, f, indent=1)
+    volume.commit()
+    return report
+
+
+@app.local_entrypoint()
+def followup():
+    """modal run ml/modal_train.py::followup"""
+    r = per_user_and_gesture_sets.remote()
+    for name, e in r["sets"].items():
+        print(f"\n{name}  {e['gestures']}")
+        for key in ("pooled_s1_to_s2", "per_user_s1_to_s2", "per_user_s2_to_s1",
+                    "per_user_within_s1"):
+            v = e[key]
+            pa = v["participant_accuracy"]
+            print(f"  {key:20s} acc {v['accuracy']:.3f}  per person min {pa['min']:.3f} "
+                  f"p25 {pa['p25']:.3f} median {pa['median']:.3f} max {pa['max']:.3f}  "
+                  f"conf>=0.6: {v['share_above_floor']:.2f} of windows, acc there "
+                  f"{v['accuracy_above_floor']:.3f}, wrong+confident {v['wrong_and_above_floor']:.3f}")
+        print("  per-user s1->s2 recall:",
+              [round(x, 2) for x in e["per_user_s1_to_s2"]["recall_per_class"]])
+        print("  per-user s1->s2 confusion:")
+        for row in e["per_user_s1_to_s2"]["confusion"]:
+            print("   ", row)
+
+
 @app.local_entrypoint()
 def main(skip_extract: bool = False):
     if not skip_extract:
