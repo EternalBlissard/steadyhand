@@ -1,13 +1,9 @@
 /-!
 # Supervisor parameters
 
-PROVISIONAL. These values are hand-written placeholders. The plan is to generate this
-file and `common/params.h` from one source so the Lean model and the C++ twin cannot
-drift. Only `tickMs`, `deadlineTicks` and `recoverN` have agreed starting values; the
-rest are stand-ins until target measurements exist.
+GENERATED from common/params.toml by common/gen_params.py. Do not edit.
 
-All quantities are natural numbers. Confidence is Q15 (0 .. 32767). Joint angles and
-forces are fixed-point units defined by the simulator.
+PROVISIONAL values, see the source file. All quantities are natural numbers.
 -/
 
 namespace Steadyhand.Params
@@ -21,8 +17,7 @@ def deadlineTicks : Nat := 8
 /-- Consecutive valid commands needed to leave a safe mode. -/
 def recoverN : Nat := 5
 
-/-- Consecutive valid commands needed after power-on, before the supervisor has been
-    `active` for the first time. Decided 2026-11-21. -/
+/-- Consecutive valid commands needed after power-on, before the first activation. -/
 def startupN : Nat := 3
 
 /-- Consecutive valid commands for one candidate needed to change a held target. -/
@@ -37,7 +32,7 @@ def confFloor : Nat := 19661
 /-- Upper bound on any commanded force limit. -/
 def forceCap : Nat := 800
 
-/-- Commanded force limit while holding in a safe mode. Must not exceed `forceCap`. -/
+/-- Commanded force limit while holding in a safe mode. Must not exceed forceCap. -/
 def holdForce : Nat := 600
 
 /-- The hand counts as holding an object when the last force reading exceeds this. -/

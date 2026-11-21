@@ -4,3 +4,7 @@ defaultTargets = ["Steadyhand"]
 
 [[lean_lib]]
 name = "Steadyhand"
+
+[[lean_exe]]
+name = "tracegen"
+root = "TraceGen"

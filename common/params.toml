@@ -1,0 +1,78 @@
+# Supervisor parameters: the single source for the Lean model and the C++ twin.
+# Edit here, then run `python3 common/gen_params.py`. Do not edit the generated files.
+#
+# PROVISIONAL: only tickMs, deadlineTicks, recoverN and startupN are agreed values.
+# The rest are stand-ins until target measurements exist.
+#
+# All quantities are natural numbers. Confidence is Q15 (0 .. 32767). Joint angles and
+# forces are fixed-point units defined by the simulator.
+
+[[param]]
+name = "tickMs"
+value = 10
+doc = "Tick period in milliseconds. Documentation only: the model has no clock."
+
+[[param]]
+name = "deadlineTicks"
+value = 8
+doc = "A command older than this many ticks is stale. Strict: fallback when age > limit."
+
+[[param]]
+name = "recoverN"
+value = 5
+doc = "Consecutive valid commands needed to leave a safe mode."
+
+[[param]]
+name = "startupN"
+value = 3
+doc = "Consecutive valid commands needed after power-on, before the first activation."
+
+[[param]]
+name = "releaseStreak"
+value = 3
+doc = "Consecutive valid commands for one candidate needed to change a held target."
+
+[[param]]
+name = "holdTimeout"
+value = 500
+doc = "Hold episode length after which the hand relaxes. Strict: relax when ticks > limit."
+
+[[param]]
+name = "confFloor"
+value = 19661
+doc = "Minimum Q15 confidence for a valid command (about 0.6)."
+
+[[param]]
+name = "forceCap"
+value = 800
+doc = "Upper bound on any commanded force limit."
+
+[[param]]
+name = "holdForce"
+value = 600
+doc = "Commanded force limit while holding in a safe mode. Must not exceed forceCap."
+
+[[param]]
+name = "holdThreshold"
+value = 100
+doc = "The hand counts as holding an object when the last force reading exceeds this."
+
+[[param]]
+name = "nGestures"
+value = 6
+doc = "Number of gestures. Gesture 0 is rest."
+
+[[param]]
+name = "maxJointRate"
+value = 40
+doc = "Largest joint movement per tick while following commands."
+
+[[param]]
+name = "relaxJointRate"
+value = 5
+doc = "Largest joint movement per tick while relaxing."
+
+[[param]]
+name = "counterMax"
+value = 65535
+doc = "Counters saturate here instead of wrapping. Must exceed every limit above."
