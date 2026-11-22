@@ -392,15 +392,19 @@ void lossOther(bool gripping) {
     finish(sup);
 }
 
-// Commands spaced just over eight ticks apart, so their arrival slides across the deadline
-// tick. Some gaps hold eight ticks (command first, no timeout) and some nine (tick first,
-// fallback). The assertions on the order are made from the log, by tests/check_boundary.py.
+// Two command spacings around the deadline. Just under it, a command often arrives with the
+// age already at the limit and no timeout follows (command first). Well over it, the
+// deadline tick always comes first and the hand falls back. One spacing just over the
+// deadline was tried first and failed: it locked in step with the recovery streak, so the
+// hand was never ACTIVE for two commands in a row. The assertions on the order are made
+// from the log, by tests/check_boundary.py.
 void deadlineBoundary() {
     const pid_t sup = startSupervisor("deadline-boundary");
     startFixture();
     expectRun("run starts on the first fresh force reading", msg::Run::Running, 500);
-    const long period = static_cast<long>(p::deadlineTicks) * p::tickMs + 1;
-    const pid_t producer = startProducer("1:60:" + num(period), 60, {"1:20:20"});
+    const long deadlineMs = static_cast<long>(p::deadlineTicks) * p::tickMs;
+    const pid_t producer =
+        startProducer("1:10:" + num(deadlineMs + 15), 60, {"1:20:20", "1:40:" + num(deadlineMs - 5)});
     expectMode("ACTIVE after the power-on streak", kActive, 1000);
     waitpid(producer, nullptr, 0);
     const msg::StatusReply s = status();

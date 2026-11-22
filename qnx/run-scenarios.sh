@@ -1,6 +1,6 @@
 #!/bin/bash
 # Copy the first-loop programs into the running guest, run scenarios there, and bring
-# the transcript and the supervisor's ordered logs back to build/qnx/run/. The logs are
+# the transcript and the supervisor's ordered logs back to build/qnx/run/<selection>/. The logs are
 # then replayed through the Lean model (lake exe tracecheck).
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_DIR="${IMAGE_DIR:-$HOME/qnx-img}"
 WHICH="${1:-all}"
 GUEST_DIR=/data/home/root/steadyhand
-OUT="$ROOT/build/qnx/run"
+OUT="$ROOT/build/qnx/run/$WHICH"   # one directory per selection, so a single-scenario run keeps the full run
 SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
