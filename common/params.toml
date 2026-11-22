@@ -76,3 +76,13 @@ doc = "Largest joint movement per tick while relaxing."
 name = "counterMax"
 value = 65535
 doc = "Counters saturate here instead of wrapping. Must exceed every limit above."
+
+[[param]]
+name = "forceMaxAgeMs"
+value = 100
+doc = "Wrapper only, not in the model. A force sample older than this fails the run. Provisional."
+
+[[param]]
+name = "forceSensorMax"
+value = 1023
+doc = "Wrapper only, not in the model. Largest force value the sensor can report."

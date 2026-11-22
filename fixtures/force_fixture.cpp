@@ -1,0 +1,105 @@
+// Force fixture: a stand-in for the hand simulator's force sensor.
+//
+//   force_fixture [-p <period-ms>] [-f <n>] [-b <n>]
+//
+// Every period it sends one timestamped force sample and takes one complete copy of the
+// actuator snapshot from the reply. The simulated grip is deliberately crude: when the
+// commanded finger targets are mostly closed and a force limit is granted, the hand is
+// squeezing an object; otherwise it reads zero.
+//
+//   -f n   send sample number n with a timestamp one second in the future
+//   -b n   send sample number n with the previous sample number again
+//
+// Runs until killed. Reports anything inconsistent in a reply and counts it.
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+#include <unistd.h>
+
+#include "../common/messages.h"
+
+using namespace steadyhand;
+
+namespace {
+
+constexpr std::uint32_t kClosedMean = 600;  // mean finger target that counts as closed
+constexpr std::uint32_t kGripForce = 400;
+
+std::uint64_t nowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    long periodMs = 10, futureAt = -1, repeatAt = -1;
+    for (int opt; (opt = getopt(argc, argv, "p:f:b:")) != -1;) {
+        if (opt == 'p') periodMs = atol(optarg);
+        else if (opt == 'f') futureAt = atol(optarg);
+        else if (opt == 'b') repeatAt = atol(optarg);
+        else return 2;
+    }
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+
+    int coid = -1;
+    for (int i = 0; i < 100 && coid == -1; ++i) {
+        coid = name_open(msg::kSupervisorName, 0);
+        if (coid == -1) usleep(20000);
+    }
+    if (coid == -1) {
+        fprintf(stderr, "force_fixture: name_open: %s\n", strerror(errno));
+        return 1;
+    }
+
+    msg::ForceReply applied{};  // the snapshot the simulated hand is acting on
+    bool haveSnapshot = false;
+    std::uint32_t sample = 0;
+    long badReplies = 0;
+
+    for (;;) {
+        std::uint32_t value = 0;
+        if (haveSnapshot && applied.run == msg::Run::Running && applied.forceLimit > 0) {
+            std::uint32_t sum = 0;
+            for (std::uint32_t t : applied.targets) sum += t;
+            if (sum / 5 >= kClosedMean) value = kGripForce < applied.forceLimit ? kGripForce : applied.forceLimit;
+        }
+
+        msg::Force m{};
+        m.type = msg::kForce;
+        m.sampleSeq = ++sample;
+        m.timestampNs = nowNs();
+        m.value = value;
+        if (static_cast<long>(sample) == futureAt) m.timestampNs += 1000000000ull;
+        if (static_cast<long>(sample) == repeatAt) m.sampleSeq = sample - 1;
+
+        msg::ForceReply r{};
+        const long got = MsgSend(coid, &m, sizeof m, &r, sizeof r);
+        if (got == -1) {
+            if (errno != EPERM) {
+                fprintf(stderr, "force_fixture: MsgSend: %s\n", strerror(errno));
+                return 1;
+            }
+        } else {
+            // Take the snapshot only if it is whole and consistent with the last one.
+            bool ok = true;
+            if (haveSnapshot && r.runId < applied.runId) ok = false;
+            if (haveSnapshot && r.runId == applied.runId && r.generation < applied.generation) ok = false;
+            if (r.run != msg::Run::Running && r.forceLimit != 0) ok = false;
+            if (static_cast<unsigned>(r.run) > 2) ok = false;
+            if (ok) {
+                applied = r;
+                haveSnapshot = true;
+            } else if (++badReplies <= 5) {
+                printf("force_fixture: inconsistent reply ignored (run %u gen %u)\n", r.runId, r.generation);
+            }
+        }
+        usleep(static_cast<useconds_t>(periodMs) * 1000);
+    }
+}

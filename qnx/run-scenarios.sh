@@ -1,0 +1,59 @@
+#!/bin/bash
+# Copy the first-loop programs into the running guest, run scenarios there, and bring
+# the transcript and the supervisor's ordered logs back to build/qnx/run/. The logs are
+# then replayed through the Lean model (lake exe tracecheck).
+#
+#   qnx/run-scenarios.sh [all|<scenario>|list]
+#
+# Needs: `make qnx` done, guest running (qnx/run-guest.sh). Exit status is the scenario
+# runner's: 0 only if every check passed.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+IMAGE_DIR="${IMAGE_DIR:-$HOME/qnx-img}"
+WHICH="${1:-all}"
+GUEST_DIR=/data/home/root/steadyhand
+OUT="$ROOT/build/qnx/run"
+SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
+     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+
+mkdir -p "$OUT"
+rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/transcript.txt
+
+"$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
+
+{
+    echo "# steadyhand first-loop transcript"
+    echo "# date:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "# revision:  $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet || echo ' (uncommitted changes)')"
+    echo "# scenario:  $WHICH"
+    echo "# guest:     $("$ROOT/qnx/run-guest.sh" ssh uname -a)"
+    echo "# qemu:      $(qemu-system-x86_64 --version | head -1), $([ -w /dev/kvm ] && echo KVM || echo TCG), 2 vCPU, 1G"
+    echo "# compiler:  q++ -Vgcc_ntox86_64_cxx, $(. "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null && ntox86_64-gcc --version | head -1), libc++"
+    echo "# params:    $(grep -E '^(name|value)' "$ROOT/common/params.toml" | paste - - | sed -E 's/name = "([^"]+)"\s+value = ([0-9]+)/\1=\2/' | tr '\n' ' ')"
+    echo "# All times are QEMU guest times on a shared laptop, not hardware measurements."
+    echo
+} > "$OUT/transcript.txt"
+
+"$ROOT/qnx/run-guest.sh" ssh "cd $GUEST_DIR && ./scenario -b . -o logs $WHICH" 2>&1 | tee -a "$OUT/transcript.txt"
+rc=${PIPESTATUS[0]}
+
+"${SCP[@]}" "root@127.0.0.1:$GUEST_DIR/logs/*" "$OUT/" 2>/dev/null
+
+# Every input the supervisor processed on the target, replayed through the Lean model.
+echo "model check of the target logs:" | tee -a "$OUT/transcript.txt"
+for f in "$OUT"/*.trace; do
+    name="$(basename "$f" .trace)"
+    if [ ! -s "$f" ]; then
+        result="no run started, nothing to check"
+    elif result="$(cd "$ROOT/lean" && lake exe tracecheck < "$f" 2>&1)"; then
+        :
+    else
+        rc=1
+    fi
+    printf '  %-26s %s\n' "$name" "$result" | tee -a "$OUT/transcript.txt"
+done
+
+echo "transcript: $OUT/transcript.txt"
+exit "$rc"

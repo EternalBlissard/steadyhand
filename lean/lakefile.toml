@@ -8,3 +8,7 @@ name = "Steadyhand"
 [[lean_exe]]
 name = "tracegen"
 root = "TraceGen"
+
+[[lean_exe]]
+name = "tracecheck"
+root = "TraceCheck"

@@ -1,12 +1,17 @@
 # Host-side targets, plus target (QNX) checks that need the SDP and a running guest
 # (see qnx/build-image.sh and qnx/run-guest.sh).
+SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace trace-qnx test-host clean
+.PHONY: params proofs trace trace-qnx qnx scenarios test-host clean
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
+# gnu++20, not c++20: strict mode hides the POSIX and QNX declarations.
+# -Wno-array-bounds -Wno-stringop-overflow: GCC 12 reports false positives inside
+# libc++'s std::string concatenation at -O2; both are off for target builds only.
+QNX_CXXFLAGS ?= -std=gnu++20 -O2 -Wall -Wextra -Werror -Wno-array-bounds -Wno-stringop-overflow
 QNX_CXX   = . $(QNX_SDP)/qnxsdp-env.sh >/dev/null && q++ -Vgcc_ntox86_64_cxx
 GUEST_SCP = scp -P 2222 -i $(IMAGE_DIR)/guest_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
@@ -31,7 +36,7 @@ trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C+
 
 build/qnx/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h common/params.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
 
 # Same traces, same test, built for QNX and run inside the guest. The guest's report
 # must equal the host's line for line.
@@ -42,6 +47,25 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 	./build/trace_replay < build/trace.txt > build/replay-host.out
 	diff build/qnx/replay.out build/replay-host.out
 	@head -1 build/qnx/replay.out; echo "guest report identical to host report"
+
+QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/scenario
+QNX_DEPS = common/messages.h common/params.h supervisor/step.h
+
+build/qnx/supervisor: supervisor/wrapper.cpp supervisor/step.cpp $(QNX_DEPS)
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/step.cpp
+
+build/qnx/%: fixtures/%.cpp $(QNX_DEPS)
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $<
+
+qnx: $(QNX_BINS)                            ## cross-build the first-loop programs
+
+# Run the first-loop scenarios in the guest; transcript and ordered logs come back to
+# build/qnx/run/. SCENARIO=<name> runs one.
+SCENARIO ?= all
+scenarios: qnx
+	qnx/run-scenarios.sh $(SCENARIO)
 
 test-host: proofs trace                     ## everything that runs without QNX
 	python3 -m pytest tests -q
