@@ -376,6 +376,38 @@ void unauthorized() {
     finish(sup);
 }
 
+// The two producer-loss cases not covered above: killed while gripping, hung while empty.
+void lossOther(bool gripping) {
+    const pid_t sup = startSupervisor(gripping ? "kill-holding" : "hang-empty");
+    const pid_t p1 = reachActive(gripping);
+    if (gripping) {
+        printf("scenario   -- kill the producer (hand gripping)\n");
+        stopChild(p1);
+        expectMode("fallback is HOLD_SAFE when holding", kHoldSafe, 300);
+    } else {
+        printf("scenario   -- stop the producer with SIGSTOP (hand empty)\n");
+        kill(p1, SIGSTOP);
+        expectMode("fallback is RELAX_SAFE when not holding", kRelaxSafe, 300);
+    }
+    finish(sup);
+}
+
+// Commands spaced just over eight ticks apart, so their arrival slides across the deadline
+// tick. Some gaps hold eight ticks (command first, no timeout) and some nine (tick first,
+// fallback). The assertions on the order are made from the log, by tests/check_boundary.py.
+void deadlineBoundary() {
+    const pid_t sup = startSupervisor("deadline-boundary");
+    startFixture();
+    expectRun("run starts on the first fresh force reading", msg::Run::Running, 500);
+    const long period = static_cast<long>(p::deadlineTicks) * p::tickMs + 1;
+    const pid_t producer = startProducer("1:60:" + num(period), 60, {"1:20:20"});
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    waitpid(producer, nullptr, 0);
+    const msg::StatusReply s = status();
+    check(s.activations >= 1, "run completed", "activations " + num(s.activations));
+    finish(sup);
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -385,6 +417,9 @@ const Entry kScenarios[] = {
     {"no-initial-force", noInitialForce},
     {"kill-empty", killEmpty},
     {"hang-holding", hangHolding},
+    {"kill-holding", [] { lossOther(true); }},
+    {"hang-empty", [] { lossOther(false); }},
+    {"deadline-boundary", deadlineBoundary},
     {"hold-timeout", holdTimeout},
     {"force-loss-gripping", [] { forceLoss(true); }},
     {"force-loss-empty", [] { forceLoss(false); }},

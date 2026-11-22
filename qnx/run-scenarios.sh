@@ -53,6 +53,13 @@ for f in "$OUT"/*.trace; do
         rc=1
     fi
     printf '  %-26s %s\n' "$name" "$result" | tee -a "$OUT/transcript.txt"
+    # Deadline rules checked on every log; the boundary scenario must show both orders.
+    if [ -s "$f" ]; then
+        flag=""
+        [ "$name" = "deadline-boundary" ] && flag="--require-both"
+        result="$(python3 "$ROOT/tests/check_boundary.py" $flag "$f" 2>&1)" || rc=1
+        printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
+    fi
 done
 
 echo "transcript: $OUT/transcript.txt"
