@@ -1,0 +1,6 @@
+# Boot self-test for the G0 custom image: message passing and a timer pulse.
+# Output goes to the serial console, which the host captures in output/qemu.out.
+echo "---> steadyhand G0 self-test"
+hello_msg server &
+hello_msg client
+echo "---> steadyhand G0 self-test finished"

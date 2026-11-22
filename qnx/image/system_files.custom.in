@@ -1,0 +1,4 @@
+# Files added to the system partition of the custom image (/system/bin in the guest).
+# @QNX_DIR@ is replaced by build-image.sh with the absolute path of this qnx/ directory.
+bin/hello_msg=@QNX_DIR@/hello-msg/hello_msg
+bin/net_probe=@QNX_DIR@/hello-msg/net_probe
