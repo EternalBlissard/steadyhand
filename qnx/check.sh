@@ -1,0 +1,72 @@
+#!/bin/bash
+# One command for "is everything green", with a short report.
+#
+#   qnx/check.sh          host tests, then the scenarios in the QNX guest
+#   qnx/check.sh host     host tests only (no SDP or guest needed)
+#   qnx/check.sh status   branch, working tree, guest and last check result; runs nothing
+#   qnx/check.sh guest-up start the guest if it is not answering, and wait for it
+#
+# Full output goes to build/check/*.log. Exit status is 0 only if every stage passed.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+OUT="$ROOT/build/check"
+mkdir -p "$OUT"
+MODE="${1:-all}"
+
+guest_answers() { qnx/run-guest.sh ssh true >/dev/null 2>&1; }
+
+guest_up() {
+    if guest_answers; then echo "guest      up (already running)"; return 0; fi
+    qnx/run-guest.sh start >"$OUT/guest.log" 2>&1
+    for _ in $(seq 1 30); do
+        if guest_answers; then echo "guest      up (started)"; return 0; fi
+        sleep 2
+    done
+    echo "guest      DOWN: no answer over ssh after 60 s (see build/check/guest.log)"
+    return 1
+}
+
+if [ "$MODE" = status ]; then
+    echo "branch     $(git branch --show-current) @ $(git rev-parse --short HEAD), $(git status --porcelain | wc -l) uncommitted file(s)"
+    echo "remote     $(git rev-list --left-right --count '@{u}...HEAD' 2>/dev/null | awk '{print $2" ahead, "$1" behind"}' || echo 'no upstream')"
+    if guest_answers; then echo "guest      up"; else echo "guest      down"; fi
+    if [ -f "$OUT/last.txt" ]; then echo "last check $(cat "$OUT/last.txt")"; else echo "last check none recorded"; fi
+    exit 0
+fi
+
+if [ "$MODE" = guest-up ]; then guest_up; exit $?; fi
+
+rc=0
+rev="$(git rev-parse --short HEAD)$([ -n "$(git status --porcelain)" ] && echo '+changes')"
+
+if make test-host >"$OUT/host.log" 2>&1; then
+    echo "host       PASS  $(grep -Eo '[0-9]+ passed' "$OUT/host.log" | tail -1), $(grep -Eo '^[0-9]+ steps.*' "$OUT/host.log" | tail -1)"
+else
+    echo "host       FAIL  see build/check/host.log; last lines:"
+    tail -5 "$OUT/host.log" | sed 's/^/           /'
+    rc=1
+fi
+
+if [ "$MODE" != host ]; then
+    if guest_up; then
+        if make scenarios >"$OUT/target.log" 2>&1; then verdict=PASS; else verdict=FAIL; rc=1; fi
+        summary="$(grep -E '^scenario summary:' "$OUT/target.log" | tail -1)"
+        agree="$(grep -c 'agree with the Lean model' "$OUT/target.log")"
+        badlogs="$(grep -cE 'MISMATCH|[1-9][0-9]* violation' "$OUT/target.log")"
+        echo "target     $verdict  ${summary:-no summary line}"
+        echo "model      $agree log(s) agree with the Lean model, $badlogs with a mismatch or violation"
+        if [ "$verdict" = FAIL ]; then
+            grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders' "$OUT/target.log" | head -8 | sed 's/^/           /'
+            echo "           full output: build/check/target.log"
+        fi
+    else
+        rc=1
+    fi
+fi
+
+if [ $rc -eq 0 ]; then result="PASS"; else result="FAIL"; fi
+echo "$result at $rev, mode $MODE, $(date -u +%Y-%m-%dT%H:%MZ)" >"$OUT/last.txt"
+echo "check      $result at $rev"
+exit $rc

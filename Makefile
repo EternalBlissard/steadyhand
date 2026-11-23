@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace trace-qnx qnx scenarios test-host clean
+.PHONY: params proofs trace trace-qnx qnx scenarios test-host clean check check-host status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -69,6 +69,22 @@ scenarios: qnx
 
 test-host: proofs trace                     ## everything that runs without QNX
 	python3 -m pytest tests -q
+
+# Short reports for day-to-day use; full output lands in build/check/.
+check:                                      ## host tests + guest scenarios, 5-line report
+	@qnx/check.sh
+
+check-host:                                 ## host tests only, short report
+	@qnx/check.sh host
+
+status:                                     ## branch, working tree, guest, last check
+	@qnx/check.sh status
+
+guest-up:                                   ## start the guest if needed and wait for it
+	@qnx/check.sh guest-up
+
+guest-down:
+	@qnx/run-guest.sh stop && echo "guest      stopped"
 
 clean:
 	rm -rf build
