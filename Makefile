@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace trace-qnx qnx scenarios test-host clean check check-host status guest-up guest-down
+.PHONY: params proofs trace run-control trace-qnx qnx scenarios test-host clean check check-host status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -31,6 +31,14 @@ build/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
 
+build/run_control_test: tests/run_control_test.cpp supervisor/run_control.cpp supervisor/run_control.h \
+                        supervisor/step.h common/messages.h common/params.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tests/run_control_test.cpp supervisor/run_control.cpp
+
+run-control: build/run_control_test         ## host tests for the supervisor's run control
+	./build/run_control_test
+
 trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C++ twin
 	./build/trace_replay < build/trace.txt
 
@@ -51,9 +59,9 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/scenario
 QNX_DEPS = common/messages.h common/params.h supervisor/step.h
 
-build/qnx/supervisor: supervisor/wrapper.cpp supervisor/step.cpp $(QNX_DEPS)
+build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h supervisor/step.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/step.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/step.cpp
 
 build/qnx/%: fixtures/%.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
@@ -67,7 +75,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace                     ## everything that runs without QNX
+test-host: proofs trace run-control         ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.

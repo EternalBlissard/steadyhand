@@ -5,11 +5,14 @@
 // One thread, one channel, one receive loop. Inputs are handled one at a time in the
 // order MsgReceive returns them, and that order is the order of the log.
 //
-// The wrapper owns everything the state machine has no notion of:
+// Around the state machine sit the things it has no notion of:
 //   * who may send what (process identity comes from the kernel, never from the message)
-//   * the 10 ms tick, delivered as a timer pulse
 //   * the run lifecycle: no run without a fresh force reading; stale or invalid force
 //     latches Failed until the launcher asks for a restart
+// Those decisions are made in run_control.cpp, which has no QNX calls and is tested on
+// the host. This file decodes messages, asks the run control, applies what it returns
+// (calls step() when an input comes back, sends the reply) and records. It also owns the
+// 10 ms tick, delivered as a timer pulse.
 // It never changes the state machine's state except by calling step().
 //
 // Outputs:
@@ -39,6 +42,7 @@
 
 #include "../common/messages.h"
 #include "../common/params.h"
+#include "run_control.h"
 #include "step.h"
 
 using namespace steadyhand;
@@ -67,27 +71,12 @@ struct Record {
     std::uint64_t timeUs;
 };
 
-struct Session {
-    pid_t pid = -1;      // set by the launcher
-    int scoid = -1;      // bound at the first message from that pid
-};
-
 struct Supervisor {
     State state = initialState();
-    msg::Run run = msg::Run::WaitingForForce;
-    msg::FailReason failReason = msg::FailReason::None;
-    std::uint32_t runId = 0;
+    rc::Lifecycle lc;  // run status, sessions, last force sample: owned by run_control
     std::uint32_t generation = 0;
     Joints lastTargets{0, 0, 0, 0, 0};
     std::uint32_t lastForceLimit = 0;
-
-    Session producer;
-    Session forceSource;
-    pid_t launcher = -1;
-
-    bool haveForce = false;
-    std::uint32_t lastSampleSeq = 0;
-    std::uint64_t lastSampleNs = 0;
 
     std::uint32_t activations = 0;
     std::uint32_t unauthorized = 0;
@@ -144,21 +133,20 @@ Output feed(Supervisor& s, const Input& input, bool reset = false) {
     return r.output;
 }
 
-void fail(Supervisor& s, msg::FailReason reason) {
-    if (s.run != msg::Run::Running) return;
-    s.run = msg::Run::Failed;
-    s.failReason = reason;
-    say(s, "RUN %u FAILED: %s. Commands disabled until restart.", s.runId,
-        kFailNames[static_cast<int>(reason)]);
+// Identity as plain numbers for the run control. The pid and server connection id come
+// from the kernel's message info, never from the message.
+rc::RunEvent eventFrom(rc::EventKind kind, const _msg_info& info) {
+    rc::RunEvent ev;
+    ev.kind = kind;
+    ev.senderPid = static_cast<std::int32_t>(info.pid);
+    ev.senderScoid = static_cast<std::int32_t>(info.scoid);
+    ev.msgLen = static_cast<std::size_t>(info.srcmsglen);
+    return ev;
 }
 
-// Identity check. The pid and server connection id come from the kernel's message info.
-// A session is the first connection the named process uses; a second connection from
-// the same process is refused.
-bool fromSession(Session& session, const _msg_info& info) {
-    if (session.pid == -1 || info.pid != session.pid) return false;
-    if (session.scoid == -1) session.scoid = info.scoid;
-    return info.scoid == session.scoid;
+void sayFailed(const Supervisor& s) {
+    say(s, "RUN %u FAILED: %s. Commands disabled until restart.", s.lc.runId,
+        kFailNames[static_cast<int>(s.lc.failReason)]);
 }
 
 void refuse(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const char* what) {
@@ -168,98 +156,63 @@ void refuse(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const char* wha
 }
 
 void onTick(Supervisor& s) {
-    if (s.run != msg::Run::Running) return;
-    const std::uint64_t now = nowNs();
-    if (now - s.lastSampleNs > static_cast<std::uint64_t>(p::forceMaxAgeMs) * 1000000ull) {
-        fail(s, msg::FailReason::ForceStale);
-        return;
-    }
-    Input in{};
-    in.kind = InputKind::Tick;
-    feed(s, in);
+    const rc::Effects fx = rc::handle(s.lc, rc::RunEvent{}, nowNs());
+    if (fx.runFailed) sayFailed(s);
+    if (fx.input) feed(s, *fx.input);
 }
 
 void onCommand(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::Command& m) {
-    if (!fromSession(s.producer, info)) {
+    rc::RunEvent ev = eventFrom(rc::EventKind::Command, info);
+    ev.command = m;
+    const rc::Effects fx = rc::handle(s.lc, ev, nowNs());
+    if (fx.reply == rc::ReplyKind::Refused) {
         refuse(s, rcvid, info, "command");
         return;
     }
     msg::CommandReply reply{};
-    reply.runId = s.runId;
-    if (s.run != msg::Run::Running) {
+    reply.runId = s.lc.runId;
+    if (fx.reply == rc::ReplyKind::NoRun) {
         ++s.commandsNoRun;
-    } else {
-        Input in{};
-        if (static_cast<std::size_t>(info.srcmsglen) == sizeof m) {
-            in.kind = InputKind::Command;
-            in.seq = m.seq;
-            in.gesture = m.gesture;
-            in.confidence = m.confidence;
-        } else {
-            in.kind = InputKind::Rejected;  // authorized sender, unusable message
-        }
-        const Output out = feed(s, in);
+    } else if (fx.input) {
+        const Output out = feed(s, *fx.input);
         reply.reply = static_cast<std::uint16_t>(out.reply);
     }
-    reply.run = s.run;
+    reply.run = s.lc.run;
     reply.mode = static_cast<std::uint8_t>(s.state.mode);
     MsgReply(rcvid, EOK, &reply, sizeof reply);
 }
 
 void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::Force& m) {
-    if (!fromSession(s.forceSource, info)) {
+    rc::RunEvent ev = eventFrom(rc::EventKind::Force, info);
+    ev.force = m;
+    const std::uint64_t now = nowNs();
+    const rc::Effects fx = rc::handle(s.lc, ev, now);
+    if (fx.reply == rc::ReplyKind::Refused) {
         refuse(s, rcvid, info, "force sample");
         return;
     }
-    const std::uint64_t now = nowNs();
-    msg::FailReason bad = msg::FailReason::None;
-    if (static_cast<std::size_t>(info.srcmsglen) != sizeof m) {
-        bad = msg::FailReason::ForceMalformed;
-    } else if (s.haveForce && m.sampleSeq <= s.lastSampleSeq) {
-        bad = msg::FailReason::ForceOrder;
-    } else if (m.timestampNs > now) {
-        bad = msg::FailReason::ForceTimestamp;
-    } else if (now - m.timestampNs > static_cast<std::uint64_t>(p::forceMaxAgeMs) * 1000000ull) {
-        bad = msg::FailReason::ForceStale;
-    } else if (m.value > p::forceSensorMax) {
-        bad = msg::FailReason::ForceRange;
-    }
 
-    if (bad != msg::FailReason::None) {
-        // An unusable sample never refreshes validity. During a run it ends the run;
-        // before a run it simply does not start one.
-        if (s.run == msg::Run::Running) fail(s, bad);
-        else if (s.run == msg::Run::WaitingForForce)
-            say(s, "force sample ignored: %s", kFailNames[static_cast<int>(bad)]);
-    } else if (s.run != msg::Run::Failed) {
-        s.haveForce = true;
-        s.lastSampleSeq = m.sampleSeq;
-        s.lastSampleNs = m.timestampNs;
+    if (fx.runFailed) sayFailed(s);
+    if (fx.ignoredSample != msg::FailReason::None)
+        say(s, "force sample ignored: %s", kFailNames[static_cast<int>(fx.ignoredSample)]);
+    if (fx.input) {
         const auto ageUs = static_cast<std::uint32_t>((now - m.timestampNs) / 1000);
-        bool reset = false;
-        if (s.run == msg::Run::WaitingForForce) {
-            s.run = msg::Run::Running;
-            s.failReason = msg::FailReason::None;
-            ++s.runId;
+        if (fx.startRun) {
             s.generation = 0;
             s.activations = 0;
             s.maxForceAgeUs = 0;
             s.state = initialState();
-            reset = true;
-            say(s, "RUN %u started on a fresh force reading (value %u, age %u us)", s.runId,
+            say(s, "RUN %u started on a fresh force reading (value %u, age %u us)", s.lc.runId,
                 m.value, ageUs);
         }
         if (ageUs > s.maxForceAgeUs) s.maxForceAgeUs = ageUs;
-        Input in{};
-        in.kind = InputKind::Force;
-        in.force = m.value;
-        feed(s, in, reset);
+        feed(s, *fx.input, fx.startRun);
     }
 
     msg::ForceReply reply{};
-    reply.runId = s.runId;
+    reply.runId = s.lc.runId;
     reply.generation = s.generation;
-    reply.run = s.run;
+    reply.run = s.lc.run;
     const Joints& j = s.lastTargets;
     reply.targets[0] = j.thumb;
     reply.targets[1] = j.index;
@@ -267,46 +220,59 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
     reply.targets[3] = j.ring;
     reply.targets[4] = j.little;
     // The limit step() gave for the current state; zero whenever no run is active.
-    reply.forceLimit = s.run == msg::Run::Running ? s.lastForceLimit : 0;
+    reply.forceLimit = s.lc.run == msg::Run::Running ? s.lastForceLimit : 0;
     MsgReply(rcvid, EOK, &reply, sizeof reply);
 }
 
-void onAuthorize(Supervisor& s, rcvid_t rcvid, const msg::Authorize& m) {
-    if (m.role == msg::Role::Producer) {
-        s.producer = Session{m.pid, -1};
-        say(s, "producer session replaced: pid %d", static_cast<int>(m.pid));
-        if (s.run == msg::Run::Running) {
-            Input in{};
-            in.kind = InputKind::ReplaceSession;
-            feed(s, in);
-        }
-    } else if (m.role == msg::Role::ForceSource) {
-        s.forceSource = Session{m.pid, -1};
-        say(s, "force source authorized: pid %d", static_cast<int>(m.pid));
-    } else {
+void onAuthorize(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::Authorize& m) {
+    rc::RunEvent ev = eventFrom(rc::EventKind::Authorize, info);
+    ev.authorize = m;
+    const rc::Effects fx = rc::handle(s.lc, ev, nowNs());
+    if (fx.reply == rc::ReplyKind::Refused) {
+        refuse(s, rcvid, info, "launcher request");
+        return;
+    }
+    if (fx.reply == rc::ReplyKind::Invalid) {
         MsgError(rcvid, EINVAL);
         return;
+    }
+    if (m.role == msg::Role::Producer) {
+        say(s, "producer session replaced: pid %d", static_cast<int>(m.pid));
+        if (fx.input) feed(s, *fx.input);
+    } else {
+        say(s, "force source authorized: pid %d", static_cast<int>(m.pid));
     }
     MsgReply(rcvid, EOK, nullptr, 0);
 }
 
-void onRestart(Supervisor& s, rcvid_t rcvid) {
-    say(s, "restart requested: run %u ended (%s). Waiting for a fresh force reading.", s.runId,
-        kRunNames[static_cast<int>(s.run)]);
-    s.run = msg::Run::WaitingForForce;
-    s.failReason = msg::FailReason::None;
-    s.haveForce = false;
+void onRestart(Supervisor& s, rcvid_t rcvid, const _msg_info& info) {
+    const msg::Run ended = s.lc.run;
+    const rc::Effects fx = rc::handle(s.lc, eventFrom(rc::EventKind::Restart, info), nowNs());
+    if (fx.reply == rc::ReplyKind::Refused) {
+        refuse(s, rcvid, info, "launcher request");
+        return;
+    }
+    say(s, "restart requested: run %u ended (%s). Waiting for a fresh force reading.", s.lc.runId,
+        kRunNames[static_cast<int>(ended)]);
     s.state = initialState();
     s.lastTargets = s.state.joints;
     s.lastForceLimit = 0;
     MsgReply(rcvid, EOK, nullptr, 0);
 }
 
+// Status and quit: launcher only, and they change nothing in the run control.
+bool launcherMayAsk(Supervisor& s, rcvid_t rcvid, const _msg_info& info) {
+    const rc::Effects fx = rc::handle(s.lc, eventFrom(rc::EventKind::Query, info), nowNs());
+    if (fx.reply != rc::ReplyKind::Refused) return true;
+    refuse(s, rcvid, info, "launcher request");
+    return false;
+}
+
 void onStatus(const Supervisor& s, rcvid_t rcvid) {
     msg::StatusReply r{};
-    r.runId = s.runId;
-    r.run = s.run;
-    r.failReason = s.failReason;
+    r.runId = s.lc.runId;
+    r.run = s.lc.run;
+    r.failReason = s.lc.failReason;
     r.mode = static_cast<std::uint8_t>(s.state.mode);
     r.origin = static_cast<std::uint8_t>(s.state.origin);
     r.startup = s.state.startup;
@@ -387,7 +353,7 @@ int main(int argc, char** argv) {
 
     Supervisor s;
     s.startNs = nowNs();
-    s.launcher = getppid();
+    s.lc.launcher = static_cast<std::int32_t>(getppid());
     s.records.reserve(kMaxRecords);
 
     // Fixed priority, set explicitly. The channel is created with FIXED_PRIORITY so the
@@ -415,7 +381,7 @@ int main(int argc, char** argv) {
     if (timer_settime(timer, 0, &its, nullptr) == -1) die("timer_settime");
 
     say(s, "ready: channel %d, priority %d, tick %u ms, launcher pid %d", chid, kSupervisorPriority,
-        p::tickMs, static_cast<int>(s.launcher));
+        p::tickMs, static_cast<int>(s.lc.launcher));
 
     bool quit = false;
     while (!quit) {
@@ -449,21 +415,18 @@ int main(int argc, char** argv) {
             case msg::kForce:
                 onForce(s, rcvid, info, in.force);
                 break;
+            // Launcher-only requests; the run control checks the sender.
             case msg::kAuthorize:
+                onAuthorize(s, rcvid, info, in.authorize);
+                break;
             case msg::kRestart:
+                onRestart(s, rcvid, info);
+                break;
             case msg::kStatus:
+                if (launcherMayAsk(s, rcvid, info)) onStatus(s, rcvid);
+                break;
             case msg::kQuit:
-                // Launcher-only requests. The launcher is this process's parent; the
-                // kernel reports both pids, the message cannot claim either.
-                if (info.pid != s.launcher) {
-                    refuse(s, rcvid, info, "launcher request");
-                } else if (in.type == msg::kAuthorize) {
-                    onAuthorize(s, rcvid, in.authorize);
-                } else if (in.type == msg::kRestart) {
-                    onRestart(s, rcvid);
-                } else if (in.type == msg::kStatus) {
-                    onStatus(s, rcvid);
-                } else {
+                if (launcherMayAsk(s, rcvid, info)) {
                     MsgReply(rcvid, EOK, nullptr, 0);
                     quit = true;
                 }
