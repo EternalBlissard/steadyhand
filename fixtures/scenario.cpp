@@ -346,6 +346,69 @@ void forceLoss(bool gripping) {
     finish(sup);
 }
 
+// Restart while the hand still grips. The fixture's force stays high until it resets, so
+// the first sample after the restart is a gripping one carrying the old echo. It must be
+// answered "waiting"; run 2 starts only on the sample taken after the reset.
+void restartGripping() {
+    const pid_t sup = startSupervisor("restart-gripping");
+    const pid_t fixture = startFixture({"-s"});
+    expectRun("run 1 starts once the fixture echoes pending run 1", msg::Run::Running, 500);
+    msg::StatusReply s = status();
+    check(s.runId == 1 && s.forceWaiting >= 1 && s.lastWaitingEcho == 0,
+          "power-on: a sample without the echo was answered waiting first",
+          "run id " + num(s.runId) + ", " + num(s.forceWaiting) + " waiting, echo " + num(s.lastWaitingEcho));
+    const pid_t p1 = startProducer("2:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; });
+    check(took >= 0, "hand closes and force rises above the hold threshold", num(took) + " ms");
+
+    printf("scenario   -- stop the force fixture with SIGSTOP, then the producer\n");
+    kill(fixture, SIGSTOP);
+    expectRun("stale force latches FAILED", msg::Run::Failed, 400);
+    stopChild(p1);  // nothing moves the hand at the start of run 2
+
+    printf("scenario   -- force feedback returns, still gripping\n");
+    kill(fixture, SIGCONT);
+    sleepMs(200);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && s.pendingRunId == 0,
+          "returning feedback does not resume the run; no run pending while FAILED",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId) + ", pending " +
+              num(s.pendingRunId));
+
+    printf("scenario   -- explicit restart\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    s = status();  // same thread as the restart: no force sample can have been handled between
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+          "restart announces pending run 2 and waits",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
+    took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
+    check(took >= 0, "run 2 starts after the fixture resets and echoes", num(took) + " ms");
+    check(s.forceWaiting >= 1 && s.lastWaitingForce > p::holdThreshold && s.lastWaitingEcho == 1,
+          "the gripping sample with the old echo was answered waiting and did not start run 2",
+          num(s.forceWaiting) + " waiting, last value " + num(s.lastWaitingForce) + ", echo " +
+              num(s.lastWaitingEcho));
+    check(s.lastForce == 0, "run 2 starts on the reset force reading", "lastForce " + num(s.lastForce));
+    check(s.target == 0 && s.thumb == 0 && s.fingers[0] == 0 && s.fingers[1] == 0 && s.fingers[2] == 0 &&
+              s.fingers[3] == 0 && s.startup == 1,
+          "run 2 starts with all targets at rest",
+          "target " + num(s.target) + ", joints " + num(s.thumb) + " " + num(s.fingers[0]) + " " +
+              num(s.fingers[1]) + " " + num(s.fingers[2]) + " " + num(s.fingers[3]));
+
+    printf("scenario   -- a producer sends two commands, then a full streak\n");
+    const pid_t p2 = startProducer("1:2:20");
+    waitpid(p2, nullptr, 0);
+    sleepMs(50);
+    s = status();
+    check(s.run == msg::Run::Running && s.mode != kActive && s.activations == 0,
+          "two commands do not finish the power-on streak of run 2",
+          std::string(kModeNames[s.mode]) + ", activations " + num(s.activations));
+    startProducer("1:0:20");
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    finish(sup);
+}
+
 void badForce(const char* name, const char* flag, msg::FailReason reason, const char* what) {
     const pid_t sup = startSupervisor(name);
     startFixture({flag, "60"});
@@ -427,6 +490,7 @@ const Entry kScenarios[] = {
     {"hold-timeout", holdTimeout},
     {"force-loss-gripping", [] { forceLoss(true); }},
     {"force-loss-empty", [] { forceLoss(false); }},
+    {"restart-gripping", restartGripping},
     {"force-future-timestamp",
      [] { badForce("force-future-timestamp", "-f", msg::FailReason::ForceTimestamp, "future timestamp latches FAILED"); }},
     {"force-repeated-sample",

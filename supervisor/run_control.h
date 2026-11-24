@@ -4,6 +4,13 @@
 //
 // Decided here: who may send what, whether a force sample is acceptable, when a run
 // starts, fails or restarts, and which step() input (if any) an event becomes.
+//
+// Run start (reset handshake): while waiting, the next run's id is pending and the
+// wrapper announces it in every force reply. A run starts only on a valid force sample
+// whose runEcho equals the pending id, which the force source sends only after it has
+// reset its plant for that id. Valid samples with any other echo are answered "waiting":
+// they are not step() inputs, earn no freshness and start nothing. There is no timeout;
+// without an echo the supervisor stays waiting.
 // Not done here: message I/O, timers, logging, and the state machine itself. This code
 // never sees the state machine's state; it can only hand back an input for step().
 //
@@ -30,7 +37,8 @@ struct Session {
 struct Lifecycle {
     msg::Run run = msg::Run::WaitingForForce;
     msg::FailReason failReason = msg::FailReason::None;
-    std::uint32_t runId = 0;
+    std::uint32_t runId = 0;         // the current or most recent run; 0 before the first
+    std::uint32_t pendingRunId = 1;  // the run that starts on the echo; meaningful while waiting
 
     Session producer;
     Session forceSource;
@@ -75,6 +83,7 @@ struct Effects {
     // For the wrapper's log lines only.
     bool runFailed = false;                                    // this event latched Failed
     msg::FailReason ignoredSample = msg::FailReason::None;     // bad sample while waiting
+    bool waitingForEcho = false;  // valid sample while waiting, without the pending id
 };
 
 // Advances `lc` in place and returns what the wrapper must do.

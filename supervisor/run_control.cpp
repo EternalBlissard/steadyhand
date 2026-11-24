@@ -1,5 +1,4 @@
-// Run control: see run_control.h. Moved out of wrapper.cpp; the decisions and their
-// order are unchanged.
+// Run control: see run_control.h.
 #include "run_control.h"
 
 #include "../common/params.h"
@@ -84,6 +83,10 @@ void onForce(Lifecycle& lc, Effects& fx, const RunEvent& ev, std::uint64_t now) 
         // before a run it simply does not start one.
         if (lc.run == msg::Run::Running) fail(lc, fx, bad);
         else if (lc.run == msg::Run::WaitingForForce) fx.ignoredSample = bad;
+    } else if (lc.run == msg::Run::WaitingForForce && m.runEcho != lc.pendingRunId) {
+        // Taken before the source reset for the pending run (or by a source that never
+        // resets): not a model input, and it leaves no trace in the lifecycle.
+        fx.waitingForEcho = true;
     } else if (lc.run != msg::Run::Failed) {
         lc.haveForce = true;
         lc.lastSampleSeq = m.sampleSeq;
@@ -91,7 +94,7 @@ void onForce(Lifecycle& lc, Effects& fx, const RunEvent& ev, std::uint64_t now) 
         if (lc.run == msg::Run::WaitingForForce) {
             lc.run = msg::Run::Running;
             lc.failReason = msg::FailReason::None;
-            ++lc.runId;
+            lc.runId = lc.pendingRunId;
             fx.startRun = true;
         }
         Input in{};
@@ -121,6 +124,7 @@ void onRestart(Lifecycle& lc) {
     lc.run = msg::Run::WaitingForForce;
     lc.failReason = msg::FailReason::None;
     lc.haveForce = false;
+    lc.pendingRunId = lc.runId + 1;
 }
 
 }  // namespace

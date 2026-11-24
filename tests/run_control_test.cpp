@@ -55,6 +55,12 @@ RunEvent force(std::uint32_t seq, std::uint64_t timestampNs, std::uint32_t value
     return e;
 }
 
+// The same sample, sent by a source that has reset for pending run `id`.
+RunEvent echoed(RunEvent e, std::uint32_t id) {
+    e.force.runEcho = id;
+    return e;
+}
+
 RunEvent command(std::uint32_t seq, std::int32_t pid = kProducer, std::int32_t scoid = 5,
                  std::size_t len = sizeof(msg::Command)) {
     RunEvent e;
@@ -99,7 +105,7 @@ Lifecycle authorized() {
 // A run started by sample number 10, produced and received at kNow.
 Lifecycle running() {
     Lifecycle lc = authorized();
-    rc::handle(lc, force(10, kNow, 50), kNow);
+    rc::handle(lc, echoed(force(10, kNow, 50), 1), kNow);
     return lc;
 }
 
@@ -174,8 +180,9 @@ void forceValidation() {
         // check needs an earlier sample, so that reason cannot occur here.)
         if (c.expected == F::ForceOrder) continue;
         Lifecycle w = authorized();
-        fx = rc::handle(w, force(c.seq, c.timestampNs, c.value, kForceSrc, 7, c.len), now);
+        fx = rc::handle(w, echoed(force(c.seq, c.timestampNs, c.value, kForceSrc, 7, c.len), 1), now);
         expect(fx.startRun == good, name + " (waiting): start run");
+        expect(!fx.waitingForEcho, name + " (waiting): not answered as waiting for the echo");
         expect(fx.ignoredSample == c.expected, name + " (waiting): ignored reason");
         expect(!fx.runFailed, name + " (waiting): nothing to fail");
         expect(w.run == (good ? msg::Run::Running : msg::Run::WaitingForForce),
@@ -330,7 +337,7 @@ void lifecycle() {
     expect(fx.reply == ReplyKind::NoRun && !fx.input, "lifecycle: command while waiting answered no-run");
 
     // WAITING -> RUNNING on the first good sample; any sample number is a first one.
-    fx = rc::handle(lc, force(0, kNow, 50), kNow);
+    fx = rc::handle(lc, echoed(force(0, kNow, 50), 1), kNow);
     expect(fx.startRun && fx.input && fx.input->kind == InputKind::Force && fx.input->force == 50,
            "lifecycle: first good sample starts a run and is its first input");
     expect(lc.run == msg::Run::Running && lc.runId == 1 && lc.failReason == msg::FailReason::None,
@@ -380,7 +387,7 @@ void lifecycle() {
 
     // The sample-number history does not survive a restart.
     const std::uint64_t later = kNow + 60;
-    fx = rc::handle(lc, force(0, later, 70), later);
+    fx = rc::handle(lc, echoed(force(0, later, 70), 2), later);
     expect(fx.startRun && fx.input.has_value() && lc.run == msg::Run::Running && lc.runId == 2,
            "lifecycle: fresh sample after restart starts run 2");
 
@@ -390,7 +397,7 @@ void lifecycle() {
            "lifecycle: restart during a run -> WAITING");
 
     // A stale-on-tick failure, then recovery only through restart.
-    rc::handle(lc, force(5, later, 70), later);
+    rc::handle(lc, echoed(force(5, later, 70), 3), later);
     expect(lc.runId == 3, "lifecycle: run 3 started");
     fx = rc::handle(lc, tick(), later + kMaxAgeNs + 1);
     expect(fx.runFailed && lc.failReason == msg::FailReason::ForceStale, "lifecycle: run 3 fails stale on tick");
@@ -398,9 +405,116 @@ void lifecycle() {
     expect(lc.run == msg::Run::Failed && !fx.input, "lifecycle: fresh sample does not clear a stale failure");
 }
 
+// ---- reset handshake: a run starts only on a sample that echoes the pending run id ----
+
+// A valid sample answered "waiting": nothing starts, nothing is remembered.
+void expectWaiting(const Lifecycle& before, const Lifecycle& lc, const rc::Effects& fx,
+                   const std::string& name) {
+    expect(fx.reply == ReplyKind::Ok && fx.waitingForEcho, name + ": answered waiting");
+    expect(!fx.input && !fx.startRun && !fx.runFailed, name + ": no step input, no run start");
+    expect(fx.ignoredSample == msg::FailReason::None, name + ": not reported as a bad sample");
+    expect(lc.run == msg::Run::WaitingForForce && lc.runId == before.runId &&
+               lc.pendingRunId == before.pendingRunId,
+           name + ": still waiting for the same pending run");
+    expect(lc.haveForce == before.haveForce && lc.lastSampleSeq == before.lastSampleSeq &&
+               lc.lastSampleNs == before.lastSampleNs,
+           name + ": sample earns no freshness");
+}
+
+void resetHandshake() {
+    {   // first power-on: pending run 1
+        Lifecycle lc = authorized();
+        expect(lc.run == msg::Run::WaitingForForce && lc.runId == 0 && lc.pendingRunId == 1,
+               "echo: power-on waits with pending run 1");
+        Lifecycle before = lc;
+        rc::Effects fx = rc::handle(lc, force(1, kNow, 0), kNow);
+        expectWaiting(before, lc, fx, "echo: power-on sample without an echo");
+        fx = rc::handle(lc, echoed(force(2, kNow, 0), 2), kNow);
+        expectWaiting(before, lc, fx, "echo: power-on sample echoing a later run");
+        expect(rc::handle(lc, command(1), kNow).reply == ReplyKind::NoRun,
+               "echo: commands stay no-run while waiting for the echo");
+        fx = rc::handle(lc, tick(), kNow + 10 * kMaxAgeNs);
+        expect(!fx.input && !fx.runFailed && lc.run == msg::Run::WaitingForForce,
+               "echo: no timeout while waiting for the echo");
+
+        const std::uint64_t t = kNow + 10 * kMaxAgeNs;
+        fx = rc::handle(lc, echoed(force(3, t, 7), 1), t);
+        expect(fx.startRun && !fx.waitingForEcho && fx.input && fx.input->kind == InputKind::Force &&
+                   fx.input->force == 7,
+               "echo: power-on sample echoing 1 starts the run and is its first input");
+        expect(lc.run == msg::Run::Running && lc.runId == 1 && lc.haveForce && lc.lastSampleSeq == 3,
+               "echo: run 1 running, sample remembered");
+    }
+    {   // restart from a failed run: pending run 2; the old echo cannot start it
+        Lifecycle lc = running();
+        rc::handle(lc, tick(), kNow + kMaxAgeNs + 1);
+        expect(lc.run == msg::Run::Failed, "echo: run 1 failed");
+        std::uint64_t t = kNow + kMaxAgeNs + 2;
+        rc::Effects fx = rc::handle(lc, echoed(force(11, t, 400), 1), t);
+        expect(!fx.waitingForEcho && !fx.input && lc.run == msg::Run::Failed,
+               "echo: sample while failed is not a waiting answer");
+        rc::handle(lc, launcherRequest(EventKind::Restart), t);
+        expect(lc.run == msg::Run::WaitingForForce && lc.runId == 1 && lc.pendingRunId == 2,
+               "echo: restart announces pending run 2");
+
+        Lifecycle before = lc;
+        ++t;
+        fx = rc::handle(lc, echoed(force(12, t, 400), 1), t);
+        expectWaiting(before, lc, fx, "echo: gripping sample with the old echo after restart");
+        ++t;
+        fx = rc::handle(lc, force(13, t, 400), t);
+        expectWaiting(before, lc, fx, "echo: sample with echo 0 after restart");
+        ++t;
+        fx = rc::handle(lc, echoed(force(14, t, 400), 3), t);
+        expectWaiting(before, lc, fx, "echo: sample echoing a later run after restart");
+
+        // A sample that fails validation does not start a run even with the right echo.
+        fx = rc::handle(lc, echoed(force(15, t + 1, 0), 2), t);
+        expect(!fx.startRun && !fx.input && !fx.waitingForEcho &&
+                   fx.ignoredSample == msg::FailReason::ForceTimestamp &&
+                   lc.run == msg::Run::WaitingForForce && lc.runId == 1,
+               "echo: invalid sample with the right echo is ignored, no run");
+        fx = rc::handle(lc, echoed(force(15, t, p::forceSensorMax + 1), 2), t);
+        expect(!fx.startRun && fx.ignoredSample == msg::FailReason::ForceRange &&
+                   lc.run == msg::Run::WaitingForForce,
+               "echo: out-of-range sample with the right echo is ignored, no run");
+
+        ++t;
+        fx = rc::handle(lc, echoed(force(16, t, 0), 2), t);
+        expect(fx.startRun && fx.input && fx.input->force == 0 && lc.run == msg::Run::Running &&
+                   lc.runId == 2,
+               "echo: sample echoing 2 starts run 2 with its own value");
+        // Within a run the echo is not looked at.
+        ++t;
+        fx = rc::handle(lc, echoed(force(17, t, 5), 9), t);
+        expect(!fx.waitingForEcho && fx.input.has_value() && lc.run == msg::Run::Running,
+               "echo: not checked during a run");
+    }
+    {   // restart during a run, and repeated restarts while waiting
+        Lifecycle lc = running();
+        rc::handle(lc, launcherRequest(EventKind::Restart), kNow);
+        expect(lc.pendingRunId == 2, "echo: restart during a run announces pending run 2");
+        rc::handle(lc, launcherRequest(EventKind::Restart), kNow);
+        rc::handle(lc, launcherRequest(EventKind::Restart), kNow);
+        expect(lc.pendingRunId == 2 && lc.runId == 1, "echo: repeated restarts keep the same pending run");
+        const Lifecycle before = lc;
+        rc::Effects fx = rc::handle(lc, echoed(force(11, kNow, 400), 1), kNow);
+        expectWaiting(before, lc, fx, "echo: old echo after restart during a run");
+        fx = rc::handle(lc, echoed(force(12, kNow, 0), 2), kNow);
+        expect(fx.startRun && lc.runId == 2, "echo: run ids follow the pending id without gaps");
+    }
+    {   // the echo is taken only from the authorized force source
+        Lifecycle lc = authorized();
+        const rc::Effects fx = rc::handle(lc, echoed(force(1, kNow, 0, kStranger, 7), 1), kNow);
+        expect(fx.reply == ReplyKind::Refused && !fx.startRun && lc.run == msg::Run::WaitingForForce,
+               "echo: right echo from another pid refused, no run");
+    }
+}
+
 }  // namespace
 
 int main() {
+    resetHandshake();
     forceValidation();
     tickStaleness();
     sessions();

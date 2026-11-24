@@ -16,7 +16,7 @@ enum Type : std::uint16_t {
     kCommand = 0x5301,    // producer: one classified gesture
     kForce = 0x5302,      // force source: one grip-force sample
     kAuthorize = 0x5303,  // launcher: name the process allowed to act in a role
-    kRestart = 0x5304,    // launcher: end the current run; the next fresh force starts a new one
+    kRestart = 0x5304,    // launcher: end the current run and announce the next one as pending
     kStatus = 0x5305,     // launcher: read-only snapshot for tests
     kQuit = 0x5306,       // launcher: write logs and exit
 };
@@ -25,7 +25,7 @@ enum class Role : std::uint16_t { Producer = 1, ForceSource = 2 };
 
 // Run lifecycle. Kept by the supervisor's wrapper, outside the proved state machine.
 enum class Run : std::uint16_t {
-    WaitingForForce = 0,  // no run: no valid initial force reading yet
+    WaitingForForce = 0,  // no run: a run id is pending until the force source echoes it
     Running = 1,
     Failed = 2,           // latched until Restart
 };
@@ -62,11 +62,16 @@ struct Force {
     std::uint32_t sampleSeq;      // strictly increasing
     std::uint64_t timestampNs;    // CLOCK_MONOTONIC when the sample was produced
     std::uint32_t value;
-    std::uint32_t pad;
+    std::uint32_t runEcho;        // newest pending run id the source has reset for; 0 before any
 };
 
 // The actuator snapshot. The force source takes one complete copy per reply and must
 // check runId and run before using it. A reply does not prove the targets were applied.
+//
+// Reset handshake: while run == WaitingForForce the reply announces pendingRunId. The
+// source resets its plant to the rest pose for that id and sends it back as Force.runEcho
+// in every later sample. A run starts only on a valid sample carrying the pending id, so
+// its first reading was taken after the reset.
 struct ForceReply {
     std::uint32_t runId;
     std::uint32_t generation;  // inputs processed in this run; never decreases within a run
@@ -74,6 +79,7 @@ struct ForceReply {
     std::uint16_t pad;
     std::uint32_t targets[5];  // thumb, index, middle, ring, little
     std::uint32_t forceLimit;  // 0 unless run == Running
+    std::uint32_t pendingRunId;  // the run waiting for its echo; 0 unless run == WaitingForForce
 };
 
 struct Authorize {
@@ -106,6 +112,11 @@ struct StatusReply {
     std::uint32_t commandsNoRun;     // producer commands answered while no run was active
     std::uint32_t maxForceAgeUs;     // largest sample age seen at receipt in this run
     std::uint32_t receivePriority;   // priority the receive loop last ran at
+    std::uint32_t pendingRunId;      // run waiting for its echo; 0 unless WaitingForForce
+    std::uint32_t forceWaiting;      // valid samples answered "waiting" since start or the last restart
+    std::uint32_t lastWaitingForce;  // value of the newest such sample
+    std::uint32_t lastWaitingEcho;   // runEcho of the newest such sample
+    std::uint32_t fingers[4];        // index, middle, ring, little (thumb is above)
 };
 
 }  // namespace steadyhand::msg

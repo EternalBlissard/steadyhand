@@ -7,8 +7,9 @@
 //
 // Around the state machine sit the things it has no notion of:
 //   * who may send what (process identity comes from the kernel, never from the message)
-//   * the run lifecycle: no run without a fresh force reading; stale or invalid force
-//     latches Failed until the launcher asks for a restart
+//   * the run lifecycle: no run until the force source has echoed the pending run id on
+//     a fresh force reading; stale or invalid force latches Failed until the launcher
+//     asks for a restart
 // Those decisions are made in run_control.cpp, which has no QNX calls and is tested on
 // the host. This file decodes messages, asks the run control, applies what it returns
 // (calls step() when an input comes back, sends the reply) and records. It also owns the
@@ -84,6 +85,11 @@ struct Supervisor {
     std::uint32_t maxForceAgeUs = 0;
     std::uint32_t receivePriority = 0;
     std::uint64_t timerOverruns = 0;
+
+    // Valid samples answered "waiting" since start or the last restart. Status only.
+    std::uint32_t forceWaiting = 0;
+    std::uint32_t lastWaitingForce = 0;
+    std::uint32_t lastWaitingEcho = 0;
 
     std::uint64_t startNs = 0;
     std::vector<Record> records;
@@ -195,6 +201,16 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
     if (fx.runFailed) sayFailed(s);
     if (fx.ignoredSample != msg::FailReason::None)
         say(s, "force sample ignored: %s", kFailNames[static_cast<int>(fx.ignoredSample)]);
+    if (fx.waitingForEcho) {
+        // Not a model input: no step, no log record. Said once per pending run, so a
+        // source that never echoes cannot flood the output.
+        if (s.forceWaiting == 0)
+            say(s, "force sample answered waiting, pending run %u (value %u, echo %u)",
+                s.lc.pendingRunId, m.value, m.runEcho);
+        ++s.forceWaiting;
+        s.lastWaitingForce = m.value;
+        s.lastWaitingEcho = m.runEcho;
+    }
     if (fx.input) {
         const auto ageUs = static_cast<std::uint32_t>((now - m.timestampNs) / 1000);
         if (fx.startRun) {
@@ -202,8 +218,8 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
             s.activations = 0;
             s.maxForceAgeUs = 0;
             s.state = initialState();
-            say(s, "RUN %u started on a fresh force reading (value %u, age %u us)", s.lc.runId,
-                m.value, ageUs);
+            say(s, "RUN %u started on a fresh force reading echoing it (value %u, age %u us)",
+                s.lc.runId, m.value, ageUs);
         }
         if (ageUs > s.maxForceAgeUs) s.maxForceAgeUs = ageUs;
         feed(s, *fx.input, fx.startRun);
@@ -221,6 +237,7 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
     reply.targets[4] = j.little;
     // The limit step() gave for the current state; zero whenever no run is active.
     reply.forceLimit = s.lc.run == msg::Run::Running ? s.lastForceLimit : 0;
+    reply.pendingRunId = s.lc.run == msg::Run::WaitingForForce ? s.lc.pendingRunId : 0;
     MsgReply(rcvid, EOK, &reply, sizeof reply);
 }
 
@@ -252,8 +269,11 @@ void onRestart(Supervisor& s, rcvid_t rcvid, const _msg_info& info) {
         refuse(s, rcvid, info, "launcher request");
         return;
     }
-    say(s, "restart requested: run %u ended (%s). Waiting for a fresh force reading.", s.lc.runId,
-        kRunNames[static_cast<int>(ended)]);
+    say(s, "restart requested: run %u ended (%s). Pending run %u waits for its echo.", s.lc.runId,
+        kRunNames[static_cast<int>(ended)], s.lc.pendingRunId);
+    s.forceWaiting = 0;
+    s.lastWaitingForce = 0;
+    s.lastWaitingEcho = 0;
     s.state = initialState();
     s.lastTargets = s.state.joints;
     s.lastForceLimit = 0;
@@ -287,6 +307,14 @@ void onStatus(const Supervisor& s, rcvid_t rcvid) {
     r.commandsNoRun = s.commandsNoRun;
     r.maxForceAgeUs = s.maxForceAgeUs;
     r.receivePriority = s.receivePriority;
+    r.pendingRunId = s.lc.run == msg::Run::WaitingForForce ? s.lc.pendingRunId : 0;
+    r.forceWaiting = s.forceWaiting;
+    r.lastWaitingForce = s.lastWaitingForce;
+    r.lastWaitingEcho = s.lastWaitingEcho;
+    r.fingers[0] = s.state.joints.index;
+    r.fingers[1] = s.state.joints.middle;
+    r.fingers[2] = s.state.joints.ring;
+    r.fingers[3] = s.state.joints.little;
     MsgReply(rcvid, EOK, &r, sizeof r);
 }
 
