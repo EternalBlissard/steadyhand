@@ -2,7 +2,8 @@
 # Copy the first-loop programs into the running guest, run scenarios there, and bring
 # the transcript, the supervisor's ordered logs and the fixtures' own records of what they sent
 # back to build/qnx/run/<selection>/. The logs are then replayed through the Lean model
-# (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py).
+# (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py);
+# tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
 #
@@ -84,6 +85,18 @@ for f in "$OUT"/*.trace; do
     # What each fixture says it sent, against what the supervisor logged.
     result="$(python3 "$ROOT/tests/check_senders.py" "$OUT" "$name" 2>&1)" || rc=1
     printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
+done
+
+# Tick timing from the supervisor's own stamps: under the event-request flood no two ticks may
+# be further apart than twice tickMs. kill-empty has no flood and no limit; it is the comparison.
+TICK_MS="$(grep -A1 '^name = "tickMs"' "$ROOT/common/params.toml" | sed -n 's/^value = //p')"
+echo "tick spacing (guest times):" | tee -a "$OUT/transcript.txt"
+for pair in "events-flood --max-ms $((2 * TICK_MS))" "kill-empty"; do
+    set -- $pair
+    name="$1"; shift
+    [ -f "$OUT/$name.trace" ] || continue
+    result="$(python3 "$ROOT/tests/check_ticks.py" "$@" "$OUT" "$name" 2>&1)" || rc=1
+    printf '  %-26s %s\n' "$name" "$result" | tee -a "$OUT/transcript.txt"
 done
 
 # The comparison has to notice a missing log line. Take a copy of one scenario's files, check

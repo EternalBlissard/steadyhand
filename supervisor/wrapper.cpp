@@ -1,6 +1,6 @@
 // Supervisor process: the QNX wrapper around the pure state machine in step.cpp.
 //
-//   supervisor [-o <output-prefix> [-n <records>]]
+//   supervisor [-o <output-prefix> [-n <records>]] [-e <entries>]
 //
 // With -o the run is an audit run: every step() input is kept in the step log, up to
 // <records> (default and upper limit kMaxRecords), and written at exit. Without -o it is a
@@ -8,6 +8,14 @@
 //
 // One thread, one channel, one receive loop. Inputs are handled one at a time in the
 // order MsgReceive returns them, and that order is the order of the log.
+//
+// Events (what the stdout lines say, as fixed-size entries) also go into a private ring of
+// <entries> entries (default and upper limit EventRing::kMaxCapacity). The launcher reads
+// them in batches with kEvents: answered at once from what is held, at most
+// kEventBatchMax entries per request and kEventReadsPerTick ring reads per tick, further
+// requests in that tick answered "throttled" without touching the ring. The request never
+// reaches step() and changes nothing in the run control, so it is also answered while
+// FAILED. The ring never feeds back into any decision.
 //
 // Around the state machine sit the things it has no notion of:
 //   * who may send what (process identity comes from the kernel, never from the message)
@@ -50,6 +58,7 @@
 
 #include "../common/messages.h"
 #include "../common/params.h"
+#include "event_ring.h"
 #include "run_control.h"
 #include "step.h"
 
@@ -61,6 +70,8 @@ namespace {
 constexpr int kSupervisorPriority = 40;
 constexpr int kTickPulse = _PULSE_CODE_MINAVAIL + 1;
 constexpr std::size_t kMaxRecords = 400000;
+// Event requests that read the ring between two ticks; the rest are answered "throttled".
+constexpr std::uint32_t kEventReadsPerTick = 4;
 
 const char* const kModeNames[] = {"ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING"};
 const char* const kEventNames[] = {"enteredHold",     "enteredRelax",   "holdTimeout",
@@ -81,6 +92,8 @@ struct Record {
 };
 
 struct Supervisor {
+    explicit Supervisor(std::size_t ringEntries) : events(ringEntries) {}
+
     State state = initialState();
     rc::Lifecycle lc;  // run status, sessions, last force sample: owned by run_control
     std::uint32_t generation = 0;
@@ -98,6 +111,12 @@ struct Supervisor {
     std::uint32_t forceWaiting = 0;
     std::uint32_t lastWaitingForce = 0;
     std::uint32_t lastWaitingEcho = 0;
+
+    // Event ring and its reader limits. Written by note(), read only by onEvents().
+    EventRing events;
+    std::uint32_t ticks = 0;              // timer pulses handled since start
+    std::uint32_t eventReadsThisTick = 0;
+    std::uint32_t eventsThrottled = 0;
 
     std::uint64_t startNs = 0;
     // Step log. capacity 0: demo run, nothing is recorded. Nothing outside the logging
@@ -126,6 +145,11 @@ void say(const Supervisor& s, const char* fmt, ...) {
     printf("supervisor %6" PRIu64 ".%03" PRIu64 " ms  %s\n", us / 1000, us % 1000, text);
 }
 
+// One entry in the event ring, stamped with the current run id and tick count.
+void note(Supervisor& s, msg::EventKind kind, std::uint16_t code, std::uint32_t a = 0, std::uint32_t b = 0) {
+    s.events.push(kind, code, a, b, s.lc.runId, s.ticks);
+}
+
 // The only place the state machine advances.
 Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSeq = -1) {
     const Mode before = s.state.mode;
@@ -143,6 +167,9 @@ Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSe
 
     if (r.output.event == Event::Recovered) ++s.activations;
     if (r.output.event != Event::None || before != r.state.mode) {
+        // Event::None is -1, so a mode change without an event has code 0xFFFF.
+        note(s, msg::EventKind::Step, static_cast<std::uint16_t>(r.output.event),
+             static_cast<std::uint32_t>(before), static_cast<std::uint32_t>(r.state.mode));
         say(s, "%-10s -> %-10s event=%s", kModeNames[static_cast<int>(before)],
             kModeNames[static_cast<int>(r.state.mode)],
             r.output.event == Event::None ? "-" : kEventNames[static_cast<int>(r.output.event)]);
@@ -161,18 +188,22 @@ rc::RunEvent eventFrom(rc::EventKind kind, const _msg_info& info) {
     return ev;
 }
 
-void sayFailed(const Supervisor& s) {
+void sayFailed(Supervisor& s) {
+    note(s, msg::EventKind::RunFailed, static_cast<std::uint16_t>(s.lc.failReason));
     say(s, "RUN %u FAILED: %s. Commands disabled until restart.", s.lc.runId,
         kFailNames[static_cast<int>(s.lc.failReason)]);
 }
 
-void refuse(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const char* what) {
+void refuse(Supervisor& s, rcvid_t rcvid, const _msg_info& info, std::uint16_t type, const char* what) {
     ++s.unauthorized;
+    note(s, msg::EventKind::Refused, type, static_cast<std::uint32_t>(info.pid));
     say(s, "REFUSED %s from pid %d: not the authorized sender", what, static_cast<int>(info.pid));
     MsgError(rcvid, EPERM);
 }
 
 void onTick(Supervisor& s) {
+    ++s.ticks;
+    s.eventReadsThisTick = 0;
     const rc::Effects fx = rc::handle(s.lc, rc::RunEvent{}, nowNs());
     if (fx.runFailed) sayFailed(s);
     if (fx.input) feed(s, *fx.input);
@@ -183,7 +214,7 @@ void onCommand(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::C
     ev.command = m;
     const rc::Effects fx = rc::handle(s.lc, ev, nowNs());
     if (fx.reply == rc::ReplyKind::Refused) {
-        refuse(s, rcvid, info, "command");
+        refuse(s, rcvid, info, msg::kCommand, "command");
         return;
     }
     msg::CommandReply reply{};
@@ -205,7 +236,7 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
     const std::uint64_t now = nowNs();
     const rc::Effects fx = rc::handle(s.lc, ev, now);
     if (fx.reply == rc::ReplyKind::Refused) {
-        refuse(s, rcvid, info, "force sample");
+        refuse(s, rcvid, info, msg::kForce, "force sample");
         return;
     }
 
@@ -229,6 +260,8 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
             s.activations = 0;
             s.maxForceAgeUs = 0;
             s.state = initialState();
+            s.events.startRun();
+            note(s, msg::EventKind::RunStarted, 0, m.value);
             say(s, "RUN %u started on a fresh force reading echoing it (value %u, age %u us)",
                 s.lc.runId, m.value, ageUs);
         }
@@ -257,7 +290,7 @@ void onAuthorize(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg:
     ev.authorize = m;
     const rc::Effects fx = rc::handle(s.lc, ev, nowNs());
     if (fx.reply == rc::ReplyKind::Refused) {
-        refuse(s, rcvid, info, "launcher request");
+        refuse(s, rcvid, info, msg::kAuthorize, "launcher request");
         return;
     }
     if (fx.reply == rc::ReplyKind::Invalid) {
@@ -277,9 +310,10 @@ void onRestart(Supervisor& s, rcvid_t rcvid, const _msg_info& info) {
     const msg::Run ended = s.lc.run;
     const rc::Effects fx = rc::handle(s.lc, eventFrom(rc::EventKind::Restart, info), nowNs());
     if (fx.reply == rc::ReplyKind::Refused) {
-        refuse(s, rcvid, info, "launcher request");
+        refuse(s, rcvid, info, msg::kRestart, "launcher request");
         return;
     }
+    note(s, msg::EventKind::RestartRequested, static_cast<std::uint16_t>(ended), s.lc.pendingRunId);
     say(s, "restart requested: run %u ended (%s). Pending run %u waits for its echo.", s.lc.runId,
         kRunNames[static_cast<int>(ended)], s.lc.pendingRunId);
     s.forceWaiting = 0;
@@ -291,12 +325,36 @@ void onRestart(Supervisor& s, rcvid_t rcvid, const _msg_info& info) {
     MsgReply(rcvid, EOK, nullptr, 0);
 }
 
-// Status and quit: launcher only, and they change nothing in the run control.
-bool launcherMayAsk(Supervisor& s, rcvid_t rcvid, const _msg_info& info) {
+// Status, events and quit: launcher only, and they change nothing in the run control.
+bool launcherMayAsk(Supervisor& s, rcvid_t rcvid, const _msg_info& info, std::uint16_t type) {
     const rc::Effects fx = rc::handle(s.lc, eventFrom(rc::EventKind::Query, info), nowNs());
     if (fx.reply != rc::ReplyKind::Refused) return true;
-    refuse(s, rcvid, info, "launcher request");
+    refuse(s, rcvid, info, type, "launcher request");
     return false;
+}
+
+// One batch from the ring, answered at once. Work per request: a binary search and at
+// most kEventBatchMax copies; beyond kEventReadsPerTick requests since the last tick, not
+// even that.
+void onEvents(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::EventsRequest& m) {
+    if (static_cast<std::size_t>(info.srcmsglen) != sizeof(msg::EventsRequest)) {
+        MsgError(rcvid, EINVAL);
+        return;
+    }
+    msg::EventsReply r{};
+    r.runId = s.lc.runId;
+    r.run = s.lc.run;
+    if (s.eventReadsThisTick >= kEventReadsPerTick) {
+        ++s.eventsThrottled;
+        r.flags = msg::kEventsThrottled;
+        r.oldest = s.events.oldest();
+        r.latest = s.events.latest();
+        r.next = m.from;
+    } else {
+        ++s.eventReadsThisTick;
+        s.events.read(m.from, r);
+    }
+    MsgReply(rcvid, EOK, &r, offsetof(msg::EventsReply, events) + r.count * sizeof(msg::EventEntry));
 }
 
 void onStatus(const Supervisor& s, rcvid_t rcvid) {
@@ -375,6 +433,19 @@ bool writeLogs(const Supervisor& s, const std::string& prefix) {
     exit(EXIT_FAILURE);
 }
 
+// A whole decimal number within [lo, hi], or a message on stderr.
+bool countOption(char opt, const char* text, std::size_t lo, std::size_t hi, std::size_t& out) {
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long n = strtoull(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || text[0] == '-' || n < lo || n > hi) {
+        fprintf(stderr, "supervisor: -%c must be between %zu and %zu\n", opt, lo, hi);
+        return false;
+    }
+    out = static_cast<std::size_t>(n);
+    return true;
+}
+
 union Incoming {
     std::uint16_t type;
     _pulse pulse;
@@ -382,6 +453,7 @@ union Incoming {
     msg::Force force;
     msg::Authorize authorize;
     msg::Simple simple;
+    msg::EventsRequest events;
     char raw[128];
 };
 
@@ -391,27 +463,23 @@ int main(int argc, char** argv) {
     std::string prefix;
     bool audit = false;
     std::size_t capacity = kMaxRecords;
-    for (int opt; (opt = getopt(argc, argv, "o:n:")) != -1;) {
+    std::size_t ringEntries = EventRing::kMaxCapacity;
+    for (int opt; (opt = getopt(argc, argv, "o:n:e:")) != -1;) {
         if (opt == 'o') {
             prefix = optarg;
             audit = true;
         } else if (opt == 'n') {
-            char* end = nullptr;
-            errno = 0;
-            const unsigned long long n = strtoull(optarg, &end, 10);
-            if (errno != 0 || end == optarg || *end != '\0' || optarg[0] == '-' || n == 0 ||
-                n > kMaxRecords) {
-                fprintf(stderr, "supervisor: -n must be between 1 and %zu\n", kMaxRecords);
+            if (!countOption('n', optarg, 1, kMaxRecords, capacity)) return EXIT_FAILURE;
+        } else if (opt == 'e') {
+            if (!countOption('e', optarg, EventRing::kMinCapacity, EventRing::kMaxCapacity, ringEntries))
                 return EXIT_FAILURE;
-            }
-            capacity = static_cast<std::size_t>(n);
         } else {
             return EXIT_FAILURE;
         }
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
-    Supervisor s;
+    Supervisor s(ringEntries);
     s.startNs = nowNs();
     s.lc.launcher = static_cast<std::int32_t>(getppid());
     if (audit) {
@@ -448,6 +516,8 @@ int main(int argc, char** argv) {
     else snprintf(logMode, sizeof logMode, "none (demo run, not model-checked)");
     say(s, "ready: channel %d, priority %d, tick %u ms, launcher pid %d, step log: %s", chid,
         kSupervisorPriority, p::tickMs, static_cast<int>(s.lc.launcher), logMode);
+    say(s, "event ring: %zu entries, at most %u per request, %u reads per tick", s.events.capacity(),
+        msg::kEventBatchMax, kEventReadsPerTick);
 
     bool quit = false;
     while (!quit) {
@@ -489,10 +559,13 @@ int main(int argc, char** argv) {
                 onRestart(s, rcvid, info);
                 break;
             case msg::kStatus:
-                if (launcherMayAsk(s, rcvid, info)) onStatus(s, rcvid);
+                if (launcherMayAsk(s, rcvid, info, msg::kStatus)) onStatus(s, rcvid);
+                break;
+            case msg::kEvents:
+                if (launcherMayAsk(s, rcvid, info, msg::kEvents)) onEvents(s, rcvid, info, in.events);
                 break;
             case msg::kQuit:
-                if (launcherMayAsk(s, rcvid, info)) {
+                if (launcherMayAsk(s, rcvid, info, msg::kQuit)) {
                     MsgReply(rcvid, EOK, nullptr, 0);
                     quit = true;
                 }
@@ -506,14 +579,14 @@ int main(int argc, char** argv) {
     timer_delete(timer);
     if (audit) {
         say(s, "exit: %zu inputs logged%s, %" PRIu64 " timer overruns, max force age %u us, "
-               "%u refused messages",
+               "%u refused messages, %u event requests throttled",
             s.records.size(), s.recordsFull ? " (LOG INCOMPLETE, later inputs missing)" : "",
-            s.timerOverruns, s.maxForceAgeUs, s.unauthorized);
+            s.timerOverruns, s.maxForceAgeUs, s.unauthorized, s.eventsThrottled);
         if (!writeLogs(s, prefix)) die("writing logs");
     } else {
         say(s, "exit: no step log (demo run), %" PRIu64 " timer overruns, max force age %u us, "
-               "%u refused messages",
-            s.timerOverruns, s.maxForceAgeUs, s.unauthorized);
+               "%u refused messages, %u event requests throttled",
+            s.timerOverruns, s.maxForceAgeUs, s.unauthorized, s.eventsThrottled);
     }
     name_detach(attach, 0);
     return s.recordsFull ? EXIT_FAILURE : EXIT_SUCCESS;

@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include <pthread.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
@@ -108,6 +109,70 @@ void authorize(msg::Role role, pid_t pid) {
         fprintf(stderr, "scenario: authorize failed: %s\n", strerror(errno));
         exit(2);
     }
+}
+
+// One event request, answered at once. A reply that says "throttled" is asked again after
+// a short pause, so callers see only replies that read the ring.
+msg::EventsReply readEvents(msg::EventCursor from, int coid = -1) {
+    msg::EventsRequest m{msg::kEvents, 0, from};
+    for (;;) {
+        msg::EventsReply r{};
+        if (MsgSend(coid == -1 ? gCoid : coid, &m, sizeof m, &r, sizeof r) == -1) {
+            fprintf(stderr, "scenario: event request failed: %s\n", strerror(errno));
+            exit(2);
+        }
+        if ((r.flags & msg::kEventsThrottled) == 0) return r;
+        sleepMs(2);
+    }
+}
+
+std::string at(msg::EventCursor c) { return num(c.runId) + "/" + num(c.seq); }
+
+// Everything held from `from` to the newest entry, one request after another.
+struct Drained {
+    std::vector<msg::EventEntry> events;
+    msg::EventCursor next{0, 0};
+    int requests = 0;
+    bool lost = false;      // some reply carried kEventsLost
+    bool inOrder = true;    // every entry follows the one before: seq + 1, or seq 1 of a later run
+    bool tooMany = false;   // some reply had count > kEventBatchMax
+};
+
+void addBatch(Drained& d, const msg::EventsReply& r) {
+    ++d.requests;
+    if ((r.flags & msg::kEventsLost) != 0) d.lost = true;
+    if (r.count > msg::kEventBatchMax) {
+        d.tooMany = true;
+        return;
+    }
+    for (std::uint32_t i = 0; i < r.count; ++i) {
+        const msg::EventEntry& e = r.events[i];
+        if (!d.events.empty()) {
+            const msg::EventCursor prev = d.events.back().at;
+            const bool follows = (e.at.runId == prev.runId && e.at.seq == prev.seq + 1) ||
+                                 (e.at.runId > prev.runId && e.at.seq == 1);
+            if (!follows) d.inOrder = false;
+        }
+        d.events.push_back(e);
+    }
+    d.next = r.next;
+}
+
+Drained drain(msg::EventCursor from, int coid = -1) {
+    Drained d;
+    d.next = from;
+    for (;;) {
+        const msg::EventsReply r = readEvents(d.next, coid);
+        addBatch(d, r);
+        if (d.tooMany || (r.flags & msg::kEventsMore) == 0) return d;
+    }
+}
+
+long countKind(const Drained& d, msg::EventKind kind) {
+    long n = 0;
+    for (const msg::EventEntry& e : d.events)
+        if (e.kind == kind) ++n;
+    return n;
 }
 
 // Poll until the predicate holds. Returns the time it took, or -1 on timeout.
@@ -513,6 +578,262 @@ void logFull() {
     finish(sup);
 }
 
+// ACTIVE with the hand open and the first target taken, so that the run makes no further
+// events of its own and the scenarios below can count the ones they cause.
+void reachQuietActive() {
+    reachActive(false);
+    const long took = waitFor(1000, [](const msg::StatusReply& s) { return s.target == 1; });
+    check(took >= 0, "the first target is taken; the run is quiet from here", num(took) + " ms");
+}
+
+// A process nobody authorized sends commands until `n` were refused: n Refused events and
+// nothing else. Returns its pid after it has exited.
+pid_t refusedCommands(long n) {
+    const pid_t rogue = spawn({"producer", "-x", num(n), "-r", reportFile("producer", gProducers), "2:0:5"});
+    waitpid(rogue, nullptr, 0);
+    return rogue;
+}
+
+// A reader that stops for a while and one that goes away mid-drain. Neither loses an
+// event while fewer than the ring's capacity arrive, and neither disturbs the run.
+void eventsSlowReader() {
+    const pid_t sup = startSupervisor("events-slow-reader");
+    reachQuietActive();
+    Drained d = drain({0, 0});
+    check(!d.events.empty() && d.events[0].kind == msg::EventKind::RunStarted && d.events[0].at.runId == 1 &&
+              d.events[0].at.seq == 1 && d.inOrder && !d.lost,
+          "the run's events so far, read to the end, begin with RunStarted at 1/1",
+          num(static_cast<long>(d.events.size())) + " events, next " + at(d.next));
+    const msg::EventCursor saved = d.next;
+
+    printf("scenario   -- the reader stops; 40 commands are refused meanwhile\n");
+    const long n = 40;
+    pid_t rogue = refusedCommands(n);
+    d = drain(saved);
+    bool allRefusals = static_cast<long>(d.events.size()) == n;
+    for (const msg::EventEntry& e : d.events)
+        if (e.kind != msg::EventKind::Refused || e.code != msg::kCommand || e.a != static_cast<std::uint32_t>(rogue))
+            allRefusals = false;
+    check(allRefusals && d.inOrder && !d.events.empty() && d.events[0].at.seq == saved.seq,
+          "the drain returns every refusal once, in order, from the saved cursor",
+          num(static_cast<long>(d.events.size())) + " events, first " +
+              (d.events.empty() ? "-" : at(d.events[0].at)) + ", next " + at(d.next));
+    check(!d.lost && d.requests > 1, "nothing lost, and more than one request was needed",
+          num(d.requests) + " requests, lost flag " + num(d.lost));
+
+    printf("scenario   -- a second connection reads one batch and closes; the first continues\n");
+    const msg::EventCursor saved2 = d.next;
+    rogue = refusedCommands(n);
+    const int other = name_open(msg::kSupervisorName, 0);
+    const msg::EventsReply first = readEvents(saved2, other);
+    name_close(other);
+    check(other != -1 && first.count == msg::kEventBatchMax && (first.flags & msg::kEventsMore) != 0,
+          "the second connection got a full batch with more to come, then closed",
+          num(first.count) + " events, flags " + num(first.flags));
+    Drained rest;
+    addBatch(rest, first);
+    for (msg::EventsReply r = first; (r.flags & msg::kEventsMore) != 0;) {
+        r = readEvents(rest.next);
+        addBatch(rest, r);
+    }
+    check(static_cast<long>(rest.events.size()) == n && rest.inOrder && !rest.lost && !rest.tooMany &&
+              rest.events[0].at.seq == saved2.seq,
+          "the first connection continues from the saved cursor: nothing lost or repeated",
+          num(static_cast<long>(rest.events.size())) + " events over " + num(rest.requests) + " requests");
+    const msg::StatusReply s = status();
+    check(s.run == msg::Run::Running && s.mode == kActive && s.activations == 1,
+          "the supervisor is still RUNNING and ACTIVE",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", " + kModeNames[s.mode]);
+    finish(sup);
+}
+
+// A ring of 32 entries and 50 events nobody read: the reader is told exactly which it lost.
+void eventsOverflow() {
+    const pid_t sup = startSupervisor("events-overflow", {"-e", "32"});
+    reachQuietActive();
+    Drained d = drain({0, 0});
+    const msg::EventCursor saved = d.next;
+    check(!d.lost && d.inOrder && !d.events.empty(), "read to the end before the overflow",
+          num(static_cast<long>(d.events.size())) + " events, next " + at(saved));
+
+    printf("scenario   -- 50 commands are refused while nobody reads\n");
+    refusedCommands(50);
+    const msg::EventsReply r = readEvents(saved);
+    const bool lost = (r.flags & msg::kEventsLost) != 0;
+    check(lost && r.lostFirst.runId == saved.runId && r.lostFirst.seq == saved.seq,
+          "the next read says events were lost, starting at the reader's cursor",
+          "flags " + num(r.flags) + ", lost " + at(r.lostFirst) + " to " + at(r.lostLast));
+    check(lost && r.count > 0 && r.lostLast.runId == r.events[0].at.runId &&
+              r.lostLast.seq + 1 == r.events[0].at.seq && r.events[0].at.seq == r.oldest.seq,
+          "the lost range ends right before the first event returned, the oldest held",
+          "first returned " + (r.count > 0 ? at(r.events[0].at) : std::string("-")) + ", oldest " + at(r.oldest));
+    d = Drained{};
+    addBatch(d, r);
+    for (msg::EventsReply more = r; (more.flags & msg::kEventsMore) != 0;) {
+        more = readEvents(d.next);
+        addBatch(d, more);
+    }
+    const long lostCount = static_cast<long>(r.lostLast.seq) - saved.seq + 1;
+    const long got = static_cast<long>(d.events.size());
+    check(d.inOrder && got == 32 && d.requests == 2 && lostCount + got == 50,
+          "the rest follows in order, without a second loss marker: lost plus read is all 50",
+          num(lostCount) + " lost, " + num(got) + " read in " + num(d.requests) + " requests");
+    check(d.requests == 2 && countKind(d, msg::EventKind::Refused) == got, "only the first reply carried the loss",
+          num(countKind(d, msg::EventKind::Refused)) + " refusals read");
+    const msg::StatusReply s = status();
+    check(s.run == msg::Run::Running && s.mode == kActive, "the supervisor is still RUNNING and ACTIVE",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", " + kModeNames[s.mode]);
+    finish(sup);
+}
+
+// Reading across a failed run and a restart, with a cursor that still points into run 1.
+void eventsOldRun() {
+    const pid_t sup = startSupervisor("events-old-run", {"-e", "32"});
+    const pid_t fixture = startFixture();
+    expectRun("run starts on the first fresh force reading", msg::Run::Running, 500);
+    startProducer("1:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    Drained d = drain({0, 0});
+    check(!d.events.empty() && d.inOrder && d.next.runId == 1, "run 1 read to the end",
+          num(static_cast<long>(d.events.size())) + " events, next " + at(d.next));
+
+    printf("scenario   -- stop the force fixture with SIGSTOP; drain while FAILED\n");
+    kill(fixture, SIGSTOP);
+    expectRun("stale force latches FAILED", msg::Run::Failed, 400);
+    d = drain(d.next);
+    bool sawFailed = false;
+    for (const msg::EventEntry& e : d.events)
+        if (e.kind == msg::EventKind::RunFailed && e.at.runId == 1 &&
+            e.code == static_cast<std::uint16_t>(msg::FailReason::ForceStale))
+            sawFailed = true;
+    check(sawFailed && d.inOrder && !d.lost, "the drain while FAILED returns RunFailed with the reason",
+          num(static_cast<long>(d.events.size())) + " events, next " + at(d.next));
+    msg::StatusReply s = status();
+    const std::uint32_t noRunBefore = s.commandsNoRun;
+    sleepMs(100);
+    const msg::EventsReply again = readEvents(d.next);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && again.run == msg::Run::Failed && again.count == 0 &&
+              s.commandsNoRun > noRunBefore,
+          "reading changed nothing: still FAILED, commands still answered no-run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", " + num(s.commandsNoRun - noRunBefore) +
+              " answered as no-run");
+    const msg::EventCursor run1 = d.next;  // one past the newest run-1 entry so far
+
+    printf("scenario   -- force feedback returns, explicit restart, run 2\n");
+    kill(fixture, SIGCONT);
+    sleepMs(100);
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    const long took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; });
+    check(took >= 0, "restart plus a fresh force reading starts run 2", num(took) + " ms");
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    d = drain(run1);
+    std::size_t firstRun2 = 0;
+    while (firstRun2 < d.events.size() && d.events[firstRun2].at.runId == 1) ++firstRun2;
+    check(firstRun2 >= 1 && d.events[0].at.seq == run1.seq && d.events[0].kind == msg::EventKind::RestartRequested &&
+              d.events[0].code == static_cast<std::uint16_t>(msg::Run::Failed) && d.events[0].a == 2,
+          "the run-1 cursor first gets the rest of run 1: the restart request",
+          num(static_cast<long>(firstRun2)) + " run-1 events");
+    check(firstRun2 < d.events.size() && d.events[firstRun2].at.runId == 2 && d.events[firstRun2].at.seq == 1 &&
+              d.events[firstRun2].kind == msg::EventKind::RunStarted && d.inOrder && !d.lost && d.next.runId == 2,
+          "then run 2 from sequence number 1, beginning with RunStarted, nothing lost",
+          num(static_cast<long>(d.events.size() - firstRun2)) + " run-2 events, next " + at(d.next));
+
+    printf("scenario   -- 40 refused commands overwrite the rest of run 1; the run-1 cursor again\n");
+    refusedCommands(40);
+    const msg::EventsReply r = readEvents(run1);
+    check((r.flags & msg::kEventsLost) != 0 && r.lostFirst.runId == 1 && r.lostFirst.seq == run1.seq &&
+              r.lostLast.runId == 2,
+          "loss is reported from the run-1 cursor into run 2",
+          "flags " + num(r.flags) + ", lost " + at(r.lostFirst) + " to " + at(r.lostLast));
+    check(r.count > 0 && r.events[0].at.runId == 2 && r.events[0].at.seq == r.lostLast.seq + 1,
+          "the first event returned follows the lost range", r.count > 0 ? at(r.events[0].at) : std::string("-"));
+    s = status();
+    check(s.run == msg::Run::Running && s.runId == 2 && s.mode == kActive, "run 2 is still RUNNING and ACTIVE",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", " + kModeNames[s.mode]);
+    finish(sup);
+}
+
+// Two threads ask for events as fast as the supervisor answers, each on its own
+// connection, always from the oldest entry so that every admitted request copies a full batch.
+struct Flood {
+    std::uint64_t untilMs = 0;
+    long sent = 0, throttled = 0, full = 0, failed = 0;
+    std::uint32_t maxCount = 0;
+};
+
+void* floodThread(void* arg) {
+    Flood& f = *static_cast<Flood*>(arg);
+    const int coid = name_open(msg::kSupervisorName, 0);
+    if (coid == -1) {
+        f.failed = 1;
+        return nullptr;
+    }
+    const msg::EventsRequest m{msg::kEvents, 0, {0, 0}};
+    while (nowMs() < f.untilMs) {
+        msg::EventsReply r{};
+        if (MsgSend(coid, &m, sizeof m, &r, sizeof r) == -1) {
+            ++f.failed;
+            continue;
+        }
+        ++f.sent;
+        if ((r.flags & msg::kEventsThrottled) != 0) ++f.throttled;
+        if (r.count == msg::kEventBatchMax) ++f.full;
+        if (r.count > f.maxCount) f.maxCount = r.count;
+    }
+    name_close(coid);
+    return nullptr;
+}
+
+void eventsFlood() {
+    const pid_t sup = startSupervisor("events-flood");
+    reachActive(true);
+    refusedCommands(20);  // so that the ring holds more than one batch
+    const msg::StatusReply before = status();
+    const msg::EventsReply held = readEvents({0, 0});
+    check(before.mode == kActive && held.count == msg::kEventBatchMax, "ACTIVE and gripping, a full batch is held",
+          std::string(kModeNames[before.mode]) + ", batch of " + num(held.count));
+
+    printf("scenario   -- two threads send event requests back to back for 2 s\n");
+    const long floodMs = 2000;
+    Flood flood[2];
+    pthread_t threads[2];
+    for (int i = 0; i < 2; ++i) {
+        flood[i].untilMs = nowMs() + floodMs;
+        if (pthread_create(&threads[i], nullptr, floodThread, &flood[i]) != 0) {
+            fprintf(stderr, "scenario: cannot start a flood thread\n");
+            exit(2);
+        }
+    }
+    long polls = 0, notActive = 0;
+    const std::uint64_t until = nowMs() + floodMs;
+    while (nowMs() < until) {
+        const msg::StatusReply s = status();
+        ++polls;
+        if (s.run != msg::Run::Running || s.mode != kActive) ++notActive;
+        sleepMs(2);
+    }
+    for (pthread_t& t : threads) pthread_join(t, nullptr);
+
+    const long sent = flood[0].sent + flood[1].sent;
+    const long throttled = flood[0].throttled + flood[1].throttled;
+    const long full = flood[0].full + flood[1].full;
+    const long failed = flood[0].failed + flood[1].failed;
+    const std::uint32_t maxCount = flood[0].maxCount > flood[1].maxCount ? flood[0].maxCount : flood[1].maxCount;
+    const msg::StatusReply s = status();
+    check(sent > 1000 && failed == 0, "the flood ran and every request was answered",
+          num(sent) + " requests in " + num(floodMs) + " ms, " + num(failed) + " failed");
+    check(notActive == 0 && s.run == msg::Run::Running && s.mode == kActive,
+          "the supervisor stayed ACTIVE throughout", num(notActive) + " of " + num(polls) + " polls not ACTIVE");
+    check(s.activations == before.activations && s.runId == before.runId, "no fallback and recovery happened",
+          "activations " + num(before.activations) + " -> " + num(s.activations));
+    check(throttled > 0 && full > 0, "some requests were throttled, the others copied a batch",
+          num(throttled) + " throttled, " + num(full) + " full batches");
+    check(maxCount <= msg::kEventBatchMax, "no reply carried more than one batch", "largest count " + num(maxCount));
+    finish(sup);
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -535,6 +856,10 @@ const Entry kScenarios[] = {
      [] { badForce("force-repeated-sample", "-b", msg::FailReason::ForceOrder, "repeated sample number latches FAILED"); }},
     {"unauthorized", unauthorized},
     {"log-full", logFull},
+    {"events-slow-reader", eventsSlowReader},
+    {"events-overflow", eventsOverflow},
+    {"events-old-run", eventsOldRun},
+    {"events-flood", eventsFlood},
 };
 
 }  // namespace

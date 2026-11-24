@@ -6,6 +6,7 @@
 // supervisor. The supervisor never sends to any of them; it only replies.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace steadyhand::msg {
@@ -19,6 +20,7 @@ enum Type : std::uint16_t {
     kRestart = 0x5304,    // launcher: end the current run and announce the next one as pending
     kStatus = 0x5305,     // launcher: read-only snapshot for tests
     kQuit = 0x5306,       // launcher: write logs and exit
+    kEvents = 0x5307,     // launcher: read-only batch of supervisor events from a cursor
 };
 
 enum class Role : std::uint16_t { Producer = 1, ForceSource = 2 };
@@ -118,5 +120,79 @@ struct StatusReply {
     std::uint32_t lastWaitingEcho;   // runEcho of the newest such sample
     std::uint32_t fingers[4];        // index, middle, ring, little (thumb is above)
 };
+
+// ---- Supervisor events ---------------------------------------------------------------
+//
+// The supervisor keeps its events in a private ring of fixed size. A reader asks for a
+// small batch starting at a cursor and is answered at once, also when nothing is new. The
+// request changes nothing in the supervisor: it cannot enable commands or restart a run,
+// and it is answered in every run status, also while Failed.
+//
+// Order: by run, then by sequence number. `seq` starts at 1 when a run starts and counts
+// every entry until the next run starts. Entries made while no run is active (refusals
+// while waiting, the restart request) carry the id of the most recent run, 0 before the
+// first. The ring is not cleared at a restart, so a failed run stays readable until it is
+// overwritten.
+
+struct EventCursor {
+    std::uint32_t runId;
+    std::uint32_t seq;
+};
+
+enum class EventKind : std::uint16_t {
+    Step = 1,              // code: steadyhand::Event, 0xFFFF for a mode change without an
+                           // event; a: mode before; b: mode after
+    RunStarted = 2,        // a: the force value the run started on
+    RunFailed = 3,         // code: FailReason
+    RestartRequested = 4,  // code: the run status that ended (Run); a: pending run id
+    Refused = 5,           // code: the refused message type; a: sender pid; state unchanged
+};
+
+struct EventEntry {
+    EventCursor at;
+    std::uint32_t tick;  // timer pulses the supervisor had handled since it started
+    EventKind kind;
+    std::uint16_t code;
+    std::uint32_t a;
+    std::uint32_t b;
+};
+
+struct EventsRequest {
+    std::uint16_t type;  // kEvents
+    std::uint16_t reserved;
+    EventCursor from;    // the first event wanted; {0, 0}: from the oldest held, and no
+                         // loss is reported for anything overwritten before that
+};
+
+inline constexpr std::uint32_t kEventBatchMax = 16;
+
+enum EventsFlags : std::uint16_t {
+    kEventsLost = 1,       // events lostFirst..lostLast (both inclusive) were overwritten
+                           // before this reader got them; lostFirst is the request cursor
+    kEventsMore = 2,       // more events are held after this batch
+    kEventsThrottled = 4,  // count is 0 because of the per-tick limit; ask again. `next`
+                           // repeats the request cursor and no loss is reported yet
+};
+
+// The supervisor replies with the header and `count` entries, not always the whole struct.
+struct EventsReply {
+    std::uint32_t runId;  // current or most recent run
+    Run run;
+    std::uint16_t flags;    // EventsFlags
+    EventCursor oldest;     // oldest and newest entry held; both {0, 0} while the ring is empty
+    EventCursor latest;
+    EventCursor next;       // cursor for the following request; after a read of the ring it
+                            // is never beyond one past `latest`
+    EventCursor lostFirst;  // meaningful only with kEventsLost
+    EventCursor lostLast;
+    std::uint32_t count;    // at most kEventBatchMax
+    EventEntry events[kEventBatchMax];
+};
+
+static_assert(sizeof(EventCursor) == 8);
+static_assert(sizeof(EventEntry) == 24);
+static_assert(sizeof(EventsRequest) == 12);
+static_assert(offsetof(EventsReply, events) == 52);
+static_assert(sizeof(EventsReply) == 52 + kEventBatchMax * sizeof(EventEntry));
 
 }  // namespace steadyhand::msg
