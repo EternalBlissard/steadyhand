@@ -75,6 +75,13 @@ Read the short report first. Open a log under `build/check/` only for a stage th
 | Merge to `main`, open a pull request, change repository visibility | Ask every time |
 | Anything touching licence material or QNX binaries in a repository | Never |
 
+## Deleting
+
+Before any command that deletes something (`rm`, `git rm`, `git clean`, `git branch -D`,
+`git reset --hard`, `sed -i` that drops lines, removing files in the guest or the planning
+checkout): first say in one line what is deleted and why, then run it. Never fold a deletion
+silently into a longer command.
+
 ## At a gate
 
 When the state file says every task of the gate is done:
