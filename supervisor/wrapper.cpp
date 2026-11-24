@@ -20,7 +20,8 @@
 //   stdout                  one line per event, mode change or wrapper decision
 //   <prefix>.trace          every step() input with the resulting state and output, in
 //                           the format of lean/TraceGen.lean, so the host can replay it
-//   <prefix>.times          one line per trace line: microseconds since start
+//   <prefix>.times          one line per trace line: microseconds since start, then the
+//                           force sample number on a force line and -1 on any other
 // Records are kept in memory and written at exit, so logging never blocks the loop.
 //
 // Not done here yet: source receipts, the actuator rewarm after restart, kernel-trace
@@ -70,6 +71,7 @@ struct Record {
     State state;
     Output output;
     std::uint64_t timeUs;
+    long sampleSeq;  // force input: the sender's sample number; otherwise -1. Log only.
 };
 
 struct Supervisor {
@@ -116,7 +118,7 @@ void say(const Supervisor& s, const char* fmt, ...) {
 }
 
 // The only place the state machine advances.
-Output feed(Supervisor& s, const Input& input, bool reset = false) {
+Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSeq = -1) {
     const Mode before = s.state.mode;
     const StepResult r = step(s.state, input);
     s.state = r.state;
@@ -125,7 +127,7 @@ Output feed(Supervisor& s, const Input& input, bool reset = false) {
     ++s.generation;
 
     if (s.records.size() < kMaxRecords) {
-        s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s)});
+        s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s), sampleSeq});
     } else {
         s.recordsFull = true;
     }
@@ -222,7 +224,7 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
                 s.lc.runId, m.value, ageUs);
         }
         if (ageUs > s.maxForceAgeUs) s.maxForceAgeUs = ageUs;
-        feed(s, *fx.input, fx.startRun);
+        feed(s, *fx.input, fx.startRun, static_cast<long>(m.sampleSeq));
     }
 
     msg::ForceReply reply{};
@@ -349,7 +351,7 @@ bool writeLogs(const Supervisor& s, const std::string& prefix) {
                 t.joints.middle, t.joints.ring, t.joints.little, t.lastForce, t.startup ? 1 : 0,
                 o.joints.thumb, o.joints.index, o.joints.middle, o.joints.ring, o.joints.little,
                 o.forceLimit, static_cast<int>(o.reply), static_cast<int>(o.event));
-        fprintf(times, "%" PRIu64 "\n", r.timeUs);
+        fprintf(times, "%" PRIu64 " %ld\n", r.timeUs, r.sampleSeq);
     }
     return fclose(trace) == 0 && fclose(times) == 0;
 }

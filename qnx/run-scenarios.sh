@@ -1,7 +1,8 @@
 #!/bin/bash
 # Copy the first-loop programs into the running guest, run scenarios there, and bring
-# the transcript and the supervisor's ordered logs back to build/qnx/run/<selection>/. The logs are
-# then replayed through the Lean model (lake exe tracecheck).
+# the transcript, the supervisor's ordered logs and the fixtures' own records of what they sent
+# back to build/qnx/run/<selection>/. The logs are then replayed through the Lean model
+# (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py).
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
 #
@@ -18,7 +19,7 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 mkdir -p "$OUT"
-rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/transcript.txt
+rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/transcript.txt
 
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
 "${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
@@ -60,6 +61,44 @@ for f in "$OUT"/*.trace; do
         result="$(python3 "$ROOT/tests/check_boundary.py" $flag "$f" 2>&1)" || rc=1
         printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
     fi
+    # What each fixture says it sent, against what the supervisor logged.
+    result="$(python3 "$ROOT/tests/check_senders.py" "$OUT" "$name" 2>&1)" || rc=1
+    printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
+done
+
+# The comparison has to notice a missing log line. Take a copy of one scenario's files, check
+# that the copy agrees, delete one line from the copied log and require a disagreement. The
+# line is the second of its kind and not the last: an unanswered final send may excuse the last.
+dropped_line_check() {  # <trace kind> <label>; sets `verdict`
+    local kind="$1" label="$2" tmp="$ROOT/build/qnx/dropped-line" f name="" line="" said
+    for f in "$OUT/kill-empty.trace" "$OUT"/*.trace; do
+        [ -f "$f" ] || continue
+        line="$(awk -v k="$kind" '$1 == k { if (++n == 2) at = NR; if (n == 3) { print at; exit } }' "$f")"
+        [ -n "$line" ] && { name="$(basename "$f" .trace)"; break; }
+    done
+    if [ -z "$name" ]; then
+        # A single scenario may have no such line; the full set always has.
+        verdict="SKIPPED (no $label line to drop)"
+        [ "$WHICH" = all ] && verdict="FAIL (no $label line to drop)"
+        return
+    fi
+    rm -rf "$tmp" && mkdir -p "$tmp"
+    cp "$OUT/$name.trace" "$OUT/$name.times" "$OUT/$name".*.sent "$tmp/"
+    if ! python3 "$ROOT/tests/check_senders.py" "$tmp" "$name" >/dev/null 2>&1; then
+        verdict="FAIL ($label: the untouched copy of $name does not agree)"
+        return
+    fi
+    sed -i "${line}d" "$tmp/$name.trace" "$tmp/$name.times"
+    if said="$(python3 "$ROOT/tests/check_senders.py" "$tmp" "$name" 2>&1)"; then
+        verdict="FAIL ($label line $line of $name dropped and not noticed)"
+    else
+        verdict="PASS ($label line $line of $name dropped: $(echo "$said" | head -1))"
+    fi
+}
+for pair in "1 command" "3 force"; do
+    dropped_line_check $pair
+    case "$verdict" in FAIL*) rc=1 ;; esac
+    echo "dropped-line self-check: $verdict" | tee -a "$OUT/transcript.txt"
 done
 
 echo "transcript: $OUT/transcript.txt"

@@ -6,7 +6,9 @@
 //
 // Each scenario uses a fresh supervisor. Every check prints PASS or FAIL with the
 // observed value; the exit status is 0 only if every check passed. The supervisor's
-// ordered log for each scenario is written to <out-dir>/<name>.trace and .times.
+// ordered log for each scenario is written to <out-dir>/<name>.trace and .times, and each
+// fixture's own record of what it sent to <out-dir>/<name>.<role>.<n>.sent, n counting the
+// fixtures of that role in the order they were started (tests/check_senders.py).
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -38,6 +40,9 @@ const char* const kRunNames[] = {"WAITING_FOR_FORCE", "RUNNING", "FAILED"};
 
 std::string gBin = ".";
 std::string gOut = ".";
+std::string gScenario;  // set by startSupervisor, with the two counters
+int gProducers = 0;
+int gFixtures = 0;
 int gCoid = -1;
 int gFailures = 0;
 std::vector<pid_t> gChildren;
@@ -148,7 +153,14 @@ bool neverActive(long ms, int* sawRecoveringOrigin = nullptr) {
     return true;
 }
 
+// Where the next fixture of this role writes its record of what it sent.
+std::string reportFile(const char* role, int& count) {
+    return gOut + "/" + gScenario + "." + role + "." + num(++count) + ".sent";
+}
+
 pid_t startSupervisor(const std::string& name) {
+    gScenario = name;
+    gProducers = gFixtures = 0;
     const pid_t pid = spawn({"supervisor", "-o", gOut + "/" + name});
     gCoid = -1;
     for (int i = 0; i < 200 && gCoid == -1; ++i) {
@@ -163,7 +175,7 @@ pid_t startSupervisor(const std::string& name) {
 }
 
 pid_t startFixture(const std::vector<std::string>& extra = {}) {
-    std::vector<std::string> args = {"force_fixture"};
+    std::vector<std::string> args = {"force_fixture", "-r", reportFile("force", gFixtures)};
     args.insert(args.end(), extra.begin(), extra.end());
     const pid_t pid = spawn(args);
     authorize(msg::Role::ForceSource, pid);
@@ -173,7 +185,7 @@ pid_t startFixture(const std::vector<std::string>& extra = {}) {
 // Start a producer that waits `delayMs` before its first command, and make it the
 // authorized session. The delay guarantees authorization lands before the first command.
 pid_t startProducer(const std::string& segment, long delayMs = 60, const std::vector<std::string>& extra = {}) {
-    std::vector<std::string> args = {"producer", "-d", num(delayMs)};
+    std::vector<std::string> args = {"producer", "-d", num(delayMs), "-r", reportFile("producer", gProducers)};
     args.insert(args.end(), extra.begin(), extra.end());
     args.push_back(segment);
     const pid_t pid = spawn(args);
@@ -428,7 +440,7 @@ void unauthorized() {
     reachActive(false);
     printf("scenario   -- a second, unauthorized producer sends commands\n");
     const msg::StatusReply before = status();
-    const pid_t rogue = spawn({"producer", "-x", "20", "2:0:5"});
+    const pid_t rogue = spawn({"producer", "-x", "20", "-r", reportFile("producer", gProducers), "2:0:5"});
     waitpid(rogue, nullptr, 0);
     const msg::StatusReply s = status();
     check(s.unauthorized - before.unauthorized == 20, "all 20 rogue commands refused",

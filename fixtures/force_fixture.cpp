@@ -1,6 +1,6 @@
 // Force fixture: a stand-in for the hand simulator's force sensor.
 //
-//   force_fixture [-p <period-ms>] [-f <n>] [-b <n>] [-s]
+//   force_fixture [-p <period-ms>] [-f <n>] [-b <n>] [-s] [-r <report-file>]
 //
 // Every period it sends one timestamped force sample and takes one complete copy of the
 // actuator snapshot from the reply. The simulated grip is deliberately crude: when the
@@ -15,6 +15,12 @@
 //   -s     sticky grip: once squeezing, the force stays high whatever the supervisor
 //          commands, until the fixture resets for a pending run. A supervisor that starts
 //          a run without waiting for the reset then starts it on a gripping reading.
+//
+//   -r f   the fixture's own record of what it sent, for tests/check_senders.py. One line
+//          before each send, `S <sampleSeq>`, and one after the reply,
+//          `A <sampleSeq> <outcome> <runId> <value>`, with outcome refused, waiting, failed
+//          or run (the reply said Running). Each line is flushed at once, because the
+//          fixture is ended with SIGKILL.
 //
 // Runs until killed. Reports anything inconsistent in a reply and counts it.
 #include <cerrno>
@@ -47,14 +53,21 @@ std::uint64_t nowNs() {
 int main(int argc, char** argv) {
     long periodMs = 10, futureAt = -1, repeatAt = -1;
     bool sticky = false;
-    for (int opt; (opt = getopt(argc, argv, "p:f:b:s")) != -1;) {
+    const char* reportPath = nullptr;
+    for (int opt; (opt = getopt(argc, argv, "p:f:b:sr:")) != -1;) {
         if (opt == 'p') periodMs = atol(optarg);
         else if (opt == 'f') futureAt = atol(optarg);
         else if (opt == 'b') repeatAt = atol(optarg);
         else if (opt == 's') sticky = true;
+        else if (opt == 'r') reportPath = optarg;
         else return 2;
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
+    FILE* report = nullptr;
+    if (reportPath != nullptr && (report = fopen(reportPath, "w")) == nullptr) {
+        fprintf(stderr, "force_fixture: %s: %s\n", reportPath, strerror(errno));
+        return 1;
+    }
 
     int coid = -1;
     for (int i = 0; i < 100 && coid == -1; ++i) {
@@ -86,11 +99,17 @@ int main(int argc, char** argv) {
         msg::Force m{};
         m.type = msg::kForce;
         m.sampleSeq = ++sample;
-        m.timestampNs = nowNs();
         m.value = value;
         m.runEcho = echo;
-        if (static_cast<long>(sample) == futureAt) m.timestampNs += 1000000000ull;
         if (static_cast<long>(sample) == repeatAt) m.sampleSeq = sample - 1;
+        // The record is written before the timestamp is taken, so the file write does not
+        // add to the sample's age.
+        if (report != nullptr) {
+            fprintf(report, "S %u\n", m.sampleSeq);
+            fflush(report);
+        }
+        m.timestampNs = nowNs();
+        if (static_cast<long>(sample) == futureAt) m.timestampNs += 1000000000ull;
 
         msg::ForceReply r{};
         const long got = MsgSend(coid, &m, sizeof m, &r, sizeof r);
@@ -99,7 +118,17 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "force_fixture: MsgSend: %s\n", strerror(errno));
                 return 1;
             }
+            if (report != nullptr) {
+                fprintf(report, "A %u refused 0 %u\n", m.sampleSeq, m.value);
+                fflush(report);
+            }
         } else {
+            if (report != nullptr) {
+                const char* outcome = r.run == msg::Run::Running ? "run"
+                                      : r.run == msg::Run::Failed ? "failed" : "waiting";
+                fprintf(report, "A %u %s %u %u\n", m.sampleSeq, outcome, r.runId, m.value);
+                fflush(report);
+            }
             // Take the snapshot only if it is whole and consistent with the last one.
             bool ok = true;
             if (haveSnapshot && r.runId < applied.runId) ok = false;
