@@ -158,10 +158,12 @@ std::string reportFile(const char* role, int& count) {
     return gOut + "/" + gScenario + "." + role + "." + num(++count) + ".sent";
 }
 
-pid_t startSupervisor(const std::string& name) {
+pid_t startSupervisor(const std::string& name, const std::vector<std::string>& extra = {}) {
     gScenario = name;
     gProducers = gFixtures = 0;
-    const pid_t pid = spawn({"supervisor", "-o", gOut + "/" + name});
+    std::vector<std::string> args = {"supervisor", "-o", gOut + "/" + name};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
     gCoid = -1;
     for (int i = 0; i < 200 && gCoid == -1; ++i) {
         gCoid = name_open(msg::kSupervisorName, 0);
@@ -487,6 +489,30 @@ void deadlineBoundary() {
     finish(sup);
 }
 
+// A step log far too small for the run. Control must not notice: the supervisor keeps
+// stepping, falls back when the producer dies and recovers with a new one, all after the
+// log filled. The log itself must end in INCOMPLETE and be rejected by the trace checker;
+// qnx/run-scenarios.sh checks that, with the same capacity.
+void logFull() {
+    const long capacity = 200;
+    const pid_t sup = startSupervisor("log-full", {"-n", num(capacity)});
+    const pid_t p1 = reachActive(false);
+    // Ticks alone are one input per tickMs; three times the capacity in ticks is well past it.
+    sleepMs(3 * capacity * p::tickMs);
+    msg::StatusReply s = status();
+    check(s.run == msg::Run::Running && s.mode == kActive, "still ACTIVE long after the step log filled",
+          std::string(kModeNames[s.mode]) + ", run " + kRunNames[static_cast<int>(s.run)]);
+
+    printf("scenario   -- kill the producer, then start a replacement\n");
+    stopChild(p1);
+    expectMode("ticks are still stepped: fallback is RELAX_SAFE", kRelaxSafe, 300);
+    startProducer("1:0:20");
+    expectMode("commands are still answered: ACTIVE after a full recovery streak", kActive, 1000);
+    s = status();
+    check(s.activations == 2, "exactly one more activation", num(s.activations));
+    finish(sup);
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -508,6 +534,7 @@ const Entry kScenarios[] = {
     {"force-repeated-sample",
      [] { badForce("force-repeated-sample", "-b", msg::FailReason::ForceOrder, "repeated sample number latches FAILED"); }},
     {"unauthorized", unauthorized},
+    {"log-full", logFull},
 };
 
 }  // namespace

@@ -23,6 +23,16 @@ the model returns.
 
 Build and run instructions will be added as components land.
 
+## What is checked
+
+The claim "the running supervisor agrees with the Lean model" covers audit runs only: runs
+where the supervisor is started with `-o` and keeps a step log of every input it processed.
+The claim reaches as far as the log's capacity, which the supervisor prints in the run
+transcript (`step log: <n> records (audit run)`). If the log fills, control continues, the
+log ends with a line `INCOMPLETE`, and the trace checker rejects it: that run is not
+evidence. Demo and dashboard runs carry no step log, and no model-agreement claim is made
+for them.
+
 ## Licence
 
 Apache-2.0. Sample data derived from GRABMyo (CC BY 4.0); see [NOTICE](NOTICE).

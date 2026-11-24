@@ -288,8 +288,8 @@ def test_supervisor_refused_count_differs(tmp_path):
 
 def test_log_full(tmp_path):
     agreeing(tmp_path)
-    transcript(tmp_path, "exit: 8 inputs logged (LOG FULL, later inputs missing), 0 timer overruns, "
+    transcript(tmp_path, "exit: 8 inputs logged (LOG INCOMPLETE, later inputs missing), 0 timer overruns, "
                          "max force age 90 us, 0 refused messages")
     code, out = run(tmp_path)
     assert code == 1
-    assert "LOG FULL" in out
+    assert "LOG INCOMPLETE" in out

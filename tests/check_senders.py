@@ -28,7 +28,7 @@ checks, for commands (trace kind 1) and for force samples (trace kind 3) separat
 
 If <dir>/transcript.txt has this scenario's section, the supervisor's own exit line is
 compared too: its count of logged inputs against the trace, its count of refused messages
-against the reports, and "LOG FULL" fails the scenario.
+against the reports, and "LOG INCOMPLETE" fails the scenario.
 
 Exit 1 and one line per mismatch, else one line `senders agree` with the counts.
 
@@ -194,7 +194,7 @@ def supervisor_exit(directory, scenario):
     m = re.search(r"exit: (\d+) inputs logged(.*?), .*?(\d+) refused messages", section.group(1))
     if m is None:
         return None
-    return int(m.group(1)), int(m.group(3)), "LOG FULL" in m.group(2)
+    return int(m.group(1)), int(m.group(3)), "LOG INCOMPLETE" in m.group(2)
 
 
 def main() -> int:
@@ -233,7 +233,7 @@ def main() -> int:
     if said is not None:
         logged, refused, full = said
         if full:
-            errors.append("supervisor printed LOG FULL: the log is known to be incomplete")
+            errors.append("supervisor printed LOG INCOMPLETE: the log is known to be incomplete")
         if logged != inputs:
             errors.append(f"supervisor says {logged} inputs logged, the trace has {inputs}")
         reported = sum(r.count("refused") for r in reports)

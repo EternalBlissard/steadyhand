@@ -43,9 +43,29 @@ rc=${PIPESTATUS[0]}
 "${SCP[@]}" "root@127.0.0.1:$GUEST_DIR/logs/*" "$OUT/" 2>/dev/null
 
 # Every input the supervisor processed on the target, replayed through the Lean model.
+# log-full is the one scenario whose log must be refused: its step log holds
+# LOG_FULL_CAPACITY records (the -n value in fixtures/scenario.cpp) and the run is longer.
+LOG_FULL_CAPACITY=200
 echo "model check of the target logs:" | tee -a "$OUT/transcript.txt"
 for f in "$OUT"/*.trace; do
     name="$(basename "$f" .trace)"
+    if [ "$name" = log-full ]; then
+        said="$(cd "$ROOT/lean" && lake exe tracecheck < "$f" 2>&1)"
+        status=$?
+        lines="$(grep -vc '^R$' "$f")"
+        if [ "$status" -eq 1 ] && echo "$said" | grep -q 'INCOMPLETE' &&
+           [ "$(tail -n 1 "$f")" = INCOMPLETE ] && [ "$(tail -n 1 "$OUT/$name.times")" = INCOMPLETE ] &&
+           [ "$lines" -eq $((LOG_FULL_CAPACITY + 1)) ]; then
+            result="rejected as expected (INCOMPLETE after $LOG_FULL_CAPACITY records)"
+        else
+            rc=1
+            result="FAIL: an INCOMPLETE log of $LOG_FULL_CAPACITY records was expected; tracecheck exit $status, $lines lines, last line '$(tail -n 1 "$f")': $(echo "$said" | head -1)"
+        fi
+        printf '  %-26s %s\n' "$name" "$result" | tee -a "$OUT/transcript.txt"
+        # An incomplete log is not evidence: the boundary and sender comparisons are not run on it.
+        printf '  %-26s %s\n' "" "boundary and senders not compared: the log is INCOMPLETE" | tee -a "$OUT/transcript.txt"
+        continue
+    fi
     if [ ! -s "$f" ]; then
         result="no run started, nothing to check"
     elif result="$(cd "$ROOT/lean" && lake exe tracecheck < "$f" 2>&1)"; then
@@ -73,6 +93,7 @@ dropped_line_check() {  # <trace kind> <label>; sets `verdict`
     local kind="$1" label="$2" tmp="$ROOT/build/qnx/dropped-line" f name="" line="" said
     for f in "$OUT/kill-empty.trace" "$OUT"/*.trace; do
         [ -f "$f" ] || continue
+        [ "$(basename "$f")" = log-full.trace ] && continue   # incomplete on purpose
         line="$(awk -v k="$kind" '$1 == k { if (++n == 2) at = NR; if (n == 3) { print at; exit } }' "$f")"
         [ -n "$line" ] && { name="$(basename "$f" .trace)"; break; }
     done

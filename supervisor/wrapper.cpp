@@ -1,6 +1,10 @@
 // Supervisor process: the QNX wrapper around the pure state machine in step.cpp.
 //
-//   supervisor [-o <output-prefix>]
+//   supervisor [-o <output-prefix> [-n <records>]]
+//
+// With -o the run is an audit run: every step() input is kept in the step log, up to
+// <records> (default and upper limit kMaxRecords), and written at exit. Without -o it is a
+// demo run: no step log, no files, and no model-agreement claim can be made for it.
 //
 // One thread, one channel, one receive loop. Inputs are handled one at a time in the
 // order MsgReceive returns them, and that order is the order of the log.
@@ -23,6 +27,8 @@
 //   <prefix>.times          one line per trace line: microseconds since start, then the
 //                           force sample number on a force line and -1 on any other
 // Records are kept in memory and written at exit, so logging never blocks the loop.
+// If the step log fills, control continues unchanged; both files end with a line
+// INCOMPLETE, the trace checker rejects the file, and the exit status is a failure.
 //
 // Not done here yet: source receipts, the actuator rewarm after restart, kernel-trace
 // evidence, security policy. Timer overruns are counted, not compensated.
@@ -94,6 +100,9 @@ struct Supervisor {
     std::uint32_t lastWaitingEcho = 0;
 
     std::uint64_t startNs = 0;
+    // Step log. capacity 0: demo run, nothing is recorded. Nothing outside the logging
+    // code reads these; no decision or reply depends on them.
+    std::size_t capacity = 0;
     std::vector<Record> records;
     bool recordsFull = false;
 };
@@ -126,9 +135,9 @@ Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSe
     s.lastForceLimit = r.output.forceLimit;
     ++s.generation;
 
-    if (s.records.size() < kMaxRecords) {
+    if (s.records.size() < s.capacity) {
         s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s), sampleSeq});
-    } else {
+    } else if (s.capacity != 0) {
         s.recordsFull = true;
     }
 
@@ -353,6 +362,11 @@ bool writeLogs(const Supervisor& s, const std::string& prefix) {
                 o.forceLimit, static_cast<int>(o.reply), static_cast<int>(o.event));
         fprintf(times, "%" PRIu64 " %ld\n", r.timeUs, r.sampleSeq);
     }
+    if (s.recordsFull) {
+        // Later inputs are missing: say so in the files, which stay line-aligned.
+        fputs("INCOMPLETE\n", trace);
+        fputs("INCOMPLETE\n", times);
+    }
     return fclose(trace) == 0 && fclose(times) == 0;
 }
 
@@ -374,17 +388,36 @@ union Incoming {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string prefix = "supervisor";
-    for (int opt; (opt = getopt(argc, argv, "o:")) != -1;) {
-        if (opt == 'o') prefix = optarg;
-        else return EXIT_FAILURE;
+    std::string prefix;
+    bool audit = false;
+    std::size_t capacity = kMaxRecords;
+    for (int opt; (opt = getopt(argc, argv, "o:n:")) != -1;) {
+        if (opt == 'o') {
+            prefix = optarg;
+            audit = true;
+        } else if (opt == 'n') {
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long long n = strtoull(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || optarg[0] == '-' || n == 0 ||
+                n > kMaxRecords) {
+                fprintf(stderr, "supervisor: -n must be between 1 and %zu\n", kMaxRecords);
+                return EXIT_FAILURE;
+            }
+            capacity = static_cast<std::size_t>(n);
+        } else {
+            return EXIT_FAILURE;
+        }
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
 
     Supervisor s;
     s.startNs = nowNs();
     s.lc.launcher = static_cast<std::int32_t>(getppid());
-    s.records.reserve(kMaxRecords);
+    if (audit) {
+        s.capacity = capacity;
+        s.records.reserve(capacity);
+    }
 
     // Fixed priority, set explicitly. The channel is created with FIXED_PRIORITY so the
     // receive loop does not take on the priority of whoever sends to it.
@@ -410,8 +443,11 @@ int main(int argc, char** argv) {
     its.it_interval.tv_nsec = static_cast<long>(p::tickMs) * 1000000L;
     if (timer_settime(timer, 0, &its, nullptr) == -1) die("timer_settime");
 
-    say(s, "ready: channel %d, priority %d, tick %u ms, launcher pid %d", chid, kSupervisorPriority,
-        p::tickMs, static_cast<int>(s.lc.launcher));
+    char logMode[64];
+    if (audit) snprintf(logMode, sizeof logMode, "%zu records (audit run)", s.capacity);
+    else snprintf(logMode, sizeof logMode, "none (demo run, not model-checked)");
+    say(s, "ready: channel %d, priority %d, tick %u ms, launcher pid %d, step log: %s", chid,
+        kSupervisorPriority, p::tickMs, static_cast<int>(s.lc.launcher), logMode);
 
     bool quit = false;
     while (!quit) {
@@ -468,11 +504,17 @@ int main(int argc, char** argv) {
     }
 
     timer_delete(timer);
-    say(s, "exit: %zu inputs logged%s, %" PRIu64 " timer overruns, max force age %u us, "
-           "%u refused messages",
-        s.records.size(), s.recordsFull ? " (LOG FULL, later inputs missing)" : "",
-        s.timerOverruns, s.maxForceAgeUs, s.unauthorized);
-    if (!writeLogs(s, prefix)) die("writing logs");
+    if (audit) {
+        say(s, "exit: %zu inputs logged%s, %" PRIu64 " timer overruns, max force age %u us, "
+               "%u refused messages",
+            s.records.size(), s.recordsFull ? " (LOG INCOMPLETE, later inputs missing)" : "",
+            s.timerOverruns, s.maxForceAgeUs, s.unauthorized);
+        if (!writeLogs(s, prefix)) die("writing logs");
+    } else {
+        say(s, "exit: no step log (demo run), %" PRIu64 " timer overruns, max force age %u us, "
+               "%u refused messages",
+            s.timerOverruns, s.maxForceAgeUs, s.unauthorized);
+    }
     name_detach(attach, 0);
     return s.recordsFull ? EXIT_FAILURE : EXIT_SUCCESS;
 }
