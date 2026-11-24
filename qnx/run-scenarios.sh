@@ -4,6 +4,9 @@
 # back to build/qnx/run/<selection>/. The logs are then replayed through the Lean model
 # (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py);
 # tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
+# Scenario trace-order also brings a kernel-trace capture; it is printed here with the SDP's
+# traceprinter and its order compared with the log (tests/check_order.py, docs/trace.md).
+# The capture and its printout stay under build/.
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
 #
@@ -20,7 +23,9 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 mkdir -p "$OUT"
-rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/transcript.txt
+# Deleted: the previous run's outputs for this selection, so no stale file is checked.
+rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
+      "$OUT"/*.kev.err "$OUT"/transcript.txt
 
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
 "${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
@@ -134,6 +139,68 @@ for pair in "1 command" "3 force"; do
     case "$verdict" in FAIL*) rc=1 ;; esac
     echo "dropped-line self-check: $verdict" | tee -a "$OUT/transcript.txt"
 done
+
+# Kernel order against the log, for the one captured scenario. The capture is printed on the
+# host; any failure to print it fails the check.
+ORDER=trace-order
+if [ -f "$OUT/$ORDER.trace" ]; then
+    echo "kernel-trace order ($ORDER):" | tee -a "$OUT/transcript.txt"
+    if [ ! -s "$OUT/$ORDER.kev" ]; then
+        rc=1
+        result="FAIL: no capture came back from the guest"
+    elif ! (. "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null && traceprinter -f "$OUT/$ORDER.kev" \
+                > "$OUT/$ORDER.kev.txt" 2> "$OUT/$ORDER.kev.err"); then
+        rc=1
+        result="FAIL: traceprinter could not print the capture: $(head -1 "$OUT/$ORDER.kev.err")"
+    else
+        result="$(python3 "$ROOT/tests/check_order.py" "$OUT" "$ORDER" 2>&1)" || rc=1
+    fi
+    printf '  %-26s %s\n' "$ORDER" "$(echo "$result" | head -1)" | tee -a "$OUT/transcript.txt"
+    echo "$result" | tail -n +2 | sed 's/^/                             /' | tee -a "$OUT/transcript.txt"
+
+    # The order check has to notice a damaged log. On copies: delete one tick line that is not
+    # the last, swap two adjacent lines of different kinds, cut the last ten lines; .trace and
+    # .times together each time. Each must turn agreement into disagreement.
+    damaged_log_check() {  # <label> <sed script for both log files>; sets `verdict`
+        local label="$1" script="$2" tmp="$ROOT/build/qnx/damaged-log" said
+        # Deleted: the scratch copy of the previous damaged-log case.
+        rm -rf "$tmp"
+        mkdir -p "$tmp"
+        cp "$OUT/$ORDER".{trace,times,pids,requests,kev.txt} "$OUT/$ORDER".*.sent "$OUT/transcript.txt" "$tmp/"
+        if ! python3 "$ROOT/tests/check_order.py" "$tmp" "$ORDER" >/dev/null 2>&1; then
+            verdict="FAIL ($label: the untouched copy does not agree)"
+            return
+        fi
+        if [ -z "$script" ]; then
+            verdict="FAIL ($label: no suitable line in the log)"
+            return
+        fi
+        sed -i "$script" "$tmp/$ORDER.trace" "$tmp/$ORDER.times"
+        if said="$(python3 "$ROOT/tests/check_order.py" "$tmp" "$ORDER" 2>&1)"; then
+            verdict="FAIL ($label and not noticed)"
+        else
+            verdict="PASS ($label: $(echo "$said" | head -1))"
+        fi
+    }
+    total="$(wc -l < "$OUT/$ORDER.trace")"
+    # Second tick line that has a later tick line; first line followed by a line of another kind.
+    tick="$(awk '$1 == "0" { if (++n == 2) at = NR; if (n == 3) { print at; exit } }' "$OUT/$ORDER.trace")"
+    swap="$(awk 'NR > 1 && prev != "R" && $1 != "R" && $1 != prev { print NR - 1; exit } { prev = $1 }' "$OUT/$ORDER.trace")"
+    damaged_log_check "tick line $tick deleted" "${tick:+${tick}d}"
+    case "$verdict" in FAIL*) rc=1 ;; esac
+    echo "order self-check: $verdict" | tee -a "$OUT/transcript.txt"
+    swap_script=""
+    [ -n "$swap" ] && swap_script="$swap{h;d};$((swap + 1)){G}"
+    damaged_log_check "lines $swap and $((${swap:-0} + 1)) swapped" "$swap_script"
+    case "$verdict" in FAIL*) rc=1 ;; esac
+    echo "order self-check: $verdict" | tee -a "$OUT/transcript.txt"
+    damaged_log_check "last 10 of $total lines cut" "$([ "$total" -gt 10 ] && echo "$((total - 9)),\$d")"
+    case "$verdict" in FAIL*) rc=1 ;; esac
+    echo "order self-check: $verdict" | tee -a "$OUT/transcript.txt"
+elif [ "$WHICH" = all ]; then
+    rc=1
+    echo "kernel-trace order: FAIL (scenario $ORDER left no log)" | tee -a "$OUT/transcript.txt"
+fi
 
 echo "transcript: $OUT/transcript.txt"
 exit "$rc"

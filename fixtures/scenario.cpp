@@ -9,6 +9,10 @@
 // ordered log for each scenario is written to <out-dir>/<name>.trace and .times, and each
 // fixture's own record of what it sent to <out-dir>/<name>.<role>.<n>.sent, n counting the
 // fixtures of that role in the order they were started (tests/check_senders.py).
+// <out-dir>/<name>.requests is the launcher's own record of what it sent, one line per
+// MsgSend written before the send (running number, message type, and role and pid for an
+// authorize); <out-dir>/<name>.pids names the processes of the scenario. Both are read by
+// tests/check_order.py, which compares the kernel trace of scenario trace-order with the log.
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -47,6 +51,9 @@ int gFixtures = 0;
 int gCoid = -1;
 int gFailures = 0;
 std::vector<pid_t> gChildren;
+std::string gPendingReport;     // report file of the fixture about to be started, for .pids
+std::FILE* gRequests = nullptr; // <out>/<scenario>.requests
+long gRequestNo = 0;
 
 std::uint64_t nowMs() {
     timespec ts;
@@ -78,6 +85,14 @@ pid_t spawn(const std::vector<std::string>& args) {
         exit(2);
     }
     gChildren.push_back(pid);
+    // <program> <pid> <its report file, or ->
+    if (std::FILE* f = fopen((gOut + "/" + gScenario + ".pids").c_str(), "a")) {
+        const std::size_t slash = gPendingReport.rfind('/');
+        fprintf(f, "%s %d %s\n", args[0].c_str(), static_cast<int>(pid),
+                gPendingReport.empty() ? "-" : gPendingReport.substr(slash == std::string::npos ? 0 : slash + 1).c_str());
+        fclose(f);
+    }
+    gPendingReport.clear();
     return pid;
 }
 
@@ -88,8 +103,24 @@ void stopChild(pid_t pid) {
         if (c == pid) c = -1;
 }
 
+// The launcher's record of its own sends. Buffered and written out in finish(): a write to
+// the disk per status poll would disturb the timing of every scenario.
+void noteRequest(std::uint16_t type, const char* role = nullptr, pid_t pid = 0) {
+    if (gRequests == nullptr) return;
+    ++gRequestNo;
+    if (role != nullptr) fprintf(gRequests, "%ld 0x%04x %s %d\n", gRequestNo, type, role, static_cast<int>(pid));
+    else fprintf(gRequests, "%ld 0x%04x\n", gRequestNo, type);
+}
+
+template <typename M>
+void noteSend(const M& m) { noteRequest(m.type); }
+void noteSend(const msg::Authorize& m) {
+    noteRequest(m.type, m.role == msg::Role::Producer ? "producer" : "force", m.pid);
+}
+
 template <typename M>
 bool request(const M& m, void* reply = nullptr, std::size_t size = 0) {
+    noteSend(m);
     return MsgSend(gCoid, &m, sizeof m, reply, size) != -1;
 }
 
@@ -117,6 +148,7 @@ msg::EventsReply readEvents(msg::EventCursor from, int coid = -1) {
     msg::EventsRequest m{msg::kEvents, 0, from};
     for (;;) {
         msg::EventsReply r{};
+        noteSend(m);
         if (MsgSend(coid == -1 ? gCoid : coid, &m, sizeof m, &r, sizeof r) == -1) {
             fprintf(stderr, "scenario: event request failed: %s\n", strerror(errno));
             exit(2);
@@ -220,12 +252,21 @@ bool neverActive(long ms, int* sawRecoveringOrigin = nullptr) {
 
 // Where the next fixture of this role writes its record of what it sent.
 std::string reportFile(const char* role, int& count) {
-    return gOut + "/" + gScenario + "." + role + "." + num(++count) + ".sent";
+    gPendingReport = gOut + "/" + gScenario + "." + role + "." + num(++count) + ".sent";
+    return gPendingReport;
 }
 
 pid_t startSupervisor(const std::string& name, const std::vector<std::string>& extra = {}) {
     gScenario = name;
     gProducers = gFixtures = 0;
+    gPendingReport.clear();
+    if (std::FILE* f = fopen((gOut + "/" + name + ".pids").c_str(), "w")) {
+        fprintf(f, "launcher %d -\n", static_cast<int>(getpid()));
+        fclose(f);
+    }
+    gRequestNo = 0;
+    gRequests = fopen((gOut + "/" + name + ".requests").c_str(), "w");
+    if (gRequests != nullptr) setvbuf(gRequests, nullptr, _IOFBF, 1 << 16);
     std::vector<std::string> args = {"supervisor", "-o", gOut + "/" + name};
     args.insert(args.end(), extra.begin(), extra.end());
     const pid_t pid = spawn(args);
@@ -270,6 +311,10 @@ void finish(pid_t supervisor) {
     }
     msg::Simple quit{msg::kQuit, 0};
     request(quit);
+    if (gRequests != nullptr) {
+        fclose(gRequests);
+        gRequests = nullptr;
+    }
     waitpid(supervisor, nullptr, 0);
     gChildren.clear();
     name_close(gCoid);
@@ -834,6 +879,73 @@ void eventsFlood() {
     finish(sup);
 }
 
+// The one scenario captured with the kernel tracer (docs/trace.md). The capture runs from
+// before the supervisor starts until after it has exited, so it holds both marker requests:
+// the first status request, sent before any fixture exists, and the quit request. No force
+// failure and no malformed command: tests/check_order.py derives "the run is Running" from
+// the senders' records and the kernel order alone.
+pid_t startKernelTrace(const std::string& file) {
+    const char* const argv[] = {"tracelogger", "-w", "-n", "0", "-f", file.c_str(), nullptr};
+    pid_t pid = -1;
+    const int rc = posix_spawnp(&pid, "tracelogger", nullptr, nullptr, const_cast<char* const*>(argv), environ);
+    if (rc != 0) {
+        fprintf(stderr, "scenario: cannot start tracelogger: %s\n", strerror(rc));
+        exit(2);
+    }
+    // The file appears before tracing is switched on; give it a moment more. Should the
+    // first marker be missed all the same, the order check fails on the missing marker.
+    for (int i = 0; i < 200 && access(file.c_str(), F_OK) != 0; ++i) sleepMs(10);
+    sleepMs(300);
+    return pid;
+}
+
+void traceOrder() {
+    const pid_t tracer = startKernelTrace(gOut + "/trace-order.kev");
+    const pid_t sup = startSupervisor("trace-order");
+    msg::StatusReply s = status();  // marker 1
+    check(s.run == msg::Run::WaitingForForce && s.runId == 0, "marker: first status request, before any run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+
+    startFixture();
+    expectRun("run 1 starts on the first fresh force reading", msg::Run::Running, 500);
+    const pid_t p1 = startProducer("1:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+
+    printf("scenario   -- an unauthorized producer sends 5 commands; one event request\n");
+    const std::uint32_t refusedBefore = status().unauthorized;
+    refusedCommands(5);
+    const msg::EventsReply ev = readEvents({0, 0});
+    s = status();
+    check(s.unauthorized - refusedBefore == 5 && ev.count > 0, "5 commands refused, events readable",
+          num(s.unauthorized - refusedBefore) + " refused, " + num(ev.count) + " events");
+
+    printf("scenario   -- restart while RUNNING\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    const long took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; });
+    check(took >= 0, "run 2 starts after the fixture echoes", num(took) + " ms");
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+
+    printf("scenario   -- a second producer is authorized while RUNNING\n");
+    const std::uint32_t before = status().unauthorized;
+    startProducer("1:0:20");
+    sleepMs(150);
+    s = status();
+    check(s.unauthorized > before, "the first producer's commands are now refused",
+          num(s.unauthorized - before) + " refused");
+    stopChild(p1);
+    expectMode("ACTIVE with the second producer", kActive, 1000);
+    sleepMs(100);
+    finish(sup);  // marker 2: the quit request
+
+    sleepMs(100);
+    kill(tracer, SIGTERM);
+    int st = 0;
+    waitpid(tracer, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "tracelogger stopped and wrote the capture",
+          WIFEXITED(st) ? "exit " + num(WEXITSTATUS(st)) : std::string("killed by a signal"));
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -860,6 +972,7 @@ const Entry kScenarios[] = {
     {"events-overflow", eventsOverflow},
     {"events-old-run", eventsOldRun},
     {"events-flood", eventsFlood},
+    {"trace-order", traceOrder},
 };
 
 }  // namespace

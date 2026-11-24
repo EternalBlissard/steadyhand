@@ -58,8 +58,9 @@ if [ "$MODE" != host ]; then
         echo "target     $verdict  ${summary:-no summary line}"
         echo "model      $agree log(s) agree with the Lean model, $badlogs with a mismatch or violation"
         echo "senders    $(grep -c 'senders agree' "$OUT/target.log") log(s) agree with the fixtures' records, $(grep -c 'senders DISAGREE' "$OUT/target.log") disagree; dropped-line self-check $(grep -c 'dropped-line self-check: PASS' "$OUT/target.log")/2"
+        echo "order      $(grep -Eo 'kernel order (agrees|DISAGREES|NOT CHECKED)[^(]*' "$OUT/target.log" | head -1 | sed 's/ *$//; s/^$/no order line/' | grep . || echo 'no order line'); self-check $(grep -c 'order self-check: PASS' "$OUT/target.log")/3"
         if [ "$verdict" = FAIL ]; then
-            grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders|senders DISAGREE|self-check: FAIL' "$OUT/target.log" | head -8 | sed 's/^/           /'
+            grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders|senders DISAGREE|kernel order DISAGREES|kernel-trace order: FAIL|self-check: FAIL' "$OUT/target.log" | head -8 | sed 's/^/           /'
             echo "           full output: build/check/target.log"
         fi
     else
