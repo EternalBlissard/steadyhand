@@ -23,7 +23,7 @@ mkdir -p "$OUT"
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/transcript.txt
 
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
-"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {
     echo "# steadyhand first-loop transcript"

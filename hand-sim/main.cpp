@@ -1,0 +1,185 @@
+// hand-sim: the simulated hand and its force sensor. It takes the place of
+// fixtures/force_fixture.cpp in the real pipeline and speaks the same Force / ForceReply
+// messages.
+//
+//   hand-sim [-p <period-ms>] [-o <contact-angle>|none] [-r <report-file>]
+//
+// Every period it advances the plant by one step (hand-sim/plant.h), sends the force
+// reading with a CLOCK_MONOTONIC timestamp and a strictly increasing sample number, and
+// takes one complete copy of the actuator snapshot from the reply. A reply is used only
+// after acceptReply() passed it; a refused reply changes nothing in the plant and is
+// counted. A reply is not proof that the supervisor's targets were applied, and not every
+// intermediate generation is applied: only the newest snapshot at each exchange.
+//
+// Reset handshake: when an accepted reply announces a pending run id the hand has not
+// reset for, the plant goes to the rest pose and that id is sent as runEcho from the next
+// sample on. Same rule at power-on. Until then a gripping hand keeps gripping.
+//
+//   -p ms    send period, default 10
+//   -o a     the object's contact angle in joint units (default 500); `none`: empty hand
+//   -r f     the simulator's own record of what it sent, for tests/check_senders.py, in the
+//            format of the force fixture: `S <sampleSeq>` before each send and
+//            `A <sampleSeq> <outcome> <runId> <value>` after the reply, outcome refused,
+//            waiting, failed or run. Each line is flushed at once, because the process is
+//            ended with SIGKILL.
+//
+// Reply length: the supervisor replies with status EOK, so MsgSend does not return the
+// number of bytes. The reply buffer is larger than the message and filled with a marker
+// byte before each send; the length is taken as the end of the last byte that changed. A
+// reply whose own last bytes equal the marker is read as too short and refused: the error
+// is on the safe side.
+//
+// Runs until killed.
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+#include <unistd.h>
+
+#include "../common/messages.h"
+#include "plant.h"
+
+using namespace steadyhand;
+
+namespace {
+
+constexpr unsigned char kMarker = 0xA5;
+constexpr std::size_t kReplySlack = 16;
+
+std::uint64_t nowNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+void sleepUntilNs(std::uint64_t t) {
+    const timespec ts{static_cast<time_t>(t / 1000000000ull), static_cast<long>(t % 1000000000ull)};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    long periodMs = 10;
+    const char* reportPath = nullptr;
+    sim::Plant plant;
+    for (int opt; (opt = getopt(argc, argv, "p:o:r:")) != -1;) {
+        if (opt == 'p') {
+            periodMs = atol(optarg);
+        } else if (opt == 'o') {
+            if (strcmp(optarg, "none") == 0) {
+                plant.hasObject = false;
+            } else {
+                char* end = nullptr;
+                const long angle = strtol(optarg, &end, 10);
+                if (end == optarg || *end != '\0' || angle < 0 || angle > 900) {
+                    fprintf(stderr, "hand-sim: -o wants an angle 0..900 or `none`\n");
+                    return 2;
+                }
+                plant.contact = static_cast<std::uint32_t>(angle);
+            }
+        } else if (opt == 'r') {
+            reportPath = optarg;
+        } else {
+            return 2;
+        }
+    }
+    if (periodMs < 1) {
+        fprintf(stderr, "hand-sim: -p wants a period of at least 1 ms\n");
+        return 2;
+    }
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    FILE* report = nullptr;
+    if (reportPath != nullptr && (report = fopen(reportPath, "w")) == nullptr) {
+        fprintf(stderr, "hand-sim: %s: %s\n", reportPath, strerror(errno));
+        return 1;
+    }
+
+    int coid = -1;
+    for (int i = 0; i < 100 && coid == -1; ++i) {
+        coid = name_open(msg::kSupervisorName, 0);
+        if (coid == -1) usleep(20000);
+    }
+    if (coid == -1) {
+        fprintf(stderr, "hand-sim: name_open: %s\n", strerror(errno));
+        return 1;
+    }
+
+    msg::ForceReply applied{};  // the last accepted reply
+    bool haveReply = false;
+    std::uint32_t sample = 0;
+    std::uint32_t echo = 0;  // newest pending run id the plant has reset for
+    long refusedReplies = 0;
+    const std::uint64_t periodNs = static_cast<std::uint64_t>(periodMs) * 1000000ull;
+    std::uint64_t next = nowNs();
+
+    for (;;) {
+        msg::Force m{};
+        m.type = msg::kForce;
+        m.sampleSeq = ++sample;
+        m.runEcho = echo;
+        // The record is written before the plant step and the timestamp, so the file write
+        // does not add to the sample's age.
+        if (report != nullptr) {
+            fprintf(report, "S %u\n", m.sampleSeq);
+            fflush(report);
+        }
+        m.value = sim::stepPlant(plant);
+        m.timestampNs = nowNs();
+
+        unsigned char buf[sizeof(msg::ForceReply) + kReplySlack];
+        memset(buf, kMarker, sizeof buf);
+        if (MsgSend(coid, &m, sizeof m, buf, sizeof buf) == -1) {
+            if (errno != EPERM) {
+                fprintf(stderr, "hand-sim: MsgSend: %s\n", strerror(errno));
+                return 1;
+            }
+            // Not the authorized force source (yet): nothing to apply.
+            if (report != nullptr) {
+                fprintf(report, "A %u refused 0 %u\n", m.sampleSeq, m.value);
+                fflush(report);
+            }
+        } else {
+            long len = static_cast<long>(sizeof buf);
+            while (len > 0 && buf[len - 1] == kMarker) --len;
+            msg::ForceReply r{};
+            memcpy(&r, buf, sizeof r);
+            if (report != nullptr) {
+                // What the supervisor said about this sample, also when the snapshot in the
+                // same reply is refused below.
+                const char* outcome = r.run == msg::Run::Running ? "run"
+                                      : r.run == msg::Run::Failed ? "failed" : "waiting";
+                fprintf(report, "A %u %s %u %u\n", m.sampleSeq, outcome, r.runId, m.value);
+                fflush(report);
+            }
+            if (sim::acceptReply(haveReply ? &applied : nullptr, buf, len)) {
+                applied = r;
+                haveReply = true;
+                sim::apply(plant, r);
+                if (r.run == msg::Run::WaitingForForce && r.pendingRunId != 0 && r.pendingRunId != echo) {
+                    // A new trial: back to the rest pose, let go, then echo the id.
+                    sim::reset(plant);
+                    echo = r.pendingRunId;
+                    printf("hand-sim: reset for pending run %u (sample %u was sent before it)\n", echo, sample);
+                }
+            } else {
+                ++refusedReplies;
+                if (refusedReplies <= 5 || refusedReplies % 100 == 0)
+                    printf("hand-sim: reply refused, %ld so far (%ld bytes, run %u gen %u)\n", refusedReplies, len,
+                           r.runId, r.generation);
+            }
+        }
+
+        // Fixed cadence. After a stop longer than a period the schedule starts again from
+        // now: no burst of late samples.
+        next += periodNs;
+        const std::uint64_t now = nowNs();
+        if (next <= now) next = now + periodNs;
+        sleepUntilNs(next);
+    }
+}

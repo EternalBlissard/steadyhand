@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring trace-qnx qnx scenarios test-host clean check check-host status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant trace-qnx qnx scenarios test-host clean check check-host status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -46,6 +46,13 @@ build/event_ring_test: tests/event_ring_test.cpp supervisor/event_ring.cpp super
 event-ring: build/event_ring_test           ## host tests for the supervisor's event ring
 	./build/event_ring_test
 
+build/plant_test: tests/plant_test.cpp hand-sim/plant.cpp hand-sim/plant.h common/messages.h common/params.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tests/plant_test.cpp hand-sim/plant.cpp
+
+plant: build/plant_test                     ## host tests for the simulated hand
+	./build/plant_test
+
 trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C++ twin
 	./build/trace_replay < build/trace.txt
 
@@ -63,13 +70,18 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 	diff build/qnx/replay.out build/replay-host.out
 	@head -1 build/qnx/replay.out; echo "guest report identical to host report"
 
-QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/scenario
+QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
+           build/qnx/scenario
 QNX_DEPS = common/messages.h common/params.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
                       supervisor/event_ring.cpp supervisor/event_ring.h supervisor/step.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/event_ring.cpp supervisor/step.cpp
+
+build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h $(QNX_DEPS)
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ hand-sim/main.cpp hand-sim/plant.cpp
 
 build/qnx/%: fixtures/%.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
@@ -83,7 +95,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring       ## everything that runs without QNX
+test-host: proofs trace run-control event-ring plant       ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.

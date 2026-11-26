@@ -249,6 +249,15 @@ pid_t startFixture(const std::vector<std::string>& extra = {}) {
     return pid;
 }
 
+// The simulated hand in place of the fixture: same role, same record naming.
+pid_t startHandSim(const std::vector<std::string>& extra = {}) {
+    std::vector<std::string> args = {"hand-sim", "-r", reportFile("force", gFixtures)};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
+    authorize(msg::Role::ForceSource, pid);
+    return pid;
+}
+
 // Start a producer that waits `delayMs` before its first command, and make it the
 // authorized session. The delay guarantees authorization lands before the first command.
 pid_t startProducer(const std::string& segment, long delayMs = 60, const std::vector<std::string>& extra = {}) {
@@ -834,6 +843,152 @@ void eventsFlood() {
     finish(sup);
 }
 
+// ---- the same flows with hand-sim as the force source --------------------------------
+
+std::string joints(const msg::StatusReply& s) {
+    return num(s.thumb) + " " + num(s.fingers[0]) + " " + num(s.fingers[1]) + " " + num(s.fingers[2]) + " " +
+           num(s.fingers[3]);
+}
+
+// Grip an object and let it go; then an empty hand closes fully and reads no force.
+void simGrip() {
+    const pid_t sup = startSupervisor("sim-grip");
+    const pid_t sim = startHandSim();
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    const pid_t p1 = startProducer("1:0:20", 60, {"2:100:20"});  // grip for 2 s, then open
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+    check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+          num(took) + " ms, force " + num(s.lastForce));
+    took = waitFor(4000, [](const msg::StatusReply& r) { return r.target == 1 && r.lastForce == 0; }, &s);
+    check(took >= 0 && s.run == msg::Run::Running && s.mode == kActive, "hand opens and the force goes back to 0",
+          num(took) + " ms, target " + num(s.target) + ", force " + num(s.lastForce));
+
+    printf("scenario   -- replace hand-sim with one that has no object; restart\n");
+    stopChild(p1);
+    stopChild(sim);
+    expectRun("run 1 ends FAILED when its force source is gone", msg::Run::Failed, 400);
+    startHandSim({"-o", "none"});
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; });
+    check(took >= 0, "run 2 starts on the empty hand", num(took) + " ms");
+    startProducer("2:0:20");
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    std::uint32_t largest = 0;
+    long polls = 0;
+    took = waitFor(
+        3000,
+        [&](const msg::StatusReply& r) {
+            ++polls;
+            if (r.lastForce > largest) largest = r.lastForce;
+            return r.thumb == 900 && r.fingers[0] == 900 && r.fingers[1] == 900 && r.fingers[2] == 900 &&
+                   r.fingers[3] == 900;
+        },
+        &s);
+    check(took >= 0, "the gripping gesture closes the commanded joints fully", num(took) + " ms, joints " + joints(s));
+    sleepMs(300);  // time for the plant to follow
+    s = status();
+    if (s.lastForce > largest) largest = s.lastForce;
+    check(largest == 0 && s.run == msg::Run::Running && s.mode == kActive,
+          "the empty hand reads force 0 at every pose on the way and when closed",
+          "largest force " + num(largest) + " over " + num(polls + 1) + " polls");
+    finish(sup);
+}
+
+// forceLoss() with hand-sim. Empty: no object and the hand open.
+void simForceLoss(bool gripping) {
+    const pid_t sup = startSupervisor(gripping ? "sim-force-loss-gripping" : "sim-force-loss-empty");
+    const pid_t sim = gripping ? startHandSim() : startHandSim({"-o", "none"});
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    startProducer(gripping ? "2:0:20" : "1:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    if (gripping) {
+        const long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+        check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+              num(took) + " ms, force " + num(s.lastForce));
+    } else {
+        const long took = waitFor(1000, [](const msg::StatusReply& r) { return r.target == 1; }, &s);
+        check(took >= 0 && s.lastForce == 0, "hand open and empty, force 0", "force " + num(s.lastForce));
+    }
+
+    printf("scenario   -- stop hand-sim with SIGSTOP\n");
+    kill(sim, SIGSTOP);
+    expectRun("stale force latches FAILED", msg::Run::Failed, 400);
+    s = status();
+    check(s.failReason == msg::FailReason::ForceStale, "reason recorded as stale force",
+          "reason " + num(static_cast<int>(s.failReason)));
+
+    printf("scenario   -- force feedback returns\n");
+    kill(sim, SIGCONT);
+    sleepMs(300);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && s.pendingRunId == 0,
+          "returning feedback does not resume the run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+    const std::uint32_t noRunBefore = s.commandsNoRun;
+    sleepMs(100);
+    check(status().commandsNoRun > noRunBefore, "commands are disabled while FAILED",
+          num(status().commandsNoRun - noRunBefore) + " answered as no-run");
+
+    printf("scenario   -- explicit restart\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    const long took =
+        waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
+    check(took >= 0, "restart plus a fresh force reading after the reset starts run 2", num(took) + " ms");
+    check(s.lastForce == 0, "run 2 starts on the reset force reading", "lastForce " + num(s.lastForce));
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    finish(sup);
+}
+
+// The force source dies while the hand grips. A new process alone resumes nothing; after an
+// explicit restart, run 2 starts only once the new process has echoed the pending id.
+void simConsumerLoss() {
+    const pid_t sup = startSupervisor("sim-consumer-loss");
+    const pid_t sim = startHandSim();
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    startProducer("2:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+    check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+          num(took) + " ms, force " + num(s.lastForce));
+
+    printf("scenario   -- kill hand-sim (hand gripping)\n");
+    stopChild(sim);
+    expectRun("loss of the force source latches FAILED", msg::Run::Failed, 400);
+    s = status();
+    check(s.failReason == msg::FailReason::ForceStale, "reason recorded as stale force",
+          "reason " + num(static_cast<int>(s.failReason)));
+
+    printf("scenario   -- a new hand-sim is started and authorized\n");
+    startHandSim();
+    sleepMs(300);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && s.pendingRunId == 0,
+          "a new force source does not resume the run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+
+    printf("scenario   -- explicit restart\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    s = status();  // same thread as the restart: no force sample can have been handled between
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+          "restart announces pending run 2 and waits",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
+    took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
+    check(took >= 0, "run 2 starts after the new hand-sim echoes", num(took) + " ms");
+    check(s.forceWaiting >= 1 && s.lastWaitingEcho != 2,
+          "its sample without the echo was answered waiting and did not start run 2",
+          num(s.forceWaiting) + " waiting, echo " + num(s.lastWaitingEcho));
+    check(s.lastForce == 0, "run 2 starts on the reset force reading", "lastForce " + num(s.lastForce));
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    finish(sup);
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -860,6 +1015,10 @@ const Entry kScenarios[] = {
     {"events-overflow", eventsOverflow},
     {"events-old-run", eventsOldRun},
     {"events-flood", eventsFlood},
+    {"sim-grip", simGrip},
+    {"sim-force-loss-gripping", [] { simForceLoss(true); }},
+    {"sim-force-loss-empty", [] { simForceLoss(false); }},
+    {"sim-consumer-loss", simConsumerLoss},
 };
 
 }  // namespace
