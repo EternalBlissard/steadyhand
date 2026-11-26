@@ -32,6 +32,70 @@ image = (
 )
 
 
+def _ml():
+    """numpy and the training module, inside a container."""
+    import sys
+
+    if "/root/sh_ml" not in sys.path:
+        sys.path.insert(0, "/root/sh_ml")
+    import numpy as np
+
+    import train
+
+    return np, train
+
+
+def load_features(sessions=SESSIONS) -> dict:
+    """{(session, participant): (x, gesture, trial)}. Opens sessions 1 and 2 only."""
+    np, _ = _ml()
+    data = {}
+    for s in sessions:
+        assert s in SESSIONS, "session 3 is the untouched test set"
+        for part in range(1, N_PARTICIPANTS + 1):
+            d = np.load(f"{VOL}/features/s{s}_p{part}.npz")
+            data[(s, part)] = (d["x"], d["gesture"], d["trial"])
+    return data
+
+
+def subset(data, key, gestures, trial_ok=None):
+    """Windows of one recording for `gestures` (GRABMyo numbers, class order) -> (x, y)."""
+    np, _ = _ml()
+    x, g, t = data[key]
+    m = np.isin(g, gestures)
+    if trial_ok is not None:
+        m &= trial_ok(t)
+    lut = {gg: i for i, gg in enumerate(gestures)}
+    return x[m], np.array([lut[v] for v in g[m]])
+
+
+def pooled(data, gestures, tr, ev):
+    """One model for everybody: train on session `tr`, evaluate on session `ev`."""
+    np, train = _ml()
+    xt, yt = zip(*[subset(data, (tr, p), gestures) for p in range(1, N_PARTICIPANTS + 1)])
+    model, mean, std = train.train_mlp(np.concatenate(xt), np.concatenate(yt), len(gestures))
+    ys, ps, cs, gs = [], [], [], []
+    for p in range(1, N_PARTICIPANTS + 1):
+        xe, ye = subset(data, (ev, p), gestures)
+        pred, conf = train.predict(model, mean, std, xe)
+        ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
+    return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
+
+
+def per_user(data, gestures, train_key, eval_key, train_ok=None, eval_ok=None):
+    """One model per participant, seed = participant number.
+    train_key / eval_key: functions participant -> (session, participant)."""
+    np, train = _ml()
+    ys, ps, cs, gs = [], [], [], []
+    for p in range(1, N_PARTICIPANTS + 1):
+        xt, yt = subset(data, train_key(p), gestures, train_ok)
+        xe, ye = subset(data, eval_key(p), gestures, eval_ok)
+        model, mean, std = train.train_mlp(xt, yt, len(gestures), seed=p,
+                                           epochs=train.PER_USER_EPOCHS)
+        pred, conf = train.predict(model, mean, std, xe)
+        ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
+    return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
+
+
 @app.function(image=image, volumes={VOL: volume}, cpu=1.0, memory=2048, timeout=900,
               max_containers=10)
 def extract(session: int, participant: int) -> int:
@@ -103,8 +167,8 @@ def train_and_report() -> dict:
 
     everything = lambda t: np.ones(len(t), dtype=bool)  # noqa: E731
     all17 = list(range(1, 18))
-    six_names = list(train.SIX_GESTURES)
-    six = [train.SIX_GESTURES[n] for n in six_names]
+    six_names = list(train.GESTURES)
+    six = list(train.GESTURES.values())
 
     report = {
         "note": "Sessions 1 and 2 only. Session 3 was not read.",
@@ -127,61 +191,24 @@ def train_and_report() -> dict:
 def per_user_and_gesture_sets() -> dict:
     """Two follow-up questions, sessions 1 and 2 only:
     A. one model per participant (train on their day 1, test on their day 2)
-    B. replacing the lateral grip, which the pooled model confuses with hand close
+    B. replacing the key grip, which the pooled model confuses with hand close
     """
-    import sys
-
-    sys.path.insert(0, "/root/sh_ml")
-    import numpy as np
     import torch
 
-    import train
-
+    _, train = _ml()
     torch.set_num_threads(8)
     volume.reload()
-    data = {}
-    for s in SESSIONS:
-        for part in range(1, N_PARTICIPANTS + 1):
-            d = np.load(f"{VOL}/features/s{s}_p{part}.npz")
-            data[(s, part)] = (d["x"], d["gesture"], d["trial"])
-
-    def subset(key, gestures, trial_ok=lambda t: np.ones(len(t), dtype=bool)):
-        x, g, t = data[key]
-        m = np.isin(g, gestures) & trial_ok(t)
-        lut = {gg: i for i, gg in enumerate(gestures)}
-        return x[m], np.array([lut[v] for v in g[m]])
-
-    def pooled(gestures, tr, ev):
-        xt, yt = zip(*[subset((tr, p), gestures) for p in range(1, N_PARTICIPANTS + 1)])
-        model, mean, std = train.train_mlp(np.concatenate(xt), np.concatenate(yt), len(gestures))
-        ys, ps, cs, gs = [], [], [], []
-        for p in range(1, N_PARTICIPANTS + 1):
-            xe, ye = subset((ev, p), gestures)
-            pred, conf = train.predict(model, mean, std, xe)
-            ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
-        return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
-
-    def per_user(gestures, train_key, eval_key, train_ok=None, eval_ok=None):
-        """train_key / eval_key: functions participant -> (session, participant)."""
-        ys, ps, cs, gs = [], [], [], []
-        for p in range(1, N_PARTICIPANTS + 1):
-            xt, yt = subset(train_key(p), gestures, *([train_ok] if train_ok else []))
-            xe, ye = subset(eval_key(p), gestures, *([eval_ok] if eval_ok else []))
-            model, mean, std = train.train_mlp(xt, yt, len(gestures), seed=p,
-                                               epochs=train.PER_USER_EPOCHS)
-            pred, conf = train.predict(model, mean, std, xe)
-            ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
-        return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
+    data = load_features()
 
     report = {"note": "Sessions 1 and 2 only. Session 3 was not read.",
               "per_user_epochs": train.PER_USER_EPOCHS, "sets": {}}
     for name, gestures in train.GESTURE_SETS.items():
         report["sets"][name] = {
             "gestures": gestures,
-            "pooled_s1_to_s2": pooled(gestures, 1, 2),
-            "per_user_s1_to_s2": per_user(gestures, lambda p: (1, p), lambda p: (2, p)),
-            "per_user_s2_to_s1": per_user(gestures, lambda p: (2, p), lambda p: (1, p)),
-            "per_user_within_s1": per_user(gestures, lambda p: (1, p), lambda p: (1, p),
+            "pooled_s1_to_s2": pooled(data, gestures, 1, 2),
+            "per_user_s1_to_s2": per_user(data, gestures, lambda p: (1, p), lambda p: (2, p)),
+            "per_user_s2_to_s1": per_user(data, gestures, lambda p: (2, p), lambda p: (1, p)),
+            "per_user_within_s1": per_user(data, gestures, lambda p: (1, p), lambda p: (1, p),
                                            lambda t: t <= 5, lambda t: t >= 6),
         }
     os.makedirs(f"{VOL}/reports", exist_ok=True)
@@ -189,6 +216,76 @@ def per_user_and_gesture_sets() -> dict:
         json.dump(report, f, indent=1)
     volume.commit()
     return report
+
+
+@app.function(image=image, volumes={VOL: volume}, cpu=8.0, memory=8192, timeout=3600)
+def per_person_report() -> dict:
+    """The decided configuration: `train.GESTURES`, one model per participant.
+    Sessions 1 and 2 only."""
+    import torch
+
+    _, train = _ml()
+    torch.set_num_threads(8)
+    volume.reload()
+    data = load_features()
+    assert all(s in SESSIONS for s, _ in data)
+    names = list(train.GESTURES)
+    gestures = list(train.GESTURES.values())
+
+    report = {
+        "note": "Sessions 1 and 2 only. Session 3 was not read.",
+        "gesture_names": names,
+        "gesture_numbers": gestures,
+        "model": {"hidden": list(train.HIDDEN)},
+        "per_person": {"epochs": train.PER_USER_EPOCHS, "seed": "participant number"},
+        "pooled": {"epochs": train.EPOCHS, "seed": 0},
+        "evaluations": {
+            "per_person_s1_to_s2": per_user(data, gestures, lambda p: (1, p), lambda p: (2, p)),
+            "per_person_s2_to_s1": per_user(data, gestures, lambda p: (2, p), lambda p: (1, p)),
+            "per_person_within_s1": per_user(data, gestures, lambda p: (1, p), lambda p: (1, p),
+                                             lambda t: t <= 5, lambda t: t >= 6),
+            "pooled_s1_to_s2": pooled(data, gestures, 1, 2),
+        },
+    }
+    os.makedirs(f"{VOL}/reports", exist_ok=True)
+    with open(f"{VOL}/reports/per_person.json", "w") as f:
+        json.dump(report, f, indent=1)
+    volume.commit()
+    return report
+
+
+@app.local_entrypoint()
+def per_person(save: str = ""):
+    """modal run ml/modal_train.py::per_person [--save build/ml/per_person.json]"""
+    r = per_person_report.remote()
+    names = r["gesture_names"]
+    print(r["note"])
+    print("gestures:", dict(zip(names, r["gesture_numbers"])))
+    print(f"per person: {r['per_person']['epochs']} epochs, seed = participant number; "
+          f"pooled: {r['pooled']['epochs']} epochs, seed {r['pooled']['seed']}")
+    for key, v in r["evaluations"].items():
+        pa = v["participant_accuracy"]
+        print(f"{key:21s} acc {v['accuracy']:.3f}  per person min {pa['min']:.3f} "
+              f"p25 {pa['p25']:.3f} median {pa['median']:.3f} max {pa['max']:.3f}  "
+              f"conf>={v['confidence_floor']}: {v['share_above_floor']:.3f} of windows, acc there "
+              f"{v['accuracy_above_floor']:.3f}, wrong+confident {v['wrong_and_above_floor']:.3f}  "
+              f"windows {v['n_windows']}")
+    e = r["evaluations"]["per_person_s1_to_s2"]
+    print("per_person_s1_to_s2 recall:",
+          {n: round(x, 3) for n, x in zip(names, e["recall_per_class"])})
+    print("per_person_s1_to_s2 confusion (rows true, columns predicted):")
+    for n, row in zip(names, e["confusion"]):
+        print(f"  {n:16s}", row)
+    each = {int(p): a for p, a in e["participant_accuracy_each"].items()}
+    print("per_person_s1_to_s2 accuracy by participant:",
+          {p: round(a, 3) for p, a in sorted(each.items())})
+    print("per_person_s1_to_s2 participants below 0.8:",
+          {p: round(a, 3) for p, a in sorted(each.items()) if a < 0.8})
+    if save:
+        os.makedirs(os.path.dirname(save) or ".", exist_ok=True)
+        with open(save, "w") as f:
+            json.dump(r, f, indent=1)
+        print("saved", save)
 
 
 @app.local_entrypoint()
