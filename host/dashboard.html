@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>steadyhand dashboard</title>
+<style>
+/* Tokens. Every colour literal of the page lives in this block. */
+:root {
+  --ground: #0E1116;
+  --surface: #171B22;
+  --text: #E8EDF2;
+  --muted: #9AA6B2;
+  --hairline: #2A313B;
+  --mode-active: #3FB950;
+  --mode-hold-safe: #E3A008;
+  --mode-relax-safe: #4C9AFF;
+  --mode-recovering: #94A3B8;
+  --mode-failed: #F85149;
+
+  --s1: 8px;
+  --s2: 16px;
+  --s3: 24px;
+  --s4: 32px;
+  --s5: 40px;
+  --s6: 48px;
+  --s8: 64px;
+
+  --font-ui: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+
+  --fs-small: 18px;   /* smallest size on the page */
+  --fs-body: 20px;
+  --fs-title: 24px;
+  --fs-incident: 32px;
+  --fs-force: 40px;
+  --fs-badge: 44px;
+
+  --frame-w: 1920px;
+  --frame-h: 1080px;
+  --source-h: 72px;
+  --faults-h: 120px;
+  --left-w: 1056px;   /* 55% of the frame */
+  --incident-h: 224px;
+
+  color-scheme: dark;
+  scrollbar-color: var(--hairline) var(--ground);
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--ground);
+}
+
+::selection { background: var(--mode-relax-safe); color: var(--ground); }
+::-webkit-scrollbar { width: var(--s1); height: var(--s1); }
+::-webkit-scrollbar-track { background: var(--ground); }
+::-webkit-scrollbar-thumb { background: var(--hairline); }
+:focus-visible { outline: 2px solid var(--mode-relax-safe); outline-offset: 2px; }
+
+/* Frame: one fixed 1920x1080 grid, four regions (the right column holds two). */
+#frame {
+  width: var(--frame-w);
+  height: var(--frame-h);
+  overflow: hidden;
+  background: var(--ground);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  line-height: 1.4;
+  display: grid;
+  grid-template-columns: var(--left-w) 1fr;
+  grid-template-rows: var(--source-h) var(--incident-h) 1fr var(--faults-h);
+  grid-template-areas:
+    "source source"
+    "hand   incident"
+    "hand   diagnostics"
+    "faults faults";
+}
+
+#region-source      { grid-area: source; }
+#region-hand        { grid-area: hand; }
+#region-incident    { grid-area: incident; }
+#region-diagnostics { grid-area: diagnostics; }
+#region-faults      { grid-area: faults; }
+
+.num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.label {
+  font-size: var(--fs-small);
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
+
+/* Source bar */
+#region-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--s4);
+  border-bottom: 1px solid var(--hairline);
+}
+#region-source .pair { display: flex; align-items: baseline; gap: var(--s2); }
+#source-label, #connection-label { font-size: var(--fs-title); }
+
+/* Hand and force */
+#region-hand {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  padding: var(--s4);
+  border-right: 1px solid var(--hairline);
+}
+#mode-row { display: flex; align-items: center; gap: var(--s3); }
+#mode-badge {
+  font-size: var(--fs-badge);
+  font-weight: 600;
+  line-height: 1;
+  padding: var(--s2) var(--s3);
+  border: 2px solid transparent;
+  letter-spacing: 0.02em;
+}
+#mode-progress { font-size: var(--fs-title); color: var(--muted); display: none; }
+
+#hand-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+}
+#hand { height: 560px; width: auto; }
+#hand .bone {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 3;
+  stroke-linejoin: round;
+}
+#hand-hatch { position: absolute; inset: 0; display: none; }
+
+#force-row { display: flex; align-items: baseline; gap: var(--s2); }
+#force-value { font-size: var(--fs-force); line-height: 1; }
+#force-unit { font-size: var(--fs-title); color: var(--muted); }
+
+/* Incident explanation */
+#region-incident {
+  padding: var(--s4);
+  border-bottom: 1px solid var(--hairline);
+}
+#incident-sentence { margin: 0; font-size: var(--fs-incident); line-height: 1.25; }
+
+/* Diagnostics */
+#region-diagnostics { padding: var(--s4); }
+#diag-rows { margin: 0 0 var(--s5) 0; }
+#diag-rows .row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: var(--s1) 0;
+  border-bottom: 1px solid var(--hairline);
+}
+#diag-rows dt { color: var(--muted); }
+#diag-rows dd { margin: 0; font-size: var(--fs-title); }
+#events { list-style: none; margin: 0; padding: 0; }
+#events li { padding: var(--s1) 0; font-size: var(--fs-small); white-space: pre; }
+
+/* Fault toolbar: the only container on the page */
+#region-faults {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 0 var(--s4);
+  background: var(--surface);
+  border-top: 1px solid var(--hairline);
+}
+#region-faults .label { margin-right: var(--s2); }
+#region-faults button {
+  flex: 1;
+  height: var(--s8);
+  font: inherit;
+  font-size: var(--fs-body);
+  color: var(--text);
+  background: var(--ground);
+  border: 1px solid var(--hairline);
+  border-radius: 0;
+}
+
+/* States (DD-7): five modes, WAITING, STALE, DISCONNECTED. */
+.state-active #mode-badge       { background: var(--mode-active);     color: var(--ground); }
+.state-hold-safe #mode-badge    { background: var(--mode-hold-safe);  color: var(--ground); }
+.state-relax-safe #mode-badge   { background: var(--mode-relax-safe); color: var(--ground); }
+.state-recovering #mode-badge   { background: var(--mode-recovering); color: var(--ground); }
+.state-recovering #mode-progress { display: block; }
+.state-failed #mode-badge       { background: var(--mode-failed);     color: var(--ground); }
+
+.state-waiting #mode-badge {
+  background: transparent;
+  color: var(--text);
+  border-color: var(--muted);
+}
+
+.state-stale #mode-badge {
+  color: var(--text);
+  border-color: var(--muted);
+  background: repeating-linear-gradient(135deg, var(--hairline) 0 8px, transparent 8px 16px);
+}
+.state-stale #hand { opacity: 0.35; }
+.state-stale #hand-hatch {
+  display: block;
+  background: repeating-linear-gradient(135deg, var(--hairline) 0 8px, transparent 8px 16px);
+  opacity: 0.6;
+}
+
+.state-disconnected #mode-badge {
+  background: transparent;
+  color: var(--mode-failed);
+  border-color: var(--mode-failed);
+}
+.state-disconnected #region-source {
+  outline: 2px solid var(--mode-failed);
+  outline-offset: -2px;
+}
+.state-disconnected #connection-label { color: var(--mode-failed); }
+.state-disconnected #hand { opacity: 0.35; }
+</style>
+</head>
+<body>
+<div id="frame" class="state-active">
+
+  <header id="region-source">
+    <div class="pair">
+      <span class="label">Source</span>
+      <span id="source-label"></span>
+    </div>
+    <div class="pair">
+      <span class="label">Connection</span>
+      <span id="connection-label"></span>
+    </div>
+  </header>
+
+  <section id="region-hand">
+    <div id="mode-row">
+      <div id="mode-badge"></div>
+      <div id="mode-progress" class="num"></div>
+    </div>
+    <div id="hand-stage">
+      <!-- Placeholder outline, not the real hand drawing. -->
+      <svg id="hand" viewBox="-80 0 480 520" aria-hidden="true">
+        <rect class="bone" x="110" y="280" width="200" height="220" rx="32"/>
+        <rect class="bone" x="116" y="110" width="40" height="170" rx="20"/>
+        <rect class="bone" x="166" y="60"  width="40" height="220" rx="20"/>
+        <rect class="bone" x="216" y="80"  width="40" height="200" rx="20"/>
+        <rect class="bone" x="266" y="140" width="40" height="140" rx="20"/>
+        <rect class="bone" x="40"  y="290" width="40" height="150" rx="20" transform="rotate(-28 80 440)"/>
+      </svg>
+      <div id="hand-hatch"></div>
+    </div>
+    <div id="force-row">
+      <span class="label">Grip force</span>
+      <span id="force-value" class="num"></span>
+      <span id="force-unit"></span>
+    </div>
+  </section>
+
+  <section id="region-incident">
+    <h2 class="label">Incident</h2>
+    <p id="incident-sentence"></p>
+  </section>
+
+  <section id="region-diagnostics">
+    <h2 class="label">Diagnostics</h2>
+    <dl id="diag-rows"></dl>
+    <h2 class="label">Events</h2>
+    <ol id="events" class="num"></ol>
+  </section>
+
+  <footer id="region-faults">
+    <span class="label">Faults</span>
+  </footer>
+
+</div>
+<pre id="probe" hidden></pre>
+
+<script>
+// Hand-written sample. Field names are a placeholder, not a contract (the bridge is a later task).
+const SAMPLE = {
+  source: "Recorded session (sample)",
+  connection: "Connected",
+  forceValue: "12.4",
+  forceUnit: "N",
+  recoveryProgress: "3/5",
+  incident: "Sample text: the classifier stopped sending commands, so the supervisor held the grip.",
+  diagnostics: [
+    ["Tick", "18 204"],
+    ["Command age", "20 ms"],
+    ["Force age", "10 ms"],
+    ["Run", "7"],
+  ],
+  events: [
+    "18 150  RunStarted       run 7",
+    "18 190  CommandAccepted  seq 412",
+    "18 204  ForceFresh       10 ms",
+  ],
+  faults: ["Fault 1", "Fault 2", "Fault 3", "Fault 4", "Fault 5", "Fault 6"],
+};
+
+// Mode labels are spelled as the supervisor spells them.
+const STATES = {
+  "active": "ACTIVE",
+  "hold-safe": "HOLD_SAFE",
+  "relax-safe": "RELAX_SAFE",
+  "recovering": "RECOVERING",
+  "failed": "FAILED",
+  "waiting": "WAITING",
+  "stale": "STALE",
+  "disconnected": "DISCONNECTED",
+};
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, cls) => {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+};
+
+const query = new URLSearchParams(location.search);
+const wanted = (query.get("state") || "active").toLowerCase().replace(/_/g, "-");
+const state = Object.hasOwn(STATES, wanted) ? wanted : "active";
+
+$("frame").className = "state-" + state;
+$("mode-badge").textContent = STATES[state];
+$("mode-progress").textContent = SAMPLE.recoveryProgress;
+$("source-label").textContent = SAMPLE.source;
+$("connection-label").textContent = state === "disconnected" ? "Disconnected" : SAMPLE.connection;
+$("force-value").textContent = SAMPLE.forceValue;
+$("force-unit").textContent = SAMPLE.forceUnit;
+$("incident-sentence").textContent = SAMPLE.incident;
+
+for (const [name, value] of SAMPLE.diagnostics) {
+  const row = el("div", undefined, "row");
+  row.append(el("dt", name), el("dd", value, "num"));
+  $("diag-rows").append(row);
+}
+for (const line of SAMPLE.events) $("events").append(el("li", line));
+for (const name of SAMPLE.faults) {
+  const b = el("button", name);
+  b.type = "button";
+  $("region-faults").append(b);
+}
+
+// Probe: layout facts for tests/check_dashboard.py.
+if (query.get("probe") === "1") {
+  const box = (e) => {
+    const r = e.getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height };
+  };
+  const px = (e) => parseFloat(getComputedStyle(e).fontSize);
+  const regions = {};
+  for (const id of ["region-source", "region-hand", "region-incident", "region-diagnostics", "region-faults"]) {
+    const e = $(id);
+    regions[id] = e ? box(e) : null;
+  }
+  let smallest = null;
+  for (const e of $("frame").querySelectorAll("*")) {
+    const ownText = [...e.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim() !== "");
+    if (!ownText) continue;
+    const r = e.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;   // not rendered in this state
+    const size = px(e);
+    if (smallest === null || size < smallest.px) {
+      smallest = { px: size, element: e.id ? "#" + e.id : e.tagName.toLowerCase() };
+    }
+  }
+  $("probe").textContent = JSON.stringify({
+    innerWidth: window.innerWidth,
+    innerHeight: window.innerHeight,
+    scrollWidth: document.documentElement.scrollWidth,
+    scrollHeight: document.documentElement.scrollHeight,
+    frame: box($("frame")),
+    regions,
+    smallestText: smallest,
+    modeBadgePx: px($("mode-badge")),
+    forceValuePx: px($("force-value")),
+    state,
+  });
+}
+</script>
+</body>
+</html>

@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant trace-qnx qnx scenarios test-host clean check check-host status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -104,6 +104,9 @@ check:                                      ## host tests + guest scenarios, 5-l
 
 check-host:                                 ## host tests only, short report
 	@qnx/check.sh host
+
+dashboard-check:                            ## dashboard layout in headless Chromium; screenshot in build/dashboard/
+	@python3 tests/check_dashboard.py
 
 status:                                     ## branch, working tree, guest, last check
 	@qnx/check.sh status
