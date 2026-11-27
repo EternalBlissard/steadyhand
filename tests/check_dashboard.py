@@ -5,7 +5,8 @@ Runs headless Chromium at 1920x1080 on the page with ?probe=1, reads the probe J
 dumped DOM, writes a screenshot to build/dashboard/frame.png and tests the layout rules. Then
 runs the page once per row of the status table (scripted session inside the page, switches
 ?frame, ?age, ?pressed, ?replay), compares the probe with the row and writes
-build/dashboard/state-<row>.png.
+build/dashboard/state-<row>.png. Rows with event keys also check the event list and the pinned
+incident sentence (scripted event batches inside the page, EVENT_SCRIPT).
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
@@ -76,7 +77,12 @@ def read_probe(dom):
 # Status table rows. Script indices are those of SCRIPT in the page: 0 waiting, 1 running
 # (ACTIVE, run 7), 2-4 no frame, 8 failed live (ForceStale, HOLD_SAFE), 9 disconnected after
 # the failure, 11 waiting for the echo of run 8, 12 running run 8.
+# Event batches (EVENT_SCRIPT): 1 run 7 starts, 5 a lost range 4-9 and a refused command, 7 a
+# late batch (seq 10-11) and the command deadline, 8 the run fails, 12 run 8 starts.
 REASON = "force reading too old"
+LOST = "events 4–9 lost · sequence incomplete"
+DENIED = "DENIED · sender not authorised · state unchanged"
+LATE = " · arrived 0.8 s late"
 PENDING = "WAITING: reset not yet confirmed"
 ROWS = [
     ("1", "running live", "frame=1", dict(
@@ -91,7 +97,8 @@ ROWS = [
         dim=True, hatch=False, panel=False, outline=True)),
     ("5", "failed live", "frame=8", dict(
         source="LIVE", badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
-        panel=True, reason=REASON, restart_disabled=False, small=True)),
+        panel=True, reason=REASON, restart_disabled=False, small=True,
+        incident="Run failed: " + REASON, lost=LOST)),
     ("6a", "failed stale", "frame=8&age=3", dict(
         source="STALE · 3 s", last="Last confirmed: HOLD_SAFE, 3 s ago", run="FAILED: " + REASON,
         dim=True, hatch=True, panel=True, reason=REASON, restart_disabled=True)),
@@ -109,8 +116,57 @@ ROWS = [
         faults_disabled=True)),
     ("8", "new run", "frame=12&pressed=1", dict(
         source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
-        dividers=["Trial 8 started"], trial="Trial 8")),
+        dividers=["Trial 8 started"], trial="Trial 8", small=True, lost=LOST, denied=DENIED,
+        kinds=["event", "lost", "late", "denied", "divider"],
+        order=[LOST, "Target changed", "Command rejected", DENIED, "Trial 8 started", "28 010"])),
+    ("9", "lost range", "frame=5", dict(
+        source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
+        incident="Events 4–9 lost; current incident not known", lost=LOST, denied=DENIED, late=[],
+        order=["Recovered", LOST, DENIED])),
+    ("10", "late batch, deadline", "frame=7", dict(
+        source="LIVE", badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False, panel=False,
+        incident="Command deadline expired; grip retained", lost=LOST, denied=DENIED,
+        late=["19 480  Target changed" + LATE, "20 310  Command rejected" + LATE],
+        order=[LOST, "19 480", "20 310", DENIED, "Entered hold"])),
 ]
+
+
+def event_problems(p, want):
+    """Event list and incident sentence against the event keys of a table row."""
+    bad = []
+    rows = p["events"]
+    texts = [r["text"] for r in rows]
+    if "incident" in want and p["incident"] != want["incident"]:
+        bad.append(f"incident {p['incident']!r}, expected {want['incident']!r}")
+    if "lost" in want:
+        got = [r["text"] for r in rows if "lost" in r["classes"]]
+        if got != [want["lost"]]:
+            bad.append(f"lost rows {got!r}")
+    if "denied" in want:
+        got = [r["text"] for r in rows if "denied" in r["classes"]]
+        if len(got) != 1 or not got[0].endswith(want["denied"]):
+            bad.append(f"DENIED rows {got!r}")
+    if "late" in want:
+        got = [r["text"] for r in rows if "late" in r["classes"]]
+        if got != want["late"]:
+            bad.append(f"late rows {got!r}, expected {want['late']!r}")
+        unmarked = [t for t in texts if t.endswith("late") and t not in got]
+        if unmarked:
+            bad.append(f"late text without the late class {unmarked!r}")
+    for kind in want.get("kinds", []):
+        if not any(kind in r["classes"] for r in rows):
+            bad.append(f"no row of kind {kind}")
+    if "order" in want:
+        at = [next((i for i, t in enumerate(texts) if part in t), None) for part in want["order"]]
+        if None in at or at != sorted(at) or len(set(at)) != len(at):
+            bad.append(f"row order {at} for {want['order']!r} in {texts!r}")
+    box, region = p["eventsBox"], p["regions"]["region-diagnostics"]
+    if (box["x"] < region["x"] - EPS or box["x"] + box["w"] > region["x"] + region["w"] + EPS or
+            box["y"] + box["h"] > region["y"] + region["h"] + EPS):
+        bad.append("event list leaves the diagnostics region")
+    if p["scrollWidth"] > W or p["scrollHeight"] > H:
+        bad.append(f"page scrolls {p['scrollWidth']}x{p['scrollHeight']}")
+    return bad
 
 
 def row_problems(p, want):
@@ -246,10 +302,17 @@ def main():
         if row_probe is None:
             check(f"row {row} {name}", False, f"no probe output for ?{switches}")
             continue
-        bad = row_problems(row_probe, want)
+        bad = row_problems(row_probe, want) + event_problems(row_probe, want)
         if not row_shot.exists() or png_size(row_shot) != (W, H):
             bad.append(f"screenshot {row_shot.name} not written")
         shown = want["source"] + " | " + want.get("badge", want.get("last", "")) + " | " + want["run"]
+        if "incident" in want:
+            shown += " | " + want["incident"]
+        for key in ("lost", "denied"):
+            if key in want:
+                shown += " | " + want[key]
+        if want.get("late"):
+            shown += " | " + "; ".join(want["late"])
         check(f"row {row} {name}", not bad, shown if not bad else "; ".join(bad))
 
     print("dashboard  PASS" if failed == 0 else f"dashboard  FAIL ({failed} check(s))")

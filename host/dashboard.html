@@ -189,8 +189,8 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 #incident-sentence { margin: 0; font-size: var(--fs-incident); line-height: 1.25; }
 
 /* Diagnostics */
-#region-diagnostics { padding: var(--s4); }
-#diag-rows { margin: 0 0 var(--s5) 0; }
+#region-diagnostics { padding: var(--s4); min-height: 0; overflow: hidden; }   /* the row keeps its height; renderEvents() fits the list */
+#diag-rows { margin: 0 0 var(--s3) 0; }
 #diag-rows .row {
   display: flex;
   justify-content: space-between;
@@ -201,8 +201,15 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 #diag-rows dt { color: var(--muted); }
 #diag-rows dd { margin: 0; font-size: var(--fs-title); }
 #events { list-style: none; margin: 0; padding: 0; }
-#events li { padding: var(--s1) 0; font-size: var(--fs-small); white-space: pre; }
+#events li { padding: calc(var(--s1) / 2) 0; font-size: var(--fs-small); white-space: pre; }
 #events li.divider { color: var(--muted); border-top: 1px solid var(--hairline); margin-top: var(--s1); }
+#events li.lost {
+  color: var(--mode-hold-safe);
+  border-top: 1px dashed var(--mode-hold-safe);
+  border-bottom: 1px dashed var(--mode-hold-safe);
+}
+#events li.late .mark { color: var(--muted); }
+#events li.denied { color: var(--mode-failed); font-weight: 600; }
 
 /* Fault toolbar: the only container on the page */
 #region-faults {
@@ -331,16 +338,10 @@ const TEXTS = {
   forceValue: "12.4",
   forceUnit: "N",
   recoveryProgress: "3/5",
-  incident: "Sample text: the classifier stopped sending commands, so the supervisor held the grip.",
   diagnostics: [
     ["Tick", "18 204"],
     ["Command age", "20 ms"],
     ["Force age", "10 ms"],
-  ],
-  events: [
-    "18 150  RunStarted       run 7",
-    "18 190  CommandAccepted  seq 412",
-    "18 204  ForceFresh       10 ms",
   ],
   faults: ["Fault 1", "Fault 2", "Fault 3", "Fault 4", "Fault 5", "Fault 6"],
 };
@@ -366,6 +367,42 @@ const SCRIPT = [
   /* 12 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 8, pendingRunId: 0, connected: true, replay: false },
 ];
 const SCRIPT_STEP_MS = 1000;
+
+// Scripted event batches, indexed like SCRIPT: the batches that arrive in that second, or null.
+// Hand-written, not supervisor output; ticks, pids and the lateness are invented sample data.
+// The batch shape is a placeholder, not a contract, spelled as EventsReply in common/messages.h:
+// events[] of { at: { runId, seq }, tick, kind, code, a, b }, optional lost: { first, last }
+// (cursors, both inclusive), optional lateMs (how late the batch arrived; the page shows the
+// number it is given). Kinds and codes by name: EventKind, steadyhand::Event (supervisor/step.h),
+// FailReason, Run, Mode.
+const ev = (runId, seq, tick, kind, code, a, b) => ({ at: { runId, seq }, tick, kind, code, a, b });
+const EVENT_SCRIPT = [
+  /*  0 */ null,
+  /*  1 */ [{ events: [
+             ev(7, 1, 17150, "RunStarted", 0, 0, 0),
+             ev(7, 2, 17190, "Step", "RecoveryStarted", "RelaxSafe", "Recovering"),
+             ev(7, 3, 17204, "Step", "Recovered", "Recovering", "Active"),
+           ] }],
+  /*  2 */ null,
+  /*  3 */ null,
+  /*  4 */ null,
+  /*  5 */ [{ lost: { first: { runId: 7, seq: 4 }, last: { runId: 7, seq: 9 } }, events: [
+             ev(7, 12, 21020, "Refused", "kCommand", 4242, 0),
+           ] }],
+  /*  6 */ null,
+  /*  7 */ [{ lateMs: 800, events: [
+             ev(7, 10, 19480, "Step", "TargetChanged", "Active", "Active"),
+             ev(7, 11, 20310, "Step", "CommandRejected", "Active", "Active"),
+           ] },
+           { events: [
+             ev(7, 13, 23260, "Step", "EnteredHold", "Active", "HoldSafe"),
+           ] }],
+  /*  8 */ [{ events: [ev(7, 14, 24105, "RunFailed", "ForceStale", 0, 0)] }],
+  /*  9 */ null,
+  /* 10 */ null,
+  /* 11 */ [{ events: [ev(7, 15, 27050, "RestartRequested", "Failed", 8, 0)] }],
+  /* 12 */ [{ events: [ev(8, 1, 28010, "RunStarted", 0, 0, 0)] }],
+];
 const SCRIPT_WAITS_AT = 10;    // live playback stays on this entry until the restart button is pressed
 
 const STALE_AFTER_MS = 1000;   // PROVISIONAL: placeholder until the owner sets the stale limit
@@ -405,19 +442,138 @@ $("mode-progress").textContent = TEXTS.recoveryProgress;
 $("source-label").textContent = TEXTS.source;
 $("force-value").textContent = TEXTS.forceValue;
 $("force-unit").textContent = TEXTS.forceUnit;
-$("incident-sentence").textContent = TEXTS.incident;
 for (const [name, value] of TEXTS.diagnostics) {
   const row = el("div", undefined, "row");
   row.append(el("dt", name), el("dd", value, "num"));
   $("diag-rows").append(row);
 }
-for (const line of TEXTS.events) $("events").append(el("li", line));
 const faultButtons = TEXTS.faults.map((name) => {
   const b = el("button", name);
   b.type = "button";
   $("region-faults").append(b);
   return b;
 });
+
+// Events. applyEvents() and noteRun() are the only ways into the model; renderEvents() is the
+// only code that writes #events and #incident-sentence. Rows are ordered by (runId, seq): a
+// trial divider sits before seq 1 of its run, a lost range at its first cursor.
+const model = { rows: [], firstRun: null, dirty: true };
+const rowOrder = (x, y) => x.runId - y.runId || x.seq - y.seq || x.rank - y.rank;
+
+function addRow(row) {
+  if (model.rows.some((r) => rowOrder(r, row) === 0)) return;   // already held: not twice
+  model.rows.push(row);
+  model.rows.sort(rowOrder);
+  model.dirty = true;
+}
+
+// The first run seen gets no divider; every higher run gets one, once.
+function noteRun(runId) {
+  if (model.firstRun === null) model.firstRun = runId;
+  if (runId > model.firstRun) addRow({ runId, seq: 0, rank: 0, type: "divider" });
+}
+
+function applyEvents(batch, nowMs) {
+  if (batch.lost) {   // permanent: nothing removes a lost row, entries arriving later included
+    addRow({ runId: batch.lost.first.runId, seq: batch.lost.first.seq, rank: 0, type: "lost", lost: batch.lost });
+  }
+  for (const e of batch.events || []) {
+    noteRun(e.at.runId);
+    addRow({ runId: e.at.runId, seq: e.at.seq, rank: 1, type: "entry", entry: e, lateMs: batch.lateMs });
+  }
+}
+
+const modeLabel = (m) => (MODES[m] ? MODES[m].label : String(m));
+const tickText = (n) => n.toLocaleString("en-US").replace(/,/g, " ");
+const lostSpan = (l) => (l.first.runId === l.last.runId
+  ? l.first.seq + "–" + l.last.seq
+  : l.first.runId + ":" + l.first.seq + "–" + l.last.runId + ":" + l.last.seq);
+
+const STEP_WORDS = {
+  None: "Mode changed",
+  EnteredHold: "Entered hold",
+  EnteredRelax: "Entered relax",
+  HoldTimeout: "Hold timeout",
+  RecoveryStarted: "Recovery started",
+  RecoveryFailed: "Recovery failed",
+  Recovered: "Recovered",
+  TargetChanged: "Target changed",
+  CommandRejected: "Command rejected",
+  SessionReplaced: "Session replaced",
+};
+
+function entryWords(e) {
+  switch (e.kind) {
+    case "Step":
+      return (STEP_WORDS[e.code] || String(e.code)) +
+        (e.a === e.b ? "" : " · " + modeLabel(e.a) + " → " + modeLabel(e.b));
+    case "RunStarted": return "Run started · force " + e.a;
+    case "RunFailed": return "Run failed · " + (FAIL_WORDS[e.code] || String(e.code));
+    case "RestartRequested":
+      return "Restart requested · was " + (RUNS[e.code] ? RUNS[e.code].label : String(e.code)) +
+        " · next run " + e.a;
+    case "Refused": return "DENIED · sender not authorised · state unchanged";
+    default: return [e.kind, e.code, e.a, e.b].join(" ");
+  }
+}
+
+// Step events that are incidents, with the sentence for each, read off supervisor/step.cpp:
+// EnteredHold / EnteredRelax: ACTIVE passed the command deadline with / without a grip held;
+// HoldTimeout: the hold outlasted holdTimeout; RecoveryFailed: RECOVERING fell back to the mode
+// it came from. null: no sentence yet, so the incident is named by its kind as the code spells it.
+const STEP_INCIDENTS = {
+  EnteredHold: () => "Command deadline expired; grip retained",
+  EnteredRelax: () => "Command deadline expired; hand relaxed",
+  HoldTimeout: () => "Hold time limit reached; hand relaxed",
+  RecoveryFailed: (e) => "Recovery failed; back to " + modeLabel(e.b),
+  SessionReplaced: null,
+};
+
+// The newest incident in the model. A lost range newer than every known incident is stated as
+// lost; the older sentence is not carried over as if current.
+function incidentSentence() {
+  for (let i = model.rows.length - 1; i >= 0; i--) {
+    const r = model.rows[i];
+    if (r.type === "lost") return "Events " + lostSpan(r.lost) + " lost; current incident not known";
+    if (r.type !== "entry") continue;
+    const e = r.entry;
+    if (e.kind === "RunFailed") return "Run failed: " + (FAIL_WORDS[e.code] || String(e.code));
+    if (e.kind === "Step" && e.code in STEP_INCIDENTS) {
+      return STEP_INCIDENTS[e.code] ? STEP_INCIDENTS[e.code](e) : String(e.code);
+    }
+  }
+  return "No incident in the events received";
+}
+
+function rowElement(r) {
+  if (r.type === "divider") return el("li", "Trial " + r.runId + " started", "divider");
+  if (r.type === "lost") return el("li", "events " + lostSpan(r.lost) + " lost · sequence incomplete", "lost");
+  const late = r.lateMs !== undefined;
+  const li = el("li", tickText(r.entry.tick) + "  " + entryWords(r.entry),
+                "event" + (r.entry.kind === "Refused" ? " denied" : "") + (late ? " late" : ""));
+  if (late) li.append(el("span", " · arrived " + (r.lateMs / 1000).toFixed(1) + " s late", "mark"));
+  return li;
+}
+
+function renderEvents() {
+  if (!model.dirty) return;
+  model.dirty = false;
+  $("incident-sentence").textContent = incidentSentence();
+  const list = $("events");
+  list.replaceChildren(...model.rows.map(rowElement));
+  // Fixed frame: while the list is longer than its region, the oldest ordinary row leaves the
+  // view; after those, the oldest row that is not the newest trial divider.
+  const region = $("region-diagnostics");
+  const floor = region.getBoundingClientRect().bottom - parseFloat(getComputedStyle(region).paddingBottom);
+  const dividers = list.querySelectorAll("li.divider");
+  const keep = dividers[dividers.length - 1];
+  while (list.getBoundingClientRect().bottom > floor) {
+    const drop = list.querySelector("li.event:not(.denied)") ||
+                 [...list.children].find((li) => li !== keep);
+    if (!drop) break;
+    drop.remove();
+  }
+}
 
 // Status. applyFrame() is the only way in; render() is the only code that writes the three
 // indicators, the fail panel, the trial number and the buttons' disabled state.
@@ -442,9 +598,7 @@ function applyFrame(frame, nowMs) {
   if (view.restartPending !== null && frame.runId > view.restartPending.failedRunId) {
     view.restartPending = null;
   }
-  if (view.trial !== null && frame.runId > view.trial) {
-    $("events").append(el("li", "Trial " + frame.runId + " started", "divider"));
-  }
+  noteRun(frame.runId);
   if (view.trial === null || frame.runId > view.trial) view.trial = frame.runId;
 }
 
@@ -476,6 +630,7 @@ function render(nowMs) {
   $("trial").textContent = view.trial === null ? "" : "Trial " + view.trial;
   $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending);
   for (const b of faultButtons) b.disabled = pending;
+  renderEvents();
 }
 
 // Later target: the launcher's restart action through the existing control route (T5d).
@@ -505,6 +660,7 @@ if (query.has("frame")) {
   for (let i = 0; i <= last; i++) {
     now = i * SCRIPT_STEP_MS;
     if (SCRIPT[i]) applyFrame(feed(SCRIPT[i]), now);
+    for (const batch of EVENT_SCRIPT[i] || []) applyEvents(batch, now);
     if (press && view.connected && view.frame.run === "Failed") {
       requestRestart();
       press = false;
@@ -519,6 +675,7 @@ if (query.has("frame")) {
   const tick = () => {
     const now = clock();
     if (SCRIPT[index]) applyFrame(feed(SCRIPT[index]), now);
+    for (const batch of EVENT_SCRIPT[index] || []) applyEvents(batch, now);
     render(now);
     ticks += 1;
     const waits = index === SCRIPT_WAITS_AT && view.restartPending === null;
@@ -573,6 +730,9 @@ if (query.get("probe") === "1") {
     status,
     restartDisabled: $("restart").disabled,
     faultsDisabled: faultButtons.map((b) => b.disabled),
+    events: [...document.querySelectorAll("#events li")].map((e) => ({ text: e.textContent, classes: [...e.classList] })),
+    eventsBox: box($("events")),
+    incident: $("incident-sentence").textContent,
     dividers: [...document.querySelectorAll("#events li.divider")].map((e) => e.textContent),
     handOpacity: parseFloat(getComputedStyle($("hand")).opacity),
     handBox: box($("hand")),
