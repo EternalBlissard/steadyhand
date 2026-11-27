@@ -34,6 +34,7 @@
   --fs-incident: 32px;
   --fs-force: 40px;
   --fs-badge: 44px;
+  --fs-watermark: 72px;
 
   --frame-w: 1920px;
   --frame-h: 1080px;
@@ -65,6 +66,7 @@ html, body {
   width: var(--frame-w);
   height: var(--frame-h);
   overflow: hidden;
+  --mode-c: var(--hairline);   /* the current mode's colour; the state-<mode> classes set it */
   background: var(--ground);
   color: var(--text);
   font-family: var(--font-ui);
@@ -109,24 +111,34 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   border-bottom: 1px solid var(--hairline);
 }
 #region-source .pair { display: flex; align-items: baseline; gap: var(--s2); }
+#header-line { font-size: var(--fs-body); font-weight: 600; line-height: 1.3; white-space: nowrap; }
 #source-status {
-  flex: 1;
-  margin: 0 var(--s4);
-  padding: var(--s1) var(--s2);
+  padding: 0 var(--s2);
   font-size: var(--fs-title);
   font-weight: 600;
+  line-height: 1.3;
   letter-spacing: 0.04em;
+  white-space: nowrap;
 }
-#source-label { font-size: var(--fs-body); color: var(--muted); }
+#fixed-chips { display: flex; gap: var(--s2); }
+
+/* Chips: the two fixed ones in the source bar and the six gesture chips */
+.chip {
+  padding: calc(var(--s1) / 2) var(--s2);
+  border: 1px solid var(--hairline);
+  font-size: var(--fs-small);
+  white-space: nowrap;
+}
 
 /* Hand and force */
 #region-hand {
   position: relative;
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto auto;
   row-gap: var(--s2);
   padding: var(--s4);
-  border-right: 1px solid var(--hairline);
+  border: 1px solid var(--hairline);
+  transition: border-color 200ms linear;
 }
 #mode-row { display: flex; align-items: center; gap: var(--s3); min-height: 80px; }
 #mode-last { font-size: var(--fs-incident); display: none; }
@@ -158,6 +170,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   padding: var(--s2) var(--s3);
   border: 2px solid transparent;
   letter-spacing: 0.02em;
+  transition: border-color 200ms linear;
 }
 #mode-progress { font-size: var(--fs-title); color: var(--muted); display: none; }
 
@@ -176,6 +189,30 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   stroke-linejoin: round;
 }
 #hand-hatch { position: absolute; inset: 0; display: none; }
+#watermark {
+  position: absolute;
+  inset: 0;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+#watermark span {
+  font-size: var(--fs-watermark);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  color: var(--text);
+  opacity: 0.22;
+  transform: rotate(-12deg);
+}
+
+#gesture-row { display: flex; align-items: center; gap: var(--s1); }
+#gesture-row .label { margin-right: var(--s1); }
+#gesture-row .chip { color: var(--muted); }
+#gesture-row .chip.lit { color: var(--ground); background: var(--text); border-color: var(--text); }
+#gesture-caption { display: none; margin-top: var(--s1); font-size: var(--fs-small); color: var(--muted); }
 
 #force-row { display: flex; align-items: baseline; gap: var(--s2); }
 #force-value { font-size: var(--fs-force); line-height: 1; }
@@ -234,11 +271,37 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 
 /* States (DD-1, DD-7). Classes on #frame, written only by render():
    state-<mode> for the badge, source-<live|stale|disconnected>, run-<waiting|running|failed>,
-   restart-pending. */
-.state-active #mode-badge       { background: var(--mode-active);     color: var(--ground); }
-.state-hold-safe #mode-badge    { background: var(--mode-hold-safe);  color: var(--ground); }
-.state-relax-safe #mode-badge   { background: var(--mode-relax-safe); color: var(--ground); }
-.state-recovering #mode-badge   { background: var(--mode-recovering); color: var(--ground); }
+   restart-pending, replay, wrist-lit, mode-cue. */
+#frame.state-active     { --mode-c: var(--mode-active); }
+#frame.state-hold-safe  { --mode-c: var(--mode-hold-safe); }
+#frame.state-relax-safe { --mode-c: var(--mode-relax-safe); }
+#frame.state-recovering { --mode-c: var(--mode-recovering); }
+.state-active #mode-badge, .state-hold-safe #mode-badge,
+.state-relax-safe #mode-badge, .state-recovering #mode-badge {
+  background: var(--mode-c);
+  border-color: var(--mode-c);
+  color: var(--ground);
+}
+.source-live #region-hand { border-color: var(--mode-c); }
+
+/* Mode-change cue (DD-11): the two border colours move over 200 ms; the outline holds while
+   render() keeps mode-cue on the frame. Nothing else on the page has a transition. */
+.mode-cue #mode-badge {
+  outline: 3px solid color-mix(in srgb, var(--mode-c) 55%, var(--text));
+  outline-offset: 3px;
+}
+.mode-cue #region-hand {
+  outline: 3px solid color-mix(in srgb, var(--mode-c) 55%, var(--text));
+  outline-offset: -4px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #mode-badge, #region-hand { transition: none; }
+}
+
+.replay #watermark { display: flex; }
+.replay #region-faults button { display: none; }
+.replay.source-live #source-status { color: var(--text); }
+.wrist-lit #gesture-caption { display: block; }
 .state-recovering.source-live #mode-progress { display: block; }
 
 .run-waiting #run-line { color: var(--muted); }
@@ -274,9 +337,17 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 <div id="frame">
 
   <header id="region-source">
-    <span class="label">Source</span>
-    <span id="source-status"></span>
-    <span id="source-label"></span>
+    <div>
+      <div id="header-line">steadyhand · prosthetic-hand safety supervisor on QNX · SIMULATION</div>
+      <div class="pair">
+        <span class="label">Source</span>
+        <span id="source-status"></span>
+      </div>
+    </div>
+    <div id="fixed-chips">
+      <span class="chip">model calibrated to one wearer</span>
+      <span class="chip">live run: not checked against the formal model</span>
+    </div>
   </header>
 
   <section id="region-hand">
@@ -300,6 +371,11 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
         <rect class="bone" x="40"  y="290" width="40" height="150" rx="20" transform="rotate(-28 80 440)"/>
       </svg>
       <div id="hand-hatch"></div>
+      <div id="watermark"><span>TELEMETRY REPLAY</span></div>
+    </div>
+    <div id="gesture-block">
+      <div id="gesture-row"><span class="label">Prediction</span></div>
+      <div id="gesture-caption">wrist extension: recognised, wrist not modelled</div>
     </div>
     <div id="fail-panel">
       <div id="fail-reason"></div>
@@ -334,7 +410,6 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 <script>
 // Static sample texts for the regions that later tasks fill.
 const TEXTS = {
-  source: "Scripted session (sample)",
   forceValue: "12.4",
   forceUnit: "N",
   recoveryProgress: "3/5",
@@ -350,21 +425,22 @@ const TEXTS = {
 // The frame shape is a placeholder, not a contract (the bridge is a later task). Field names
 // and values are spelled as in common/messages.h (Run, FailReason, runId, pendingRunId) and
 // supervisor/step.h (Mode). null: no frame arrives in that second. { connected: false }: the
-// connection closed.
+// connection closed. source ("RecordedEmg" | "Fixture") and gesture (the classifier's class,
+// 0..5 in the order of GESTURES) are placeholders too; replay stays the replay flag.
 const SCRIPT = [
-  /*  0 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 6, pendingRunId: 7, connected: true, replay: false },
-  /*  1 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  0 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 6, pendingRunId: 7, connected: true, replay: false, source: "Fixture", gesture: 0 },
+  /*  1 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false, source: "Fixture", gesture: 2 },
   /*  2 */ null,
   /*  3 */ null,
   /*  4 */ null,
-  /*  5 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  5 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false, source: "Fixture", gesture: 5 },
   /*  6 */ { connected: false },
-  /*  7 */ { mode: "HoldSafe",  run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false },
-  /*  8 */ { mode: "HoldSafe",  run: "Failed",          failReason: "ForceStale", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  7 */ { mode: "HoldSafe",  run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false, source: "Fixture", gesture: 2 },
+  /*  8 */ { mode: "HoldSafe",  run: "Failed",          failReason: "ForceStale", runId: 7, pendingRunId: 0, connected: true, replay: false, source: "Fixture", gesture: 0 },
   /*  9 */ { connected: false },
-  /* 10 */ { mode: "HoldSafe",  run: "Failed",          failReason: "ForceStale", runId: 7, pendingRunId: 0, connected: true, replay: false },
-  /* 11 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 7, pendingRunId: 8, connected: true, replay: false },
-  /* 12 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 8, pendingRunId: 0, connected: true, replay: false },
+  /* 10 */ { mode: "HoldSafe",  run: "Failed",          failReason: "ForceStale", runId: 7, pendingRunId: 0, connected: true, replay: false, source: "Fixture", gesture: 0 },
+  /* 11 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 7, pendingRunId: 8, connected: true, replay: false, source: "RecordedEmg", gesture: 0 },
+  /* 12 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 8, pendingRunId: 0, connected: true, replay: false, source: "RecordedEmg", gesture: 1 },
 ];
 const SCRIPT_STEP_MS = 1000;
 
@@ -406,6 +482,7 @@ const EVENT_SCRIPT = [
 const SCRIPT_WAITS_AT = 10;    // live playback stays on this entry until the restart button is pressed
 
 const STALE_AFTER_MS = 1000;   // PROVISIONAL: placeholder until the owner sets the stale limit
+const MODE_CUE_MS = 1200;      // DD-11: 200 ms colour change, then the outline holds for 1 s
 const TICK_MS = 250;
 
 // Mode labels are spelled as the supervisor spells them.
@@ -415,6 +492,14 @@ const MODES = {
   RelaxSafe:  { cls: "state-relax-safe", label: "RELAX_SAFE" },
   Recovering: { cls: "state-recovering", label: "RECOVERING" },
 };
+// Source bar texts for a live source that is not a replay (DD-5).
+const SOURCES = {
+  RecordedEmg: "LIVE · recorded EMG input",
+  Fixture:     "LIVE · fixture input",
+};
+// The classifier's classes, in the order of GESTURES in ml/train.py.
+const GESTURES = ["rest", "hand open", "hand close", "pinch", "point", "wrist extension"];
+const WRIST = 5;
 const RUNS = {
   WaitingForForce: { cls: "run-waiting", label: "WAITING" },
   Running:         { cls: "run-running", label: "RUNNING" },
@@ -439,7 +524,6 @@ const query = new URLSearchParams(location.search);
 
 // Static regions.
 $("mode-progress").textContent = TEXTS.recoveryProgress;
-$("source-label").textContent = TEXTS.source;
 $("force-value").textContent = TEXTS.forceValue;
 $("force-unit").textContent = TEXTS.forceUnit;
 for (const [name, value] of TEXTS.diagnostics) {
@@ -452,6 +536,11 @@ const faultButtons = TEXTS.faults.map((name) => {
   b.type = "button";
   $("region-faults").append(b);
   return b;
+});
+const gestureChips = GESTURES.map((name) => {
+  const c = el("span", name, "chip");
+  $("gesture-row").append(c);
+  return c;
 });
 
 // Events. applyEvents() and noteRun() are the only ways into the model; renderEvents() is the
@@ -576,10 +665,12 @@ function renderEvents() {
 }
 
 // Status. applyFrame() is the only way in; render() is the only code that writes the three
-// indicators, the fail panel, the trial number and the buttons' disabled state.
+// indicators, the fail panel, the trial number, the buttons' disabled state, the lit gesture
+// chip and the replay, wrist-lit and mode-cue classes.
 const view = {
   frame: null,           // last confirmed status frame
   frameAt: 0,            // its arrival time, ms
+  modeChangedAt: null,   // arrival time of the last confirmed frame whose mode differed from the one before
   connected: false,
   trial: null,           // run id of the newest run seen Running
   restartPending: null,  // { failedRunId } from the button press until the new run is Running
@@ -592,6 +683,7 @@ function applyFrame(frame, nowMs) {
     return;
   }
   view.connected = true;
+  if (view.frame !== null && frame.mode !== view.frame.mode) view.modeChangedAt = nowMs;
   view.frame = frame;
   view.frameAt = nowMs;
   if (frame.run !== "Running") return;
@@ -616,12 +708,20 @@ function render(nowMs) {
   const run = f ? (RUNS[f.run] || { cls: "", label: String(f.run) }) : { cls: "", label: "" };
   const failed = f !== null && f.run === "Failed";
   const reason = failed ? (FAIL_WORDS[f.failReason] || String(f.failReason)) : "";
+  const live = source === "live";
+  const replay = f !== null && f.replay === true;
+  // A prediction is current only while the source is live.
+  const lit = live && Number.isInteger(f.gesture) ? f.gesture : null;
+  const cue = live && view.modeChangedAt !== null && nowMs - view.modeChangedAt < MODE_CUE_MS;
 
   $("frame").className = [mode.cls, "source-" + source, pending ? "run-waiting" : run.cls,
-                          pending ? "restart-pending" : ""].filter(Boolean).join(" ");
+                          pending ? "restart-pending" : "", replay ? "replay" : "",
+                          lit === WRIST ? "wrist-lit" : "", cue ? "mode-cue" : ""].filter(Boolean).join(" ");
 
   $("source-status").textContent =
-    source === "live" ? "LIVE" : source === "stale" ? "STALE · " + ageS + " s" : "DISCONNECTED";
+    source === "stale" ? "STALE · " + ageS + " s" : source === "disconnected" ? "DISCONNECTED" :
+    replay ? "TELEMETRY REPLAY" : SOURCES[f.source] || "LIVE · " + String(f.source);
+  gestureChips.forEach((c, i) => c.classList.toggle("lit", i === lit));
   $("mode-badge").textContent = mode.label;
   $("mode-last").textContent = f ? "Last confirmed: " + mode.label + ", " + ageS + " s ago" : "";
   $("run-line").textContent =
@@ -646,7 +746,7 @@ function requestRestart() {
 }
 $("restart").addEventListener("click", requestRestart);
 
-// Feeding the script. ?replay=1 marks every frame as replay (capture aid; labels are UI5's).
+// Feeding the script. ?replay=1 marks every frame as replay (capture aid).
 const feed = (entry) => (query.get("replay") === "1" ? { ...entry, replay: true } : entry);
 
 if (query.has("frame")) {
@@ -699,6 +799,13 @@ if (query.get("probe") === "1") {
     const r = e.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   };
+  // A colour as it is once its transition has ended (a capture with ?pressed=1 renders twice).
+  const settled = (e, prop) => {
+    e.style.transition = "none";
+    const value = getComputedStyle(e)[prop];
+    e.style.transition = "";
+    return value;
+  };
   const regions = {};
   for (const id of ["region-source", "region-hand", "region-incident", "region-diagnostics", "region-faults"]) {
     const e = $(id);
@@ -714,7 +821,8 @@ if (query.get("probe") === "1") {
     }
   }
   const status = {};
-  for (const id of ["source-status", "mode-badge", "mode-last", "run-line", "fail-reason", "trial", "restart", "hand-hatch"]) {
+  for (const id of ["source-status", "mode-badge", "mode-last", "run-line", "fail-reason", "trial", "restart",
+                    "hand-hatch", "force-value", "header-line", "gesture-caption"]) {
     status[id] = { text: $(id).textContent, rendered: rendered($(id)), box: box($(id)) };
   }
   $("probe").textContent = JSON.stringify({
@@ -730,6 +838,18 @@ if (query.get("probe") === "1") {
     status,
     restartDisabled: $("restart").disabled,
     faultsDisabled: faultButtons.map((b) => b.disabled),
+    faultsRendered: faultButtons.filter(rendered).length,
+    fixedChips: [...document.querySelectorAll("#fixed-chips .chip")].map((e) => e.textContent),
+    gestureChips: gestureChips.map((c) => ({ text: c.textContent, lit: c.classList.contains("lit"), box: box(c) })),
+    watermark: { text: $("watermark").textContent, rendered: rendered($("watermark").firstElementChild),
+                 box: box($("watermark").firstElementChild) },
+    badgeBackground: getComputedStyle($("mode-badge")).backgroundColor,
+    hairlineColour: getComputedStyle($("region-source")).borderBottomColor,
+    handBorderColour: settled($("region-hand"), "borderTopColor"),
+    badgeTransition: getComputedStyle($("mode-badge")).transitionDuration,
+    badgeTransitionProperty: getComputedStyle($("mode-badge")).transitionProperty,
+    handRegionTransition: getComputedStyle($("region-hand")).transitionDuration,
+    incidentTransition: getComputedStyle($("incident-sentence")).transitionDuration,
     events: [...document.querySelectorAll("#events li")].map((e) => ({ text: e.textContent, classes: [...e.classList] })),
     eventsBox: box($("events")),
     incident: $("incident-sentence").textContent,

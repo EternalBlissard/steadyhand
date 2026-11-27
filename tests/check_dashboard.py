@@ -6,7 +6,9 @@ dumped DOM, writes a screenshot to build/dashboard/frame.png and tests the layou
 runs the page once per row of the status table (scripted session inside the page, switches
 ?frame, ?age, ?pressed, ?replay), compares the probe with the row and writes
 build/dashboard/state-<row>.png. Rows with event keys also check the event list and the pinned
-incident sentence (scripted event batches inside the page, EVENT_SCRIPT).
+incident sentence (scripted event batches inside the page, EVENT_SCRIPT). Every row checks the
+header, the fixed chips, the source mode, the gesture chips, the replay watermark and the
+mode-change cue; one more run with reduced motion checks that the cue has no transition.
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
@@ -84,50 +86,73 @@ LOST = "events 4–9 lost · sequence incomplete"
 DENIED = "DENIED · sender not authorised · state unchanged"
 LATE = " · arrived 0.8 s late"
 PENDING = "WAITING: reset not yet confirmed"
+HEADER = "steadyhand · prosthetic-hand safety supervisor on QNX · SIMULATION"
+FIXED_CHIPS = ["model calibrated to one wearer", "live run: not checked against the formal model"]
+GESTURES = ["rest", "hand open", "hand close", "pinch", "point", "wrist extension"]   # ml/train.py order
+CAPTION = "wrist extension: recognised, wrist not modelled"
+FIXTURE = "LIVE · fixture input"
+RECORDED = "LIVE · recorded EMG input"
+REPLAY = "TELEMETRY REPLAY"
+REDUCED_MOTION = "frame=7&age=0.5"   # a row with the cue on, run again with reduced motion
+# Row keys added by the header and chips task: lit (index of the lit gesture chip, None: none
+# lit; script: 0 rest, 1 hand close, 5 wrist extension, 7 hand close, 8-11 rest, 12 hand open),
+# replay (watermark, no fault buttons), cue (mode-cue class; mode changes arrive at 1, 7, 11, 12).
 ROWS = [
     ("1", "running live", "frame=1", dict(
-        source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False)),
+        source=FIXTURE, lit=2, cue=True, badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False)),
     ("2", "waiting live", "frame=0", dict(
-        source="LIVE", badge="RELAX_SAFE", run="WAITING", dim=False, hatch=False, panel=False)),
+        source=FIXTURE, lit=0, cue=False, badge="RELAX_SAFE", run="WAITING", dim=False, hatch=False, panel=False)),
     ("3", "stale", "frame=1&age=3", dict(
-        source="STALE · 3 s", last="Last confirmed: ACTIVE, 3 s ago", run="RUNNING",
+        source="STALE · 3 s", lit=None, cue=False, last="Last confirmed: ACTIVE, 3 s ago", run="RUNNING",
         dim=True, hatch=True, panel=False, small=True)),
     ("4", "disconnected", "frame=6", dict(
-        source="DISCONNECTED", last="Last confirmed: ACTIVE, 1 s ago", run="RUNNING",
+        source="DISCONNECTED", lit=None, last="Last confirmed: ACTIVE, 1 s ago", run="RUNNING",
         dim=True, hatch=False, panel=False, outline=True)),
     ("5", "failed live", "frame=8", dict(
-        source="LIVE", badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
+        source=FIXTURE, lit=0, badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
         panel=True, reason=REASON, restart_disabled=False, small=True,
         incident="Run failed: " + REASON, lost=LOST)),
     ("6a", "failed stale", "frame=8&age=3", dict(
-        source="STALE · 3 s", last="Last confirmed: HOLD_SAFE, 3 s ago", run="FAILED: " + REASON,
+        source="STALE · 3 s", lit=None, last="Last confirmed: HOLD_SAFE, 3 s ago", run="FAILED: " + REASON,
         dim=True, hatch=True, panel=True, reason=REASON, restart_disabled=True)),
     ("6b", "failed disconnected", "frame=9", dict(
-        source="DISCONNECTED", last="Last confirmed: HOLD_SAFE, 1 s ago", run="FAILED: " + REASON,
+        source="DISCONNECTED", lit=None, last="Last confirmed: HOLD_SAFE, 1 s ago", run="FAILED: " + REASON,
         dim=True, hatch=False, panel=True, reason=REASON, restart_disabled=True)),
     ("6c", "failed replay", "frame=8&replay=1", dict(
-        source="LIVE", badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
+        source=REPLAY, replay=True, lit=0, small=True, badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
         panel=True, reason=REASON, restart_disabled=True)),
     ("7", "restart pressed", "frame=8&pressed=1", dict(
-        source="LIVE", badge="HOLD_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
+        source=FIXTURE, lit=0, badge="HOLD_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
         faults_disabled=True, small=True)),
     ("7b", "restart pressed, echo pending", "frame=11&pressed=1", dict(
-        source="LIVE", badge="RELAX_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
+        source=RECORDED, lit=0, badge="RELAX_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
         faults_disabled=True)),
     ("8", "new run", "frame=12&pressed=1", dict(
-        source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
+        source=RECORDED, lit=1, badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
         dividers=["Trial 8 started"], trial="Trial 8", small=True, lost=LOST, denied=DENIED,
         kinds=["event", "lost", "late", "denied", "divider"],
         order=[LOST, "Target changed", "Command rejected", DENIED, "Trial 8 started", "28 010"])),
-    ("9", "lost range", "frame=5", dict(
-        source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
+    ("9", "lost range, wrist chip", "frame=5", dict(
+        source=FIXTURE, lit=5, cue=False, small=True, badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
         incident="Events 4–9 lost; current incident not known", lost=LOST, denied=DENIED, late=[],
         order=["Recovered", LOST, DENIED])),
     ("10", "late batch, deadline", "frame=7", dict(
-        source="LIVE", badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False, panel=False,
+        source=FIXTURE, lit=2, cue=True, badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False, panel=False,
         incident="Command deadline expired; grip retained", lost=LOST, denied=DENIED,
         late=["19 480  Target changed" + LATE, "20 310  Command rejected" + LATE],
         order=[LOST, "19 480", "20 310", DENIED, "Entered hold"])),
+    ("6d", "running replay", "frame=5&replay=1", dict(
+        source=REPLAY, replay=True, lit=5, cue=False, small=True, badge="ACTIVE", run="RUNNING",
+        dim=False, hatch=False, panel=False)),
+    ("11", "mode cue held", "frame=7&age=0.5", dict(
+        source=FIXTURE, lit=2, cue=True, badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False,
+        panel=False)),
+    ("12", "mode cue settled", "frame=8&age=0.5", dict(
+        source=FIXTURE, lit=0, cue=False, badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False,
+        hatch=False, panel=True, reason=REASON, restart_disabled=False)),
+    ("13", "mode change, then stale", "frame=7&age=2", dict(
+        source="STALE · 2 s", last="Last confirmed: HOLD_SAFE, 2 s ago", run="RUNNING", lit=None,
+        cue=False, dim=True, hatch=True, panel=False)),
 ]
 
 
@@ -166,6 +191,68 @@ def event_problems(p, want):
         bad.append("event list leaves the diagnostics region")
     if p["scrollWidth"] > W or p["scrollHeight"] > H:
         bad.append(f"page scrolls {p['scrollWidth']}x{p['scrollHeight']}")
+    return bad
+
+
+def inside(b, region):
+    return (b["x"] >= region["x"] - EPS and b["y"] >= region["y"] - EPS and
+            b["x"] + b["w"] <= region["x"] + region["w"] + EPS and
+            b["y"] + b["h"] <= region["y"] + region["h"] + EPS)
+
+
+def identity_problems(p, want):
+    """Header, fixed chips, gesture chips, replay watermark and mode cue against a table row."""
+    st = p["status"]
+    hand = p["regions"]["region-hand"]
+    bad = []
+
+    def same(name, got, exp):
+        if got != exp:
+            bad.append(f"{name} {got!r}, expected {exp!r}")
+
+    same("header", st["header-line"]["text"], HEADER)
+    same("header shown", st["header-line"]["rendered"], True)
+    same("fixed chips", p["fixedChips"], FIXED_CHIPS)
+    if not inside(st["header-line"]["box"], p["regions"]["region-source"]):
+        bad.append("header leaves the source bar")
+
+    replay = want.get("replay", False)
+    same("fault buttons rendered", p["faultsRendered"], 0 if replay else 6)
+    wm = p["watermark"]
+    same("watermark shown", wm["rendered"], replay)
+    if replay:
+        same("watermark", wm["text"], REPLAY)
+        if not inside(wm["box"], hand):
+            bad.append("watermark leaves the hand region")
+        for name in ("mode-badge", "run-line", "force-value"):
+            if st[name]["rendered"] and overlap(wm["box"], st[name]["box"]):
+                bad.append(f"watermark covers {name}")
+
+    chips = p["gestureChips"]
+    same("gesture chips", [c["text"] for c in chips], GESTURES)
+    same("lit chips", [i for i, c in enumerate(chips) if c["lit"]],
+         [] if want["lit"] is None else [want["lit"]])
+    if not all(inside(c["box"], hand) for c in chips):
+        bad.append("gesture chips leave the hand region")
+    if any(overlap(c["box"], p["handBox"]) for c in chips):
+        bad.append("gesture chips overlap the hand")
+    same("caption", st["gesture-caption"]["text"], CAPTION)
+    same("caption shown", st["gesture-caption"]["rendered"], want["lit"] == 5)
+    if want["lit"] == 5 and not inside(st["gesture-caption"]["box"], hand):
+        bad.append("caption leaves the hand region")
+
+    # live: badge and hand-region border carry the mode colour; otherwise the border is a hairline
+    if "badge" in want:
+        if p["badgeBackground"] in (p["hairlineColour"], "rgba(0, 0, 0, 0)"):
+            bad.append(f"badge background {p['badgeBackground']} is not a mode colour")
+        same("hand border colour", p["handBorderColour"], p["badgeBackground"])
+    else:
+        same("hand border colour", p["handBorderColour"], p["hairlineColour"])
+    if "cue" in want:
+        same("mode-cue class", "mode-cue" in p["classes"], want["cue"])
+    same("badge transition", (p["badgeTransition"], p["badgeTransitionProperty"]), ("0.2s", "border-color"))
+    same("hand region transition", p["handRegionTransition"], "0.2s")
+    same("incident sentence transition", p["incidentTransition"], "0s")
     return bad
 
 
@@ -247,6 +334,9 @@ def main():
             run_chrome(chrome, profile, f"--screenshot={row_shot}", row_url)
             rows.append((read_probe(row_dom), row_shot))
 
+        calm = read_probe(run_chrome(chrome, profile, "--force-prefers-reduced-motion", "--dump-dom",
+                                     PAGE.as_uri() + "?" + REDUCED_MOTION + "&probe=1"))
+
     probe = read_probe(dom)
     if probe is None:
         print(f"dashboard  FAIL: no probe output from {chrome} (exit {dom.returncode})")
@@ -302,7 +392,8 @@ def main():
         if row_probe is None:
             check(f"row {row} {name}", False, f"no probe output for ?{switches}")
             continue
-        bad = row_problems(row_probe, want) + event_problems(row_probe, want)
+        bad = (row_problems(row_probe, want) + identity_problems(row_probe, want) +
+               event_problems(row_probe, want))
         if not row_shot.exists() or png_size(row_shot) != (W, H):
             bad.append(f"screenshot {row_shot.name} not written")
         shown = want["source"] + " | " + want.get("badge", want.get("last", "")) + " | " + want["run"]
@@ -313,7 +404,22 @@ def main():
                 shown += " | " + want[key]
         if want.get("late"):
             shown += " | " + "; ".join(want["late"])
+        if want.get("replay"):
+            shown += " | watermark | 0 fault buttons"
+        if want["lit"] is not None:
+            shown += f' | chip "{GESTURES[want["lit"]]}" lit'
+        if want["lit"] == 5:
+            shown += f' | caption "{CAPTION}"'
+        if want.get("cue"):
+            shown += " | mode cue"
         check(f"row {row} {name}", not bad, shown if not bad else "; ".join(bad))
+
+    if calm is None:
+        check("reduced motion", False, f"no probe output for ?{REDUCED_MOTION}")
+    else:
+        got = (calm["badgeTransition"], calm["handRegionTransition"], "mode-cue" in calm["classes"])
+        check("reduced motion", got == ("0s", "0s", True),
+              f"badge transition {got[0]}, hand region {got[1]}, outline {'kept' if got[2] else 'missing'}")
 
     print("dashboard  PASS" if failed == 0 else f"dashboard  FAIL ({failed} check(s))")
     return 0 if failed == 0 else 1
