@@ -109,17 +109,48 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   border-bottom: 1px solid var(--hairline);
 }
 #region-source .pair { display: flex; align-items: baseline; gap: var(--s2); }
-#source-label, #connection-label { font-size: var(--fs-title); }
+#source-status {
+  flex: 1;
+  margin: 0 var(--s4);
+  padding: var(--s1) var(--s2);
+  font-size: var(--fs-title);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+#source-label { font-size: var(--fs-body); color: var(--muted); }
 
 /* Hand and force */
 #region-hand {
   position: relative;
   display: grid;
-  grid-template-rows: auto 1fr auto;
+  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
+  row-gap: var(--s2);
   padding: var(--s4);
   border-right: 1px solid var(--hairline);
 }
-#mode-row { display: flex; align-items: center; gap: var(--s3); }
+#mode-row { display: flex; align-items: center; gap: var(--s3); min-height: 80px; }
+#mode-last { font-size: var(--fs-incident); display: none; }
+#run-row { display: flex; align-items: baseline; justify-content: space-between; }
+#run-line { font-size: var(--fs-title); font-weight: 600; letter-spacing: 0.02em; }
+#trial { font-size: var(--fs-title); color: var(--muted); }
+#fail-panel { display: none; align-items: center; justify-content: space-between; gap: var(--s3); }
+#fail-reason { font-size: var(--fs-title); }
+#fail-reason::first-letter { text-transform: uppercase; }
+#restart {
+  height: var(--s8);
+  padding: 0 var(--s4);
+  font: inherit;
+  font-size: var(--fs-body);
+  color: var(--text);
+  background: var(--ground);
+  border: 2px solid var(--text);
+  border-radius: 0;
+}
+#restart:disabled, #region-faults button:disabled {
+  color: var(--muted);
+  border-color: var(--hairline);
+  border-style: dashed;
+}
 #mode-badge {
   font-size: var(--fs-badge);
   font-weight: 600;
@@ -137,7 +168,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   justify-content: center;
   min-height: 0;
 }
-#hand { height: 560px; width: auto; }
+#hand { height: min(560px, 100%); width: auto; }
 #hand .bone {
   fill: none;
   stroke: var(--text);
@@ -171,6 +202,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 #diag-rows dd { margin: 0; font-size: var(--fs-title); }
 #events { list-style: none; margin: 0; padding: 0; }
 #events li { padding: var(--s1) 0; font-size: var(--fs-small); white-space: pre; }
+#events li.divider { color: var(--muted); border-top: 1px solid var(--hairline); margin-top: var(--s1); }
 
 /* Fault toolbar: the only container on the page */
 #region-faults {
@@ -193,63 +225,62 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   border-radius: 0;
 }
 
-/* States (DD-7): five modes, WAITING, STALE, DISCONNECTED. */
+/* States (DD-1, DD-7). Classes on #frame, written only by render():
+   state-<mode> for the badge, source-<live|stale|disconnected>, run-<waiting|running|failed>,
+   restart-pending. */
 .state-active #mode-badge       { background: var(--mode-active);     color: var(--ground); }
 .state-hold-safe #mode-badge    { background: var(--mode-hold-safe);  color: var(--ground); }
 .state-relax-safe #mode-badge   { background: var(--mode-relax-safe); color: var(--ground); }
 .state-recovering #mode-badge   { background: var(--mode-recovering); color: var(--ground); }
-.state-recovering #mode-progress { display: block; }
-.state-failed #mode-badge       { background: var(--mode-failed);     color: var(--ground); }
+.state-recovering.source-live #mode-progress { display: block; }
 
-.state-waiting #mode-badge {
-  background: transparent;
-  color: var(--text);
-  border-color: var(--muted);
-}
+.run-waiting #run-line { color: var(--muted); }
+.run-failed #run-line  { color: var(--mode-failed); }
+.run-failed #fail-panel { display: flex; }
+.restart-pending #run-line { color: var(--text); }
+.restart-pending #fail-panel { display: none; }
+.restart-pending #hand { opacity: 0.35; }
 
-.state-stale #mode-badge {
+.source-live #source-status { color: var(--mode-active); }
+
+.source-stale #source-status {
   color: var(--text);
-  border-color: var(--muted);
   background: repeating-linear-gradient(135deg, var(--hairline) 0 8px, transparent 8px 16px);
 }
-.state-stale #hand { opacity: 0.35; }
-.state-stale #hand-hatch {
+.source-stale #mode-badge, .source-disconnected #mode-badge { display: none; }
+.source-stale #mode-last, .source-disconnected #mode-last { display: block; }
+.source-stale #hand, .source-disconnected #hand { opacity: 0.35; }
+.source-stale #hand-hatch {
   display: block;
   background: repeating-linear-gradient(135deg, var(--hairline) 0 8px, transparent 8px 16px);
   opacity: 0.6;
 }
 
-.state-disconnected #mode-badge {
-  background: transparent;
-  color: var(--mode-failed);
-  border-color: var(--mode-failed);
-}
-.state-disconnected #region-source {
+.source-disconnected #region-source {
   outline: 2px solid var(--mode-failed);
   outline-offset: -2px;
 }
-.state-disconnected #connection-label { color: var(--mode-failed); }
-.state-disconnected #hand { opacity: 0.35; }
+.source-disconnected #source-status { color: var(--mode-failed); }
 </style>
 </head>
 <body>
-<div id="frame" class="state-active">
+<div id="frame">
 
   <header id="region-source">
-    <div class="pair">
-      <span class="label">Source</span>
-      <span id="source-label"></span>
-    </div>
-    <div class="pair">
-      <span class="label">Connection</span>
-      <span id="connection-label"></span>
-    </div>
+    <span class="label">Source</span>
+    <span id="source-status"></span>
+    <span id="source-label"></span>
   </header>
 
   <section id="region-hand">
     <div id="mode-row">
       <div id="mode-badge"></div>
       <div id="mode-progress" class="num"></div>
+      <div id="mode-last"></div>
+    </div>
+    <div id="run-row">
+      <div id="run-line"></div>
+      <div id="trial" class="num"></div>
     </div>
     <div id="hand-stage">
       <!-- Placeholder outline, not the real hand drawing. -->
@@ -262,6 +293,10 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
         <rect class="bone" x="40"  y="290" width="40" height="150" rx="20" transform="rotate(-28 80 440)"/>
       </svg>
       <div id="hand-hatch"></div>
+    </div>
+    <div id="fail-panel">
+      <div id="fail-reason"></div>
+      <button id="restart" type="button">Restart simulated trial</button>
     </div>
     <div id="force-row">
       <span class="label">Grip force</span>
@@ -290,10 +325,9 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 <pre id="probe" hidden></pre>
 
 <script>
-// Hand-written sample. Field names are a placeholder, not a contract (the bridge is a later task).
-const SAMPLE = {
-  source: "Recorded session (sample)",
-  connection: "Connected",
+// Static sample texts for the regions that later tasks fill.
+const TEXTS = {
+  source: "Scripted session (sample)",
   forceValue: "12.4",
   forceUnit: "N",
   recoveryProgress: "3/5",
@@ -302,7 +336,6 @@ const SAMPLE = {
     ["Tick", "18 204"],
     ["Command age", "20 ms"],
     ["Force age", "10 ms"],
-    ["Run", "7"],
   ],
   events: [
     "18 150  RunStarted       run 7",
@@ -312,16 +345,50 @@ const SAMPLE = {
   faults: ["Fault 1", "Fault 2", "Fault 3", "Fault 4", "Fault 5", "Fault 6"],
 };
 
+// Scripted session: one entry per second. Hand-written, not supervisor output.
+// The frame shape is a placeholder, not a contract (the bridge is a later task). Field names
+// and values are spelled as in common/messages.h (Run, FailReason, runId, pendingRunId) and
+// supervisor/step.h (Mode). null: no frame arrives in that second. { connected: false }: the
+// connection closed.
+const SCRIPT = [
+  /*  0 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 6, pendingRunId: 7, connected: true, replay: false },
+  /*  1 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  2 */ null,
+  /*  3 */ null,
+  /*  4 */ null,
+  /*  5 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  6 */ { connected: false },
+  /*  7 */ { mode: "HoldSafe",  run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  8 */ { mode: "HoldSafe",  run: "Failed",          failReason: "ForceStale", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /*  9 */ { connected: false },
+  /* 10 */ { mode: "HoldSafe",  run: "Failed",          failReason: "ForceStale", runId: 7, pendingRunId: 0, connected: true, replay: false },
+  /* 11 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 7, pendingRunId: 8, connected: true, replay: false },
+  /* 12 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 8, pendingRunId: 0, connected: true, replay: false },
+];
+const SCRIPT_STEP_MS = 1000;
+const SCRIPT_WAITS_AT = 10;    // live playback stays on this entry until the restart button is pressed
+
+const STALE_AFTER_MS = 1000;   // PROVISIONAL: placeholder until the owner sets the stale limit
+const TICK_MS = 250;
+
 // Mode labels are spelled as the supervisor spells them.
-const STATES = {
-  "active": "ACTIVE",
-  "hold-safe": "HOLD_SAFE",
-  "relax-safe": "RELAX_SAFE",
-  "recovering": "RECOVERING",
-  "failed": "FAILED",
-  "waiting": "WAITING",
-  "stale": "STALE",
-  "disconnected": "DISCONNECTED",
+const MODES = {
+  Active:     { cls: "state-active",     label: "ACTIVE" },
+  HoldSafe:   { cls: "state-hold-safe",  label: "HOLD_SAFE" },
+  RelaxSafe:  { cls: "state-relax-safe", label: "RELAX_SAFE" },
+  Recovering: { cls: "state-recovering", label: "RECOVERING" },
+};
+const RUNS = {
+  WaitingForForce: { cls: "run-waiting", label: "WAITING" },
+  Running:         { cls: "run-running", label: "RUNNING" },
+  Failed:          { cls: "run-failed",  label: "FAILED" },
+};
+const FAIL_WORDS = {
+  ForceStale:     "force reading too old",
+  ForceOrder:     "force readings out of order",
+  ForceTimestamp: "force reading stamped in the future",
+  ForceRange:     "force reading above the sensor's range",
+  ForceMalformed: "force message malformed",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -331,39 +398,150 @@ const el = (tag, text, cls) => {
   if (cls) e.className = cls;
   return e;
 };
-
 const query = new URLSearchParams(location.search);
-const wanted = (query.get("state") || "active").toLowerCase().replace(/_/g, "-");
-const state = Object.hasOwn(STATES, wanted) ? wanted : "active";
 
-$("frame").className = "state-" + state;
-$("mode-badge").textContent = STATES[state];
-$("mode-progress").textContent = SAMPLE.recoveryProgress;
-$("source-label").textContent = SAMPLE.source;
-$("connection-label").textContent = state === "disconnected" ? "Disconnected" : SAMPLE.connection;
-$("force-value").textContent = SAMPLE.forceValue;
-$("force-unit").textContent = SAMPLE.forceUnit;
-$("incident-sentence").textContent = SAMPLE.incident;
-
-for (const [name, value] of SAMPLE.diagnostics) {
+// Static regions.
+$("mode-progress").textContent = TEXTS.recoveryProgress;
+$("source-label").textContent = TEXTS.source;
+$("force-value").textContent = TEXTS.forceValue;
+$("force-unit").textContent = TEXTS.forceUnit;
+$("incident-sentence").textContent = TEXTS.incident;
+for (const [name, value] of TEXTS.diagnostics) {
   const row = el("div", undefined, "row");
   row.append(el("dt", name), el("dd", value, "num"));
   $("diag-rows").append(row);
 }
-for (const line of SAMPLE.events) $("events").append(el("li", line));
-for (const name of SAMPLE.faults) {
+for (const line of TEXTS.events) $("events").append(el("li", line));
+const faultButtons = TEXTS.faults.map((name) => {
   const b = el("button", name);
   b.type = "button";
   $("region-faults").append(b);
+  return b;
+});
+
+// Status. applyFrame() is the only way in; render() is the only code that writes the three
+// indicators, the fail panel, the trial number and the buttons' disabled state.
+const view = {
+  frame: null,           // last confirmed status frame
+  frameAt: 0,            // its arrival time, ms
+  connected: false,
+  trial: null,           // run id of the newest run seen Running
+  restartPending: null,  // { failedRunId } from the button press until the new run is Running
+};
+let clock = () => performance.now();
+
+function applyFrame(frame, nowMs) {
+  if (frame.connected === false) {   // keeps the last confirmed frame and its age
+    view.connected = false;
+    return;
+  }
+  view.connected = true;
+  view.frame = frame;
+  view.frameAt = nowMs;
+  if (frame.run !== "Running") return;
+  if (view.restartPending !== null && frame.runId > view.restartPending.failedRunId) {
+    view.restartPending = null;
+  }
+  if (view.trial !== null && frame.runId > view.trial) {
+    $("events").append(el("li", "Trial " + frame.runId + " started", "divider"));
+  }
+  if (view.trial === null || frame.runId > view.trial) view.trial = frame.runId;
 }
 
-// Probe: layout facts for tests/check_dashboard.py.
+function sourceState(nowMs) {
+  if (!view.connected) return "disconnected";   // wins over stale
+  return nowMs - view.frameAt > STALE_AFTER_MS ? "stale" : "live";
+}
+
+function render(nowMs) {
+  const f = view.frame;
+  const source = sourceState(nowMs);
+  const ageS = f ? Math.floor((nowMs - view.frameAt) / 1000) : 0;
+  const pending = view.restartPending !== null;
+  const mode = f ? (MODES[f.mode] || { cls: "", label: String(f.mode) }) : { cls: "", label: "" };
+  const run = f ? (RUNS[f.run] || { cls: "", label: String(f.run) }) : { cls: "", label: "" };
+  const failed = f !== null && f.run === "Failed";
+  const reason = failed ? (FAIL_WORDS[f.failReason] || String(f.failReason)) : "";
+
+  $("frame").className = [mode.cls, "source-" + source, pending ? "run-waiting" : run.cls,
+                          pending ? "restart-pending" : ""].filter(Boolean).join(" ");
+
+  $("source-status").textContent =
+    source === "live" ? "LIVE" : source === "stale" ? "STALE · " + ageS + " s" : "DISCONNECTED";
+  $("mode-badge").textContent = mode.label;
+  $("mode-last").textContent = f ? "Last confirmed: " + mode.label + ", " + ageS + " s ago" : "";
+  $("run-line").textContent =
+    pending ? "WAITING: reset not yet confirmed" : failed ? "FAILED: " + reason : run.label;
+  $("fail-reason").textContent = reason;
+  $("trial").textContent = view.trial === null ? "" : "Trial " + view.trial;
+  $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending);
+  for (const b of faultButtons) b.disabled = pending;
+}
+
+// Later target: the launcher's restart action through the existing control route (T5d).
+function sendControl(action) {}
+
+function requestRestart() {
+  const now = clock();
+  render(now);
+  if ($("restart").disabled) return;
+  view.restartPending = { failedRunId: view.frame.runId };
+  sendControl("restart");
+  render(now);
+}
+$("restart").addEventListener("click", requestRestart);
+
+// Feeding the script. ?replay=1 marks every frame as replay (capture aid; labels are UI5's).
+const feed = (entry) => (query.get("replay") === "1" ? { ...entry, replay: true } : entry);
+
+if (query.has("frame")) {
+  // Capture: apply the script up to ?frame on a virtual clock (one entry per second) and stop.
+  // ?age=<s> adds time after the last entry; ?pressed=1 presses the button on the first live
+  // FAILED frame.
+  const last = Math.min(Math.max(parseInt(query.get("frame"), 10) || 0, 0), SCRIPT.length - 1);
+  let now = 0;
+  clock = () => now;
+  let press = query.get("pressed") === "1";
+  for (let i = 0; i <= last; i++) {
+    now = i * SCRIPT_STEP_MS;
+    if (SCRIPT[i]) applyFrame(feed(SCRIPT[i]), now);
+    if (press && view.connected && view.frame.run === "Failed") {
+      requestRestart();
+      press = false;
+    }
+  }
+  now += (parseFloat(query.get("age")) || 0) * 1000;
+  render(now);
+} else {
+  // Live: the script plays in real time; each entry repeats every tick, as a bridge would.
+  let index = 0;
+  let ticks = 0;
+  const tick = () => {
+    const now = clock();
+    if (SCRIPT[index]) applyFrame(feed(SCRIPT[index]), now);
+    render(now);
+    ticks += 1;
+    const waits = index === SCRIPT_WAITS_AT && view.restartPending === null;
+    if (ticks >= SCRIPT_STEP_MS / TICK_MS && !waits && index < SCRIPT.length - 1) {
+      index += 1;
+      ticks = 0;
+    }
+  };
+  tick();
+  setInterval(tick, TICK_MS);
+}
+
+// Probe: layout and status facts for tests/check_dashboard.py.
 if (query.get("probe") === "1") {
   const box = (e) => {
     const r = e.getBoundingClientRect();
     return { x: r.x, y: r.y, w: r.width, h: r.height };
   };
   const px = (e) => parseFloat(getComputedStyle(e).fontSize);
+  const rendered = (e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
   const regions = {};
   for (const id of ["region-source", "region-hand", "region-incident", "region-diagnostics", "region-faults"]) {
     const e = $(id);
@@ -372,13 +550,15 @@ if (query.get("probe") === "1") {
   let smallest = null;
   for (const e of $("frame").querySelectorAll("*")) {
     const ownText = [...e.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim() !== "");
-    if (!ownText) continue;
-    const r = e.getBoundingClientRect();
-    if (r.width === 0 || r.height === 0) continue;   // not rendered in this state
+    if (!ownText || !rendered(e)) continue;   // not rendered in this state
     const size = px(e);
     if (smallest === null || size < smallest.px) {
       smallest = { px: size, element: e.id ? "#" + e.id : e.tagName.toLowerCase() };
     }
+  }
+  const status = {};
+  for (const id of ["source-status", "mode-badge", "mode-last", "run-line", "fail-reason", "trial", "restart", "hand-hatch"]) {
+    status[id] = { text: $(id).textContent, rendered: rendered($(id)), box: box($(id)) };
   }
   $("probe").textContent = JSON.stringify({
     innerWidth: window.innerWidth,
@@ -390,7 +570,13 @@ if (query.get("probe") === "1") {
     smallestText: smallest,
     modeBadgePx: px($("mode-badge")),
     forceValuePx: px($("force-value")),
-    state,
+    status,
+    restartDisabled: $("restart").disabled,
+    faultsDisabled: faultButtons.map((b) => b.disabled),
+    dividers: [...document.querySelectorAll("#events li.divider")].map((e) => e.textContent),
+    handOpacity: parseFloat(getComputedStyle($("hand")).opacity),
+    handBox: box($("hand")),
+    classes: $("frame").className.split(" ").filter(Boolean),
   });
 }
 </script>

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Layout check for host/dashboard.html.
+"""Layout and status check for host/dashboard.html.
 
 Runs headless Chromium at 1920x1080 on the page with ?probe=1, reads the probe JSON from the
-dumped DOM, writes a screenshot to build/dashboard/frame.png and tests the layout rules.
+dumped DOM, writes a screenshot to build/dashboard/frame.png and tests the layout rules. Then
+runs the page once per row of the status table (scripted session inside the page, switches
+?frame, ?age, ?pressed, ?replay), compares the probe with the row and writes
+build/dashboard/state-<row>.png.
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
@@ -63,6 +66,107 @@ def overlap(a, b):
             min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]) > EPS)
 
 
+def read_probe(dom):
+    m = re.search(r'<pre id="probe"[^>]*>(.*?)</pre>', dom.stdout, re.S)
+    if not m or not m.group(1).strip():
+        return None
+    return json.loads(html.unescape(m.group(1)))
+
+
+# Status table rows. Script indices are those of SCRIPT in the page: 0 waiting, 1 running
+# (ACTIVE, run 7), 2-4 no frame, 8 failed live (ForceStale, HOLD_SAFE), 9 disconnected after
+# the failure, 11 waiting for the echo of run 8, 12 running run 8.
+REASON = "force reading too old"
+PENDING = "WAITING: reset not yet confirmed"
+ROWS = [
+    ("1", "running live", "frame=1", dict(
+        source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False)),
+    ("2", "waiting live", "frame=0", dict(
+        source="LIVE", badge="RELAX_SAFE", run="WAITING", dim=False, hatch=False, panel=False)),
+    ("3", "stale", "frame=1&age=3", dict(
+        source="STALE · 3 s", last="Last confirmed: ACTIVE, 3 s ago", run="RUNNING",
+        dim=True, hatch=True, panel=False, small=True)),
+    ("4", "disconnected", "frame=6", dict(
+        source="DISCONNECTED", last="Last confirmed: ACTIVE, 1 s ago", run="RUNNING",
+        dim=True, hatch=False, panel=False, outline=True)),
+    ("5", "failed live", "frame=8", dict(
+        source="LIVE", badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
+        panel=True, reason=REASON, restart_disabled=False, small=True)),
+    ("6a", "failed stale", "frame=8&age=3", dict(
+        source="STALE · 3 s", last="Last confirmed: HOLD_SAFE, 3 s ago", run="FAILED: " + REASON,
+        dim=True, hatch=True, panel=True, reason=REASON, restart_disabled=True)),
+    ("6b", "failed disconnected", "frame=9", dict(
+        source="DISCONNECTED", last="Last confirmed: HOLD_SAFE, 1 s ago", run="FAILED: " + REASON,
+        dim=True, hatch=False, panel=True, reason=REASON, restart_disabled=True)),
+    ("6c", "failed replay", "frame=8&replay=1", dict(
+        source="LIVE", badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
+        panel=True, reason=REASON, restart_disabled=True)),
+    ("7", "restart pressed", "frame=8&pressed=1", dict(
+        source="LIVE", badge="HOLD_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
+        faults_disabled=True, small=True)),
+    ("7b", "restart pressed, echo pending", "frame=11&pressed=1", dict(
+        source="LIVE", badge="RELAX_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
+        faults_disabled=True)),
+    ("8", "new run", "frame=12&pressed=1", dict(
+        source="LIVE", badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
+        dividers=["Trial 8 started"], trial="Trial 8")),
+]
+
+
+def row_problems(p, want):
+    """Differences between a probe and a table row, as a list of short texts."""
+    st = p["status"]
+    bad = []
+
+    def same(name, got, exp):
+        if got != exp:
+            bad.append(f"{name} {got!r}, expected {exp!r}")
+
+    same("source bar", st["source-status"]["text"], want["source"])
+    same("source bar shown", st["source-status"]["rendered"], True)
+    if "badge" in want:
+        same("badge", st["mode-badge"]["text"], want["badge"])
+        same("badge shown", st["mode-badge"]["rendered"], True)
+        same("last-confirmed shown", st["mode-last"]["rendered"], False)
+    else:
+        same("last confirmed", st["mode-last"]["text"], want["last"])
+        same("last-confirmed shown", st["mode-last"]["rendered"], True)
+        same("badge shown", st["mode-badge"]["rendered"], False)
+    same("run line", st["run-line"]["text"], want["run"])
+    same("run line shown", st["run-line"]["rendered"], True)
+    same("hand dimmed", p["handOpacity"] < 1, want["dim"])
+    same("hand hatched", st["hand-hatch"]["rendered"], want["hatch"])
+    same("fail panel shown", st["fail-reason"]["rendered"], want["panel"])
+    same("restart button shown", st["restart"]["rendered"], want["panel"])
+    if want["panel"]:
+        same("fail reason", st["fail-reason"]["text"], want["reason"])
+        same("restart text", st["restart"]["text"], "Restart simulated trial")
+        same("restart disabled", p["restartDisabled"], want["restart_disabled"])
+    same("fault buttons disabled", p["faultsDisabled"], [want.get("faults_disabled", False)] * 6)
+    same("dividers", p["dividers"], want.get("dividers", []))
+    if "trial" in want:
+        same("trial", st["trial"]["text"], want["trial"])
+    if want.get("outline"):
+        same("source-disconnected class", "source-disconnected" in p["classes"], True)
+    if want.get("small"):
+        small = p["smallestText"]
+        if small is None or small["px"] < 18:
+            bad.append(f"smallest text {small}")
+    # nothing in the hand region may leave it or cover the hand
+    hand = p["regions"]["region-hand"]
+    for name in ("mode-badge", "mode-last", "run-line", "fail-reason", "restart", "trial"):
+        b = st[name]["box"]
+        if not st[name]["rendered"]:
+            continue
+        if (b["x"] < hand["x"] - EPS or b["y"] < hand["y"] - EPS or
+                b["x"] + b["w"] > hand["x"] + hand["w"] + EPS or
+                b["y"] + b["h"] > hand["y"] + hand["h"] + EPS):
+            bad.append(f"{name} leaves the hand region")
+        if overlap(b, p["handBox"]):
+            bad.append(f"{name} overlaps the hand")
+    return bad
+
+
 def main():
     chrome = find_chrome()
     if not chrome:
@@ -77,12 +181,21 @@ def main():
             SHOT.unlink()   # a stale screenshot must not pass for a new one
         shot = run_chrome(chrome, profile, f"--screenshot={SHOT}", PAGE.as_uri())
 
-    m = re.search(r'<pre id="probe"[^>]*>(.*?)</pre>', dom.stdout, re.S)
-    if not m or not m.group(1).strip():
+        rows = []
+        for row, _name, switches, _want in ROWS:
+            row_url = PAGE.as_uri() + "?" + switches
+            row_dom = run_chrome(chrome, profile, "--dump-dom", row_url + "&probe=1")
+            row_shot = OUT_DIR / f"state-{row}.png"
+            if row_shot.exists():
+                row_shot.unlink()
+            run_chrome(chrome, profile, f"--screenshot={row_shot}", row_url)
+            rows.append((read_probe(row_dom), row_shot))
+
+    probe = read_probe(dom)
+    if probe is None:
         print(f"dashboard  FAIL: no probe output from {chrome} (exit {dom.returncode})")
         print(dom.stderr[-2000:])
         return 1
-    probe = json.loads(html.unescape(m.group(1)))
 
     failed = 0
 
@@ -128,6 +241,16 @@ def main():
     check("screenshot", size == (W, H),
           f"{size[0]}x{size[1]} at {SHOT.relative_to(ROOT)}" if size
           else f"not written (exit {shot.returncode})")
+
+    for (row, name, switches, want), (row_probe, row_shot) in zip(ROWS, rows):
+        if row_probe is None:
+            check(f"row {row} {name}", False, f"no probe output for ?{switches}")
+            continue
+        bad = row_problems(row_probe, want)
+        if not row_shot.exists() or png_size(row_shot) != (W, H):
+            bad.append(f"screenshot {row_shot.name} not written")
+        shown = want["source"] + " | " + want.get("badge", want.get("last", "")) + " | " + want["run"]
+        check(f"row {row} {name}", not bad, shown if not bad else "; ".join(bad))
 
     print("dashboard  PASS" if failed == 0 else f"dashboard  FAIL ({failed} check(s))")
     return 0 if failed == 0 else 1
