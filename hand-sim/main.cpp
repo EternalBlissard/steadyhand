@@ -13,7 +13,8 @@
 //
 // Reset handshake: when an accepted reply announces a pending run id the hand has not
 // reset for, the plant goes to the rest pose and that id is sent as runEcho from the next
-// sample on. Same rule at power-on. Until then a gripping hand keeps gripping.
+// sample on. Same rule at power-on. Until then a gripping hand keeps gripping. The first
+// sample sent with a new echo prints the plant's joints and reading on stdout.
 //
 //   -p ms    send period, default 10
 //   -o a     the object's contact angle in joint units (default 500); `none`: empty hand
@@ -114,6 +115,7 @@ int main(int argc, char** argv) {
     bool haveReply = false;
     std::uint32_t sample = 0;
     std::uint32_t echo = 0;  // newest pending run id the plant has reset for
+    std::uint32_t sentEcho = 0;  // runEcho of the previous sample
     long refusedReplies = 0;
     const std::uint64_t periodNs = static_cast<std::uint64_t>(periodMs) * 1000000ull;
     std::uint64_t next = nowNs();
@@ -130,6 +132,14 @@ int main(int argc, char** argv) {
             fflush(report);
         }
         m.value = sim::stepPlant(plant);
+        if (m.runEcho != sentEcho) {
+            // Test evidence that a trial starts from rest: the plant as it is, after this
+            // sample's step. Printed before the timestamp, so it does not add to the age.
+            sentEcho = m.runEcho;
+            printf("hand-sim: first sample with echo %u: seq %u joints %u %u %u %u %u force %u\n", m.runEcho,
+                   m.sampleSeq, plant.joints[0], plant.joints[1], plant.joints[2], plant.joints[3], plant.joints[4],
+                   plant.force);
+        }
         m.timestampNs = nowNs();
 
         unsigned char buf[sizeof(msg::ForceReply) + kReplySlack];
