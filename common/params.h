@@ -35,8 +35,8 @@ inline constexpr std::uint32_t holdForce = 600;
 // The hand counts as holding an object when the last force reading exceeds this.
 inline constexpr std::uint32_t holdThreshold = 100;
 
-// Number of gestures. Gesture 0 is rest.
-inline constexpr std::uint32_t nGestures = 6;
+// Number of finger gestures: 0 rest, 1 open, 2 close, 3 pinch, 4 point.
+inline constexpr std::uint32_t nGestures = 5;
 
 // Largest joint movement per tick while following commands.
 inline constexpr std::uint32_t maxJointRate = 40;

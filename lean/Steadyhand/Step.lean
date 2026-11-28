@@ -119,13 +119,12 @@ def restGesture : Nat := 0
 def restPose : Joints := ⟨0, 0, 0, 0, 0⟩
 
 /-- Joint pose per gesture. PROVISIONAL values; the simulator owns the real table.
-    0 rest, 1 open, 2 close, 3 pinch, 4 point, 5 lateral. Unknown gestures map to rest. -/
+    0 rest, 1 open, 2 close, 3 pinch, 4 point. Unknown gestures map to rest. -/
 def pose : Nat → Joints
   | 1 => ⟨100, 100, 100, 100, 100⟩
   | 2 => ⟨900, 900, 900, 900, 900⟩
   | 3 => ⟨700, 700, 100, 100, 100⟩
   | 4 => ⟨800, 100, 900, 900, 900⟩
-  | 5 => ⟨800, 600, 900, 900, 900⟩
   | _ => restPose
 
 /-- Increment that stops at `counterMax` instead of wrapping. -/
