@@ -9,6 +9,8 @@
 // ordered log for each scenario is written to <out-dir>/<name>.trace and .times, and each
 // fixture's own record of what it sent to <out-dir>/<name>.<role>.<n>.sent, n counting the
 // fixtures of that role in the order they were started (tests/check_senders.py).
+// The emg-* scenarios run emg-resmgr alone, without a supervisor: each reader's record goes to
+// <out-dir>/<name>.reader.<n>.hops (tests/check_emg_hops.py).
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -1057,6 +1059,317 @@ void simRestartGripping() {
     finish(sup);
 }
 
+// ---- /dev/emg: the resource manager alone, no supervisor -------------------------------
+
+// The file the emg scenarios replay: 8 channels, 2048 Hz, 3 segments of 2560 samples, sample
+// value (sourceIndex * 8 + channel) & 0x7fff, so a reader can tell from the data alone which
+// part of the file it was given. Written to <out-dir>/synthetic.emg with its joins file;
+// qnx/run-scenarios.sh hands both to tests/check_emg_hops.py.
+const std::uint16_t kEmgChannels = 8;
+const std::uint32_t kEmgRate = 2048;
+const std::uint64_t kEmgSegment = 2560;
+const std::uint64_t kEmgSegments = 3;
+const char* const kEmgPath = "/dev/emg";
+int gReaders = 0;
+
+std::string emgFile() { return gOut + "/synthetic.emg"; }
+std::string joinsFile() { return gOut + "/synthetic.joins"; }
+
+void writeFileOrDie(const std::string& path, const void* data, std::size_t size) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f == nullptr || fwrite(data, 1, size, f) != size || fclose(f) != 0) {
+        fprintf(stderr, "scenario: cannot write %s\n", path.c_str());
+        exit(2);
+    }
+}
+
+void writeSyntheticEmg() {
+    const std::uint64_t frames = kEmgSegment * kEmgSegments;
+    std::vector<unsigned char> bytes(32 + frames * kEmgChannels * 2, 0);
+    const std::uint16_t version = 1;
+    const double scaleMv = 5e-4;
+    std::memcpy(&bytes[0], "SEMG", 4);
+    std::memcpy(&bytes[4], &version, 2);
+    std::memcpy(&bytes[6], &kEmgChannels, 2);
+    std::memcpy(&bytes[8], &kEmgRate, 4);
+    std::memcpy(&bytes[16], &scaleMv, 8);
+    std::memcpy(&bytes[24], &frames, 8);
+    for (std::uint64_t i = 0; i < frames; ++i) {
+        for (std::uint16_t ch = 0; ch < kEmgChannels; ++ch) {
+            const std::int16_t v = static_cast<std::int16_t>((i * 8 + ch) & 0x7fff);
+            std::memcpy(&bytes[32 + (i * kEmgChannels + ch) * 2], &v, 2);
+        }
+    }
+    writeFileOrDie(emgFile(), bytes.data(), bytes.size());
+    std::string joins;
+    for (std::uint64_t s = 1; s < kEmgSegments; ++s) joins += num(static_cast<long>(s * kEmgSegment)) + "\n";
+    writeFileOrDie(joinsFile(), joins.data(), joins.size());
+}
+
+// Wait for a child to exit. Returns its exit status, 128 + signal, or -1 after the timeout
+// (the child is then killed).
+int waitExit(pid_t pid, long timeoutMs) {
+    const std::uint64_t start = nowMs();
+    int st = 0;
+    for (;;) {
+        const pid_t got = waitpid(pid, &st, WNOHANG);
+        if (got == pid) break;
+        if (nowMs() - start > static_cast<std::uint64_t>(timeoutMs)) {
+            kill(pid, SIGKILL);
+            waitpid(pid, nullptr, 0);
+            st = -1;
+            break;
+        }
+        sleepMs(5);
+    }
+    for (pid_t& c : gChildren)
+        if (c == pid) c = -1;
+    if (st == -1) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+bool emgPathExists() { return access(kEmgPath, F_OK) == 0; }
+
+pid_t startResmgr(const std::string& name, const std::vector<std::string>& extra = {}) {
+    gScenario = name;
+    gReaders = 0;
+    writeSyntheticEmg();
+    std::vector<std::string> args = {"emg-resmgr", "-f", emgFile(), "-j", joinsFile()};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
+    for (int i = 0; i < 400 && !emgPathExists(); ++i) sleepMs(5);
+    if (!emgPathExists()) {
+        fprintf(stderr, "scenario: emg-resmgr did not attach %s\n", kEmgPath);
+        exit(2);
+    }
+    return pid;
+}
+
+// Stop everything the scenario started and wait until the path is gone, so that the next
+// scenario's readers cannot open a resource manager that is on its way out.
+void finishEmg() {
+    for (pid_t& c : gChildren) {
+        if (c != -1) {
+            kill(c, SIGKILL);
+            waitpid(c, nullptr, 0);
+        }
+    }
+    gChildren.clear();
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "the path is gone once the resource manager is stopped",
+          emgPathExists() ? "still there" : "gone");
+}
+
+pid_t startReader(const std::vector<std::string>& extra, std::string* file = nullptr) {
+    const std::string path = gOut + "/" + gScenario + ".reader." + num(++gReaders) + ".hops";
+    if (file != nullptr) *file = path;
+    std::vector<std::string> args = {"emg_reader", "-r", path};
+    args.insert(args.end(), extra.begin(), extra.end());
+    return spawn(args);
+}
+
+// What a reader wrote (fixtures/emg_reader.cpp). The rules on the numbers themselves are
+// checked on the host by tests/check_emg_hops.py; the scenarios look at counts and order.
+struct HopLine {
+    unsigned long long hop, firstSample, sourceIndex, completedNs;
+    unsigned nSamples, flags, overruns;
+    int dataOk;
+    bool afterRewind;  // a W line came somewhere before this hop
+};
+
+struct Hops {
+    bool opened = false, info = false;
+    unsigned long long openHead = 0, openNs = 0, overrunsTotal = 0;
+    int rewinds = 0;
+    std::vector<HopLine> hops;
+};
+
+Hops readHops(const std::string& path) {
+    Hops h;
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == nullptr) return h;
+    char line[256];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        HopLine l{};
+        unsigned long long a = 0, b = 0, c = 0;
+        if (sscanf(line, "O %llu %llu", &a, &b) == 2) {
+            h.opened = true;
+            h.openHead = a;
+            h.openNs = b;
+        } else if (sscanf(line, "H %llu %llu %u %llu %u %u %llu %d", &l.hop, &l.firstSample, &l.nSamples,
+                          &l.sourceIndex, &l.flags, &l.overruns, &l.completedNs, &l.dataOk) == 8) {
+            l.afterRewind = h.rewinds > 0;
+            h.hops.push_back(l);
+        } else if (line[0] == 'W') {
+            ++h.rewinds;
+        } else if (sscanf(line, "I %llu %llu %llu", &a, &b, &c) == 3) {
+            h.info = true;
+            h.overrunsTotal = c;
+        }
+    }
+    fclose(f);
+    return h;
+}
+
+std::string hopRange(const Hops& h) {
+    if (h.hops.empty()) return "no hops";
+    return num(static_cast<long>(h.hops.size())) + " hops " + num(static_cast<long>(h.hops.front().hop)) + ".." +
+           num(static_cast<long>(h.hops.back().hop));
+}
+
+bool allDataOk(const Hops& h) {
+    for (const HopLine& l : h.hops)
+        if (l.dataOk != 1) return false;
+    return !h.hops.empty();
+}
+
+// A reader that opens 300 ms after the stream started gets none of the hops made before.
+// First: a joins file that would put a join inside a hop is refused and nothing is attached.
+void emgLiveHead() {
+    gScenario = "emg-live-head";
+    writeSyntheticEmg();
+    const std::string badJoins = gOut + "/unaligned.joins";
+    writeFileOrDie(badJoins, "2600\n", 5);
+    printf("scenario   -- a joins file with an offset inside a hop\n");
+    const pid_t refused = spawn({"emg-resmgr", "-f", emgFile(), "-j", badJoins});
+    const int status = waitExit(refused, 2000);
+    check(status > 0 && status < 128 && !emgPathExists(), "refused: exit status not 0, nothing attached at /dev/emg",
+          "exit " + num(status) + ", path " + (emgPathExists() ? "present" : "absent"));
+
+    printf("scenario   -- the stream runs for 300 ms, then a reader opens and takes 12 hops\n");
+    startResmgr("emg-live-head");
+    sleepMs(300);
+    std::string file;
+    const pid_t reader = startReader({"-c", "12"}, &file);
+    const int rc = waitExit(reader, 3000);
+    const Hops h = readHops(file);
+    check(rc == 0 && h.info && h.hops.size() == 12, "the reader got 12 hops and the info reply",
+          "exit " + num(rc) + ", " + hopRange(h));
+    if (!h.hops.empty()) {
+        const HopLine& first = h.hops.front();
+        check(h.openHead >= kEmgRate * 3 / 10 && first.hop > 5,
+              "the open was made at least 300 ms of samples into the stream; earlier hops are not returned",
+              "head at open " + num(static_cast<long>(h.openHead)) + ", first hop " + num(static_cast<long>(first.hop)));
+        check(first.firstSample >= h.openHead && first.firstSample - h.openHead < 103,
+              "the first hop starts at the next hop boundary at or after the head",
+              "first sample " + num(static_cast<long>(first.firstSample)) + ", head " +
+                  num(static_cast<long>(h.openHead)));
+        check(h.hops.back().overruns == 0 && h.hops.back().hop == first.hop + 11 && allDataOk(h),
+              "12 hops in a row, none lost, every sample as in the file", "overruns " + num(h.hops.back().overruns));
+    }
+    finishEmg();
+}
+
+// A reader that stops for 1000 ms with a ring of 8 hops loses the oldest and is told how many.
+void emgOverrun() {
+    startResmgr("emg-overrun", {"-n", "8"});
+    printf("scenario   -- a reader takes 6 hops, sleeps 1000 ms, takes 12 more (ring of 8 hops)\n");
+    std::string file;
+    const pid_t reader = startReader({"-c", "18", "-s", "6:1000"}, &file);
+    const int rc = waitExit(reader, 4000);
+    const Hops h = readHops(file);
+    check(rc == 0 && h.info && h.hops.size() == 18, "the reader got 18 hops and the info reply",
+          "exit " + num(rc) + ", " + hopRange(h));
+    if (h.hops.size() == 18) {
+        const HopLine &before = h.hops[5], &after = h.hops[6];
+        const long gap = static_cast<long>(after.hop - before.hop) - 1;
+        check(gap >= 1 && before.overruns == 0 && after.overruns == static_cast<unsigned>(gap),
+              "hops were dropped during the sleep, and the count on the next hop is exactly the gap",
+              "hop " + num(static_cast<long>(before.hop)) + " then " + num(static_cast<long>(after.hop)) + ", overruns " +
+                  num(after.overruns));
+        // About 20 hops pass in the sleep and 8 are held: the reader resumes at the oldest held,
+        // not at the head, so the 8 hops after the gap were all complete before it woke up.
+        check(gap >= 8 && gap <= 16 && h.hops[13].completedNs <= h.hops[6].completedNs + 1000000000ull,
+              "the oldest hops went and the 8 held were kept: the reader was not moved to the head",
+              num(gap) + " dropped");
+        bool contiguous = true;
+        for (std::size_t i = 7; i < 18; ++i)
+            if (h.hops[i].hop != h.hops[i - 1].hop + 1 || h.hops[i].overruns != after.overruns) contiguous = false;
+        check(contiguous && allDataOk(h) && h.overrunsTotal == after.overruns,
+              "after the overrun the hops are in a row again, the count stays, the data is the file's",
+              "last hop " + num(static_cast<long>(h.hops.back().hop)) + ", total overruns " +
+                  num(static_cast<long>(h.overrunsTotal)));
+    }
+    finishEmg();
+}
+
+// Reader A is killed while blocked in read(). The resource manager stays up and a new open
+// continues the global count from the live head.
+void emgReopen() {
+    const pid_t resmgr = startResmgr("emg-reopen");
+    std::string fileA, fileB;
+    const pid_t a = startReader({}, &fileA);
+    sleepMs(480);
+    // A read returns within microseconds of a hop completing and the next hop is 50 ms away:
+    // 5 ms after a new line appeared in A's file, A is blocked in read() again.
+    const std::size_t seen = readHops(fileA).hops.size();
+    for (int i = 0; i < 100 && readHops(fileA).hops.size() == seen; ++i) sleepMs(2);
+    sleepMs(5);
+    printf("scenario   -- kill reader A while it is blocked in read\n");
+    stopChild(a);
+    if (FILE* f = fopen(fileA.c_str(), "a")) {  // so the checker knows why there is no info line
+        fputs("K\n", f);
+        fclose(f);
+    }
+    const Hops ha = readHops(fileA);
+    check(ha.hops.size() >= 5 && !ha.info, "reader A read hops until it was killed", hopRange(ha));
+    sleepMs(120);
+    check(waitpid(resmgr, nullptr, WNOHANG) == 0 && emgPathExists(), "the resource manager is still running",
+          emgPathExists() ? "path present" : "path gone");
+
+    printf("scenario   -- reader B opens and takes 8 hops\n");
+    const pid_t b = startReader({"-c", "8"}, &fileB);
+    const int rc = waitExit(b, 3000);
+    const Hops hb = readHops(fileB);
+    check(rc == 0 && hb.info && hb.hops.size() == 8, "reader B got 8 hops and the info reply",
+          "exit " + num(rc) + ", " + hopRange(hb));
+    if (!ha.hops.empty() && !hb.hops.empty()) {
+        const HopLine& first = hb.hops.front();
+        check(first.hop > ha.hops.back().hop + 1 && first.firstSample >= hb.openHead &&
+                  first.firstSample - hb.openHead < 103,
+              "B's hop numbers continue the global count, from the head at its own open",
+              "A's last hop " + num(static_cast<long>(ha.hops.back().hop)) + ", B's first " +
+                  num(static_cast<long>(first.hop)));
+        check(hb.hops.back().overruns == 0 && hb.overrunsTotal == 0 && allDataOk(hb),
+              "nothing was counted as lost for either reader", "total overruns " + num(static_cast<long>(hb.overrunsTotal)));
+    }
+    finishEmg();
+}
+
+// A reader crosses both joins and the end of the file, then rewinds.
+void emgRewindJoins() {
+    startResmgr("emg-rewind-joins");
+    printf("scenario   -- a reader takes 80 hops (the file is 75), rewinds, takes 10 more\n");
+    std::string file;
+    const pid_t reader = startReader({"-c", "90", "-w", "80"}, &file);
+    const int rc = waitExit(reader, 8000);
+    const Hops h = readHops(file);
+    check(rc == 0 && h.info && h.hops.size() == 90 && h.rewinds == 1, "the reader got 90 hops and sent one rewind",
+          "exit " + num(rc) + ", " + hopRange(h));
+    if (h.hops.size() == 90) {
+        std::string starts;
+        bool sawJoin1 = false, sawJoin2 = false, sawWrap = false, sawRewind = false, numbersContinue = true;
+        for (std::size_t i = 0; i < h.hops.size(); ++i) {
+            const HopLine& l = h.hops[i];
+            if (i > 0 && l.hop != h.hops[i - 1].hop + 1) numbersContinue = false;
+            if ((l.flags & 1u) == 0) continue;
+            starts += (starts.empty() ? "" : ", ") + num(static_cast<long>(l.hop)) + "@" +
+                      num(static_cast<long>(l.sourceIndex));
+            if (!l.afterRewind && l.sourceIndex == kEmgSegment) sawJoin1 = true;
+            if (!l.afterRewind && l.sourceIndex == 2 * kEmgSegment) sawJoin2 = true;
+            if (!l.afterRewind && l.sourceIndex == 0) sawWrap = true;
+            // 80 hops is not a multiple of 75: a hop at source 0 here is the rewind, not a wrap.
+            if (l.afterRewind && l.sourceIndex == 0) sawRewind = true;
+        }
+        check(sawJoin1 && sawJoin2 && sawWrap, "segment starts at both joins and at the wrap (hop@source)", starts);
+        check(sawRewind, "after the rewind a hop starts at source 0", starts);
+        check(numbersContinue && h.hops.back().overruns == 0 && allDataOk(h),
+              "hop numbers run on across joins, wrap and rewind; nothing lost; every sample as in the file",
+              hopRange(h));
+    }
+    finishEmg();
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -1088,6 +1401,10 @@ const Entry kScenarios[] = {
     {"sim-force-loss-empty", [] { simForceLoss(false); }},
     {"sim-consumer-loss", simConsumerLoss},
     {"sim-restart-gripping", simRestartGripping},
+    {"emg-live-head", emgLiveHead},
+    {"emg-overrun", emgOverrun},
+    {"emg-reopen", emgReopen},
+    {"emg-rewind-joins", emgRewindJoins},
 };
 
 }  // namespace

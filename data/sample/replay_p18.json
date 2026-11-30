@@ -1,0 +1,74 @@
+{
+ "file": "replay_p18.emg",
+ "joins_file": "replay_p18.joins",
+ "dataset": "GRABMyo v1.1.0",
+ "session": 2,
+ "participant": 18,
+ "channels": [
+  "F1",
+  "F2",
+  "F3",
+  "F4",
+  "F5",
+  "F6",
+  "F7",
+  "F8"
+ ],
+ "sample_rate_hz": 2048,
+ "scale_mv": 0.0005,
+ "n_samples": 40960,
+ "duration_s": 20.0,
+ "segments": [
+  {
+   "label": "rest",
+   "gesture": 17,
+   "trial": 1,
+   "source": "session2_participant18_gesture17_trial1",
+   "source_file": "s2_p18.emg",
+   "source_start": 163840,
+   "replay_start": 0,
+   "n_samples": 10240,
+   "duration_s": 5.0
+  },
+  {
+   "label": "hand open",
+   "gesture": 15,
+   "trial": 1,
+   "source": "session2_participant18_gesture15_trial1",
+   "source_file": "s2_p18.emg",
+   "source_start": 143360,
+   "replay_start": 10240,
+   "n_samples": 10240,
+   "duration_s": 5.0
+  },
+  {
+   "label": "hand close",
+   "gesture": 16,
+   "trial": 1,
+   "source": "session2_participant18_gesture16_trial1",
+   "source_file": "s2_p18.emg",
+   "source_start": 153600,
+   "replay_start": 20480,
+   "n_samples": 10240,
+   "duration_s": 5.0
+  },
+  {
+   "label": "rest",
+   "gesture": 17,
+   "trial": 2,
+   "source": "session2_participant18_gesture17_trial2",
+   "source_file": "s2_p18.emg",
+   "source_start": 337920,
+   "replay_start": 30720,
+   "n_samples": 10240,
+   "duration_s": 5.0
+  }
+ ],
+ "joins": [
+  10240,
+  20480,
+  30720
+ ],
+ "note": "Curated demo sequence: whole trials picked by gesture and laid end to end, then looped. It is not naturally continuous EMG and not evidence of it. Every join, and the wrap from the end of the file back to its start, is a discontinuity; windows that would cross one must be excluded. The file is separate from the untouched accuracy evaluation and is not part of it.",
+ "selection": "Participant 18 was chosen because its session 1 → session 2 accuracy was the highest (0.992)."
+}

@@ -33,6 +33,13 @@ log ends with a line `INCOMPLETE`, and the trace checker rejects it: that run is
 evidence. Demo and dashboard runs carry no step log, and no model-agreement claim is made
 for them.
 
+## Demo replay data
+
+The demo replays `data/sample/replay_p18.emg`, four GRABMyo trials (rest, hand open, hand close,
+rest) spliced end to end and looped: participant 18 was chosen because its session 1 → session 2
+accuracy was the highest (0.992), and the file is a curated sequence, not naturally continuous
+EMG (see [data/sample/README.md](data/sample/README.md)).
+
 ## Licence
 
 Apache-2.0. Sample data derived from GRABMyo (CC BY 4.0); see [NOTICE](NOTICE).
