@@ -254,6 +254,83 @@ def per_person_report() -> dict:
     return report
 
 
+@app.function(image=image, volumes={VOL: volume}, cpu=2.0, memory=2048, timeout=1800)
+def export_weights(participant: int, session: int) -> dict:
+    """Train the model that ships for one participant and return its arrays.
+
+    The per-person convention of `per_user()`: `train.GESTURES`, every window of `session`,
+    seed = participant number, `PER_USER_EPOCHS`. Evaluated on the other session of the same
+    person. Opens two feature files only; session 3 is never read."""
+    import torch
+
+    np, train = _ml()
+    other = {1: 2, 2: 1}.get(session)
+    assert session in SESSIONS and other in SESSIONS, "session 3 is the untouched test set"
+    torch.set_num_threads(2)
+    volume.reload()
+    data = {}
+    for s in (session, other):
+        d = np.load(f"{VOL}/features/s{s}_p{participant}.npz")
+        data[(s, participant)] = (d["x"], d["gesture"], d["trial"])
+    names = list(train.GESTURES)
+    gestures = list(train.GESTURES.values())
+    xt, yt = subset(data, (session, participant), gestures)
+    xe, ye = subset(data, (other, participant), gestures)
+    model, mean, std = train.train_mlp(xt, yt, len(gestures), seed=participant,
+                                       epochs=train.PER_USER_EPOCHS)
+    pred, _ = train.predict(model, mean, std, xe)
+    layers = [m for m in model if isinstance(m, torch.nn.Linear)]
+    assert [tuple(m.weight.shape) for m in layers] == [
+        (train.HIDDEN[0], xt.shape[1]), (train.HIDDEN[1], train.HIDDEN[0]),
+        (len(gestures), train.HIDDEN[1])]
+    out = {
+        "participant": participant, "train_session": session, "eval_session": other,
+        "seed": participant, "epochs": train.PER_USER_EPOCHS,
+        "torch_version": torch.__version__, "numpy_version": np.__version__,
+        "gesture_names": names, "gesture_numbers": gestures,
+        "n_train_windows": int(len(yt)), "n_eval_windows": int(len(ye)),
+        "accuracy": float((pred == ye).mean()),
+        "mean": np.asarray(mean, dtype=np.float64).tobytes(),
+        "std": np.asarray(std, dtype=np.float64).tobytes(),
+    }
+    for i, m in enumerate(layers, start=1):
+        out[f"w{i}"] = m.weight.detach().numpy().astype("<f4").tobytes()
+        out[f"b{i}"] = m.bias.detach().numpy().astype("<f4").tobytes()
+    return out
+
+
+@app.local_entrypoint()
+def export(participant: int = 18, session: int = 1, save: str = ""):
+    """modal run ml/modal_train.py::export [--participant 18 --session 1]
+    Saves build/ml/model_p<participant>.npz for ml/export_model.py."""
+    import numpy as np
+
+    r = export_weights.remote(participant, session)
+    save = save or os.path.join("build", "ml", f"model_p{participant}.npz")
+    n_in = len(r["mean"]) // 8
+    h1, h2, n_out = len(r["b1"]) // 4, len(r["b2"]) // 4, len(r["b3"]) // 4
+    f4 = lambda key, shape: np.frombuffer(r[key], dtype="<f4").reshape(shape)  # noqa: E731
+    os.makedirs(os.path.dirname(save) or ".", exist_ok=True)
+    np.savez(
+        save,
+        w1=f4("w1", (h1, n_in)), b1=f4("b1", (h1,)), w2=f4("w2", (h2, h1)), b2=f4("b2", (h2,)),
+        w3=f4("w3", (n_out, h2)), b3=f4("b3", (n_out,)),
+        mean=np.frombuffer(r["mean"], dtype="<f8"), std=np.frombuffer(r["std"], dtype="<f8"),
+        participant=r["participant"], train_session=r["train_session"],
+        eval_session=r["eval_session"], seed=r["seed"], epochs=r["epochs"],
+        torch_version=r["torch_version"], accuracy=r["accuracy"],
+        n_train_windows=r["n_train_windows"], n_eval_windows=r["n_eval_windows"],
+        gesture_names=np.array(r["gesture_names"]), gesture_numbers=np.array(r["gesture_numbers"]),
+    )
+    print("Sessions 1 and 2 only. Session 3 was not read.")
+    print(f"participant {r['participant']}: trained on session {r['train_session']} "
+          f"({r['n_train_windows']} windows), seed {r['seed']}, {r['epochs']} epochs, "
+          f"torch {r['torch_version']}")
+    print(f"accuracy on session {r['eval_session']}: {r['accuracy']:.4f} "
+          f"({r['n_eval_windows']} windows)")
+    print("saved", save)
+
+
 @app.local_entrypoint()
 def per_person(save: str = ""):
     """modal run ml/modal_train.py::per_person [--save build/ml/per_person.json]"""

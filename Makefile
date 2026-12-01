@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant emg-replay trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant emg-replay model model-parity trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -60,6 +60,21 @@ build/emg_replay_test: tests/emg_replay_test.cpp emg-resmgr/replay.cpp emg-resmg
 emg-replay: build/emg_replay_test           ## host tests for the replay behind /dev/emg
 	./build/emg_replay_test
 
+# The classifier's model. `make model` needs the arrays of a training run
+# (modal run ml/modal_train.py::export, asked every time); the header is committed.
+MODEL_WEIGHTS ?= build/ml/model_p18.npz
+model:             ## regenerate common/model.h from the arrays of a training run
+	python3 ml/export_model.py --weights $(MODEL_WEIGHTS)
+
+build/model_parity_test: tests/model_parity_test.cpp classifier/features.h classifier/model_eval.h \
+                         common/model.h common/emg_stream.h emg-resmgr/replay.cpp emg-resmgr/replay.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tests/model_parity_test.cpp emg-resmgr/replay.cpp
+
+model-parity: build/model_parity_test       ## model header check and host tests for features and model
+	python3 ml/export_model.py --check
+	./build/model_parity_test
+
 trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C++ twin
 	./build/trace_replay < build/trace.txt
 
@@ -108,7 +123,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring plant emg-replay       ## everything that runs without QNX
+test-host: proofs trace run-control event-ring plant emg-replay model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.
