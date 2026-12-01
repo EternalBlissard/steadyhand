@@ -16,13 +16,18 @@ numpy 2.0.2): 1.2e-7, one float32 step just below 1.0. On the synthetic noise wi
 which lie far outside the training data and give large logits, the largest difference seen is
 MEASURED_NOISE_GAP. Both are records, not limits. One Q15 confidence step is 3.05e-5.
 
+The same binary built for QNX and run in the guest (`make model-parity-qnx`, part of
+`make check`; never part of the host tests) is held to the same limits by
+tests/check_model_parity.py. MEASURED_GUEST_SCORE_GAP is the largest difference seen there
+on the replay file and MEASURED_GUEST_NOISE_GAP on the amplitude-400 noise file (QNX 8.0
+x86-64 guest under QEMU, q++ GCC 12.2 -O2, libc++): the host's figures. Records, not limits.
+
 `make model-parity` builds the binary; `make test-host` does that before pytest.
 """
 import json
 import os
 import subprocess
 import sys
-import zlib
 from pathlib import Path
 
 import numpy as np
@@ -35,18 +40,21 @@ import features  # noqa: E402
 import train  # noqa: E402
 from emg_format import read_emg, write_emg  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(__file__))
+
+from check_model_parity import (  # noqa: E402
+    SCORE_LIMIT, compare_rows, noise_samples, parse_dump)
+
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "build" / "model_parity_test"
 HEADER = ROOT / "common" / "model.h"
 REPLAY = ROOT / "data" / "sample" / "replay_p18.emg"
 REPLAY_META = ROOT / "data" / "sample" / "replay_p18.json"
 
-SCORE_LIMIT = 1e-5
 MEASURED_SCORE_GAP = 1.2e-7
 MEASURED_NOISE_GAP = 2.9e-6
-AMPLITUDE_RTOL = 1e-9         # RMS, MAV, waveform length
-COUNT_COLUMNS = [i for i in range(40) if features.FEATURE_NAMES[i % 5] in ("zc", "ssc")]
-AMPLITUDE_COLUMNS = [i for i in range(40) if i not in COUNT_COLUMNS]
+MEASURED_GUEST_SCORE_GAP = 1.2e-7
+MEASURED_GUEST_NOISE_GAP = 2.9e-6
 
 
 @pytest.fixture(scope="module")
@@ -54,79 +62,24 @@ def model():
     return export_model.read_header(HEADER)
 
 
-def reference_scores(model, feats):
-    """float32 forward pass and softmax on one feature vector (float64, shape (40,))."""
-    x = train.preprocess(feats[None, :], model["kMean"], model["kStd"])[0]
-    assert x.dtype == np.float32
-    h = np.maximum(model["kW1"] @ x + model["kB1"], np.float32(0))
-    h = np.maximum(model["kW2"] @ h + model["kB2"], np.float32(0))
-    z = model["kW3"] @ h + model["kB3"]
-    e = np.exp(z - z.max())
-    p = e / e.sum()
-    assert p.dtype == np.float32
-    return p
-
-
-def dump(path, segment):
+def dump_text(path, segment):
     if not BINARY.exists():
         pytest.fail(f"{BINARY} is missing: run `make model-parity` first")
     r = subprocess.run([str(BINARY), "--dump", str(path), str(segment)],
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
-    rows = []
-    for line in r.stdout.splitlines():
-        t = line.split()
-        if t[0] != "window":
-            continue
-        assert len(t) == 5 + 40 + 6 + 1
-        rows.append({
-            "segment": int(t[1]), "start": int(t[2]), "end": int(t[3]), "crc": int(t[4]),
-            "features": np.array([float(v) for v in t[5:45]]),
-            "scores": np.array([float(v) for v in t[45:51]], dtype=np.float32),
-            "class": int(t[51]),
-        })
-    return rows
+    return r.stdout
+
+
+def dump(path, segment):
+    return parse_dump(dump_text(path, segment))
 
 
 def compare(model, path, segment_starts, segment):
     """Every window of the file, C++ against Python. Returns (windows, largest score gap)."""
     header, samples = read_emg(path)
     rows = dump(path, segment)
-    bounds = features.window_bounds(segment, header.sample_rate_hz)
-    want = [(s, a, b) for s in range(len(segment_starts)) for a, b in bounds]
-
-    # 1. The same samples.
-    assert [(r["segment"], r["start"], r["end"]) for r in rows] == want
-    for r in rows:
-        first = segment_starts[r["segment"]]
-        window = samples[first + r["start"] : first + r["end"]]
-        assert zlib.crc32(np.ascontiguousarray(window, dtype="<i2").tobytes()) == r["crc"], r
-        r["window"] = window
-
-    # 2. The same features.
-    for r in rows:
-        ref = features.window_features(r["window"])
-        n = r["end"] - r["start"]
-        where = (r["segment"], r["start"], r["end"])
-        assert ref.shape == (40,)
-        # Counts are integers over the window length: equal exactly, as counts and as values.
-        assert np.array_equal(np.rint(r["features"][COUNT_COLUMNS] * n),
-                              np.rint(ref[COUNT_COLUMNS] * n)), where
-        assert np.array_equal(r["features"][COUNT_COLUMNS], ref[COUNT_COLUMNS]), where
-        np.testing.assert_allclose(r["features"][AMPLITUDE_COLUMNS], ref[AMPLITUDE_COLUMNS],
-                                   rtol=AMPLITUDE_RTOL, atol=0, err_msg=str(where))
-        r["ref_features"] = ref
-
-    # 3. The same scores and class.
-    gap = 0.0
-    for r in rows:
-        where = (r["segment"], r["start"], r["end"])
-        ref = reference_scores(model, r["ref_features"])
-        d = float(np.max(np.abs(r["scores"].astype(np.float64) - ref.astype(np.float64))))
-        assert d <= SCORE_LIMIT, (where, d)
-        assert r["class"] == int(np.argmax(ref)), where
-        assert r["class"] == int(np.argmax(r["scores"])), where
-        gap = max(gap, d)
+    gap = compare_rows(model, rows, samples, header.sample_rate_hz, segment_starts, segment)
     return rows, gap
 
 
@@ -213,6 +166,7 @@ def test_replay_file_gives_the_same_features_scores_and_class(model):
     assert {r["end"] - r["start"] for r in rows} == {409, 410}
     print(f"largest score difference on {len(rows)} windows: {gap:.3e}")
     assert gap <= SCORE_LIMIT and MEASURED_SCORE_GAP <= SCORE_LIMIT <= 1e-5
+    assert max(MEASURED_NOISE_GAP, MEASURED_GUEST_SCORE_GAP, MEASURED_GUEST_NOISE_GAP) <= SCORE_LIMIT
 
 
 def test_replay_classes_follow_the_labels(model):
@@ -231,8 +185,7 @@ def test_replay_classes_follow_the_labels(model):
 def test_synthetic_windows_agree(model, tmp_path, seed, amplitude):
     # Noise around the deadband, at a working level and at full scale: the count features and
     # the windows of 409 and 410 samples are exercised away from the recorded data.
-    rng = np.random.default_rng(seed)
-    samples = rng.integers(-amplitude, amplitude + 1, size=(2 * 2048, 8)).astype(np.int16)
+    samples = noise_samples(seed, amplitude, 2 * 2048)
     path = tmp_path / "noise.emg"
     write_emg(path, samples, 2048, 5e-4)
     rows, gap = compare(model, path, [0, 2048], 2048)

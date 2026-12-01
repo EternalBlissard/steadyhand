@@ -19,7 +19,7 @@ supervisor whose step function is modelled and proved in Lean 4.
 
 | Command | What it does |
 |---|---|
-| `make check` | Host tests, then the scenarios in the QNX guest. Short report; full output in `build/check/`. Starts the guest if needed. |
+| `make check` | Host tests, then the scenarios and model parity in the QNX guest. Short report; full output in `build/check/`. Starts the guest if needed. |
 | `make check-host` | Host tests only. Needs no QNX. |
 | `make status` | Branch, uncommitted files, guest up or down, last check result. |
 | `make guest-up` / `make guest-down` | Start (and wait for) or stop the guest. |

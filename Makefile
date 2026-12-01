@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant emg-replay model model-parity trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant emg-replay model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -74,6 +74,16 @@ build/model_parity_test: tests/model_parity_test.cpp classifier/features.h class
 model-parity: build/model_parity_test       ## model header check and host tests for features and model
 	python3 ml/export_model.py --check
 	./build/model_parity_test
+
+build/qnx/model_parity_test: tests/model_parity_test.cpp classifier/features.h classifier/model_eval.h \
+                             common/model.h common/emg_stream.h emg-resmgr/replay.cpp emg-resmgr/replay.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ tests/model_parity_test.cpp emg-resmgr/replay.cpp
+
+# The same binary built for QNX and run inside the guest; its windows, features, scores and
+# classes are checked against the Python reference (tests/check_model_parity.py).
+model-parity-qnx: build/model_parity_test build/qnx/model_parity_test   ## features and model inside the QNX guest
+	qnx/run-model-parity.sh
 
 trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C++ twin
 	./build/trace_replay < build/trace.txt
