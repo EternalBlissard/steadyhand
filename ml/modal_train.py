@@ -14,12 +14,20 @@ Run from the repository root:
 
 import json
 import os
+import sys
 
 import modal
 
 ML_DIR = os.path.dirname(os.path.abspath(__file__))
+# ml/ next to this file on the host, /root/sh_ml (see `image`) inside a container.
+for _path in (ML_DIR, "/root/sh_ml"):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+
+import dataset  # noqa: E402  (numpy only: sessions, windows per segment, trial split)
+
 VOL = "/vol"
-SESSIONS = (1, 2)          # never 3
+SESSIONS = dataset.SESSIONS
 N_PARTICIPANTS = 43
 
 app = modal.App("steadyhand-train")
@@ -33,49 +41,34 @@ image = (
 
 
 def _ml():
-    """numpy and the training module, inside a container."""
-    import sys
-
-    if "/root/sh_ml" not in sys.path:
-        sys.path.insert(0, "/root/sh_ml")
+    """numpy, the training module and the dataset rules, inside a container."""
     import numpy as np
 
     import train
 
-    return np, train
+    return np, train, dataset
 
 
 def load_features(sessions=SESSIONS) -> dict:
     """{(session, participant): (x, gesture, trial)}. Opens sessions 1 and 2 only."""
-    np, _ = _ml()
+    np, _, dataset = _ml()
     data = {}
     for s in sessions:
-        assert s in SESSIONS, "session 3 is the untouched test set"
+        dataset.require_session(s)
         for part in range(1, N_PARTICIPANTS + 1):
             d = np.load(f"{VOL}/features/s{s}_p{part}.npz")
             data[(s, part)] = (d["x"], d["gesture"], d["trial"])
     return data
 
 
-def subset(data, key, gestures, trial_ok=None):
-    """Windows of one recording for `gestures` (GRABMyo numbers, class order) -> (x, y)."""
-    np, _ = _ml()
-    x, g, t = data[key]
-    m = np.isin(g, gestures)
-    if trial_ok is not None:
-        m &= trial_ok(t)
-    lut = {gg: i for i, gg in enumerate(gestures)}
-    return x[m], np.array([lut[v] for v in g[m]])
-
-
 def pooled(data, gestures, tr, ev):
     """One model for everybody: train on session `tr`, evaluate on session `ev`."""
-    np, train = _ml()
-    xt, yt = zip(*[subset(data, (tr, p), gestures) for p in range(1, N_PARTICIPANTS + 1)])
+    np, train, dataset = _ml()
+    xt, yt = zip(*[dataset.subset(data, (tr, p), gestures) for p in range(1, N_PARTICIPANTS + 1)])
     model, mean, std = train.train_mlp(np.concatenate(xt), np.concatenate(yt), len(gestures))
     ys, ps, cs, gs = [], [], [], []
     for p in range(1, N_PARTICIPANTS + 1):
-        xe, ye = subset(data, (ev, p), gestures)
+        xe, ye = dataset.subset(data, (ev, p), gestures)
         pred, conf = train.predict(model, mean, std, xe)
         ys.append(ye); ps.append(pred); cs.append(conf); gs.append(np.full(len(ye), p))
     return train.summarise(*(np.concatenate(a) for a in (ys, ps, cs, gs)), len(gestures))
@@ -84,11 +77,11 @@ def pooled(data, gestures, tr, ev):
 def per_user(data, gestures, train_key, eval_key, train_ok=None, eval_ok=None):
     """One model per participant, seed = participant number.
     train_key / eval_key: functions participant -> (session, participant)."""
-    np, train = _ml()
+    np, train, dataset = _ml()
     ys, ps, cs, gs = [], [], [], []
     for p in range(1, N_PARTICIPANTS + 1):
-        xt, yt = subset(data, train_key(p), gestures, train_ok)
-        xe, ye = subset(data, eval_key(p), gestures, eval_ok)
+        xt, yt = dataset.subset(data, train_key(p), gestures, train_ok)
+        xe, ye = dataset.subset(data, eval_key(p), gestures, eval_ok)
         model, mean, std = train.train_mlp(xt, yt, len(gestures), seed=p,
                                            epochs=train.PER_USER_EPOCHS)
         pred, conf = train.predict(model, mean, std, xe)
@@ -99,39 +92,25 @@ def per_user(data, gestures, train_key, eval_key, train_ok=None, eval_ok=None):
 @app.function(image=image, volumes={VOL: volume}, cpu=1.0, memory=2048, timeout=900,
               max_containers=10)
 def extract(session: int, participant: int) -> int:
-    import sys
-
-    sys.path.insert(0, "/root/sh_ml")
     import numpy as np
 
-    import features
     from emg_format import read_emg
 
-    assert session in SESSIONS, "session 3 is the untouched test set"
+    dataset.require_session(session)
     name = f"s{session}_p{participant}"
     header, samples = read_emg(f"{VOL}/emg/{name}.emg")
     with open(f"{VOL}/emg/{name}.json") as f:
         meta = json.load(f)
-    xs, gesture, trial = [], [], []
-    for seg in meta["segments"]:
-        x = features.segment_features(
-            samples[seg["start"] : seg["start"] + seg["n_samples"]], header.sample_rate_hz)
-        xs.append(x)
-        gesture += [seg["gesture"]] * len(x)
-        trial += [seg["trial"]] * len(x)
-    x = np.concatenate(xs).astype(np.float32)
+    x, gesture, trial = dataset.recording_features(samples, meta["segments"],
+                                                   header.sample_rate_hz)
     os.makedirs(f"{VOL}/features", exist_ok=True)
-    np.savez(f"{VOL}/features/{name}.npz", x=x, gesture=np.array(gesture, dtype=np.int16),
-             trial=np.array(trial, dtype=np.int16))
+    np.savez(f"{VOL}/features/{name}.npz", x=x, gesture=gesture, trial=trial)
     volume.commit()
     return int(x.shape[0])
 
 
 @app.function(image=image, volumes={VOL: volume}, cpu=8.0, memory=8192, timeout=3600)
 def train_and_report() -> dict:
-    import sys
-
-    sys.path.insert(0, "/root/sh_ml")
     import numpy as np
     import torch
 
@@ -178,7 +157,8 @@ def train_and_report() -> dict:
         "all17_cross_day_s1_to_s2": run(everything, everything, 1, 2, all17),
         "six_cross_day_s1_to_s2": run(everything, everything, 1, 2, six),
         "six_cross_day_s2_to_s1": run(everything, everything, 2, 1, six),
-        "six_within_session_s1": run(lambda t: t <= 5, lambda t: t >= 6, 1, 1, six),
+        "six_within_session_s1": run(dataset.in_trials(dataset.TRAIN_TRIALS),
+                                     dataset.in_trials(dataset.EVAL_TRIALS), 1, 1, six),
     }
     os.makedirs(f"{VOL}/reports", exist_ok=True)
     with open(f"{VOL}/reports/first_numbers.json", "w") as f:
@@ -195,7 +175,7 @@ def per_user_and_gesture_sets() -> dict:
     """
     import torch
 
-    _, train = _ml()
+    _, train, _ = _ml()
     torch.set_num_threads(8)
     volume.reload()
     data = load_features()
@@ -209,7 +189,8 @@ def per_user_and_gesture_sets() -> dict:
             "per_user_s1_to_s2": per_user(data, gestures, lambda p: (1, p), lambda p: (2, p)),
             "per_user_s2_to_s1": per_user(data, gestures, lambda p: (2, p), lambda p: (1, p)),
             "per_user_within_s1": per_user(data, gestures, lambda p: (1, p), lambda p: (1, p),
-                                           lambda t: t <= 5, lambda t: t >= 6),
+                                           dataset.in_trials(dataset.TRAIN_TRIALS),
+                                           dataset.in_trials(dataset.EVAL_TRIALS)),
         }
     os.makedirs(f"{VOL}/reports", exist_ok=True)
     with open(f"{VOL}/reports/per_user_and_gesture_sets.json", "w") as f:
@@ -224,7 +205,7 @@ def per_person_report() -> dict:
     Sessions 1 and 2 only."""
     import torch
 
-    _, train = _ml()
+    _, train, _ = _ml()
     torch.set_num_threads(8)
     volume.reload()
     data = load_features()
@@ -243,7 +224,8 @@ def per_person_report() -> dict:
             "per_person_s1_to_s2": per_user(data, gestures, lambda p: (1, p), lambda p: (2, p)),
             "per_person_s2_to_s1": per_user(data, gestures, lambda p: (2, p), lambda p: (1, p)),
             "per_person_within_s1": per_user(data, gestures, lambda p: (1, p), lambda p: (1, p),
-                                             lambda t: t <= 5, lambda t: t >= 6),
+                                             dataset.in_trials(dataset.TRAIN_TRIALS),
+                                             dataset.in_trials(dataset.EVAL_TRIALS)),
             "pooled_s1_to_s2": pooled(data, gestures, 1, 2),
         },
     }
@@ -263,9 +245,10 @@ def export_weights(participant: int, session: int) -> dict:
     person. Opens two feature files only; session 3 is never read."""
     import torch
 
-    np, train = _ml()
-    other = {1: 2, 2: 1}.get(session)
-    assert session in SESSIONS and other in SESSIONS, "session 3 is the untouched test set"
+    np, train, dataset = _ml()
+    dataset.require_session(session)
+    other = {1: 2, 2: 1}[session]
+    dataset.require_session(other)
     torch.set_num_threads(2)
     volume.reload()
     data = {}
@@ -274,8 +257,8 @@ def export_weights(participant: int, session: int) -> dict:
         data[(s, participant)] = (d["x"], d["gesture"], d["trial"])
     names = list(train.GESTURES)
     gestures = list(train.GESTURES.values())
-    xt, yt = subset(data, (session, participant), gestures)
-    xe, ye = subset(data, (other, participant), gestures)
+    xt, yt = dataset.subset(data, (session, participant), gestures)
+    xe, ye = dataset.subset(data, (other, participant), gestures)
     model, mean, std = train.train_mlp(xt, yt, len(gestures), seed=participant,
                                        epochs=train.PER_USER_EPOCHS)
     pred, _ = train.predict(model, mean, std, xe)
