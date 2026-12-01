@@ -80,7 +80,10 @@ Cursor openCursor(const Replay& r);
 // ring moves to the oldest hop held and its overrun count grows by the hops skipped.
 const HopMeta* nextHop(Replay& r, Cursor& c);
 
-// Source position 0 from the next hop boundary.
+// Source position 0 from the first hop boundary at or after the call whose global sample index
+// is a multiple of alignSamples(rate): up to five hops later at 2048 Hz. Every hop then has
+// firstSample % alignSamples == sourceIndex % alignSamples. A second call while one is pending
+// changes nothing.
 void rewind(Replay& r);
 
 HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c);

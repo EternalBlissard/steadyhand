@@ -3,7 +3,7 @@
 # the transcript, the supervisor's ordered logs and the fixtures' own records of what they sent
 # back to build/qnx/run/<selection>/. The /dev/emg readers' records (*.hops) come back too and
 # are checked by tests/check_emg_hops.py; the classifier's window records (*.windows) by
-# tests/check_classifier.py. The logs are then replayed through the Lean model
+# tests/check_classifier.py and tests/check_classifier_windows.py. The logs are then replayed through the Lean model
 # (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py);
 # tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
 #
@@ -118,6 +118,15 @@ if compgen -G "$OUT/*.windows" >/dev/null; then
             clf-flatline.*) flags+=(--flat-range 5120:7680 --flat-range 7680:10240) ;;
         esac
         result="$(python3 "$ROOT/tests/check_classifier.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+        # Every window against the training schedule of its trial and Python's class. Not for
+        # clf-flatline: its file is built by the scenario and has no sidecar.
+        flags=(--emg "$ROOT/data/sample/replay_p18.emg" --sidecar "$ROOT/data/sample/replay_p18.json")
+        case "$(basename "$f")" in
+            clf-flatline.*) continue ;;
+            clf-replay.*) flags+=(--require-wrap --require-rewind) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_classifier_windows.py" "${flags[@]}" "$f" 2>&1)" || rc=1
         printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
     done
 fi

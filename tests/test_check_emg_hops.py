@@ -156,12 +156,26 @@ def test_segment_start_flag_where_none_belongs(tmp_path):
 
 def test_rewind_restarts_the_source(tmp_path):
     open_head = b(4) - 30
-    before = hop_lines(5, 6)                          # hops 5..10
-    under_way = hop_lines(11, 1)                      # keeps its source
-    after = hop_lines(12, 30, source_offset=b(11))    # hop 12 at source 0; join at 2560 is hop 37
-    rows = before + [["W"]] + under_way + after
+    before = hop_lines(5, 7)                          # hops 5..11
+    run_on = hop_lines(12, 4)                         # 12..15: the rewind waits for b(15) = 3 * 512
+    after = hop_lines(16, 30, source_offset=b(15))    # hop 16 at source 0; join at 2560 is hop 41
+    rows = before + [["W"]] + run_on + after
     code, out = run(tmp_path, [["O", open_head, 1]] + rows + [info(rows, open_head)], "--synthetic")
     assert code == 0 and "1 rewind(s)" in out and "2 segment start(s)" in out, out
+
+
+def test_rewind_off_the_phase(tmp_path):
+    open_head = b(4) - 30
+    rows = hop_lines(5, 6) + [["W"]] + hop_lines(11, 1) + hop_lines(12, 10, source_offset=b(11))
+    code, out = run(tmp_path, [["O", open_head, 1]] + rows + [info(rows, open_head)])
+    assert code == 1 and "hop 12 at global sample 1126 has sourceIndex 0" in out and "modulo 512" in out, out
+
+
+def test_source_shifted_by_one_sample(tmp_path):
+    rows = good()
+    rows[4][4] += 1
+    code, out = run(tmp_path, rows)
+    assert code == 1 and "hop 8" in out and "sourceIndex" in out, out
 
 
 def test_source_restart_without_a_rewind(tmp_path):

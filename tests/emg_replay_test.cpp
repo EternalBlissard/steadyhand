@@ -203,8 +203,10 @@ void sources() {
            "joins and wraps: segment starts at hops 1, 26, 51, 76, 101, 126, 151");
     expect(r.loops == 2, "joins and wraps: two wraps counted in 160 hops");
 
-    // Rewind inside hop 8: hop 8 keeps its source, hop 9 starts at 0, numbers continue. After a
-    // rewind the file position is no longer the global index modulo the length.
+    // A rewind waits for a boundary that is a multiple of 512 samples (b(5), b(10), ...).
+    // Inside hop 8: hops 9 and 10 run on, hop 11 starts at 0, numbers continue.
+    bool phase = true;  // firstSample % 512 == sourceIndex % 512, over every hop of every case
+    const auto onPhase = [](const emg::HopMeta& h) { return h.firstSample % 512 == h.sourceIndex % 512; };
     emg::Replay w = replay(7680, {2560, 5120}, 200);
     emg::Cursor wc = emg::openCursor(w);
     emg::advance(w, boundary(7, kRate) + 10, 1);
@@ -215,25 +217,84 @@ void sources() {
     for (std::uint64_t k = 1; k <= 40; ++k) {
         const emg::HopMeta* m = emg::nextHop(w, wc);
         if (m == nullptr || m->hop != k || m->firstSample != boundary(k - 1, kRate)) ok = false;
-        if (m != nullptr && k <= 8 && m->sourceIndex != m->firstSample) ok = false;
-        if (m != nullptr && k >= 9 && m->sourceIndex != m->firstSample - boundary(8, kRate)) ok = false;
+        if (m != nullptr && k <= 10 && m->sourceIndex != m->firstSample) ok = false;
+        if (m != nullptr && k >= 11 && m->sourceIndex != m->firstSample - boundary(10, kRate)) ok = false;
         if (m != nullptr && (m->flags & emg::kSegmentStart) != 0) flagged.push_back(k);
+        if (m != nullptr && !onPhase(*m)) phase = false;
     }
-    expect(ok, "rewind mid-hop: hop and sample numbers continue; source restarts at 0 with hop 9");
-    expect(flagged == std::vector<std::uint64_t>({1, 9, 34}),
-           "rewind mid-hop: segment starts at hop 9 (rewind) and hop 34 (join at 2560, still on a hop boundary)");
+    expect(ok, "rewind mid-hop: hop and sample numbers continue; hops 9 and 10 run on, source restarts at 0 with hop 11");
+    expect(flagged == std::vector<std::uint64_t>({1, 11, 36}),
+           "rewind mid-hop: segment starts at hop 11 (rewind) and hop 36 (join at 2560, still on a hop boundary)");
 
+    // On a boundary that is not a multiple of 512 (b(3) = 307): hops 4 and 5 run on.
     emg::Replay b = replay(7680, {2560}, 200);
     emg::Cursor bc = emg::openCursor(b);
     emg::advance(b, boundary(3, kRate), 1);
-    emg::rewind(b);  // exactly on a boundary: hop 4 starts at 0
-    emg::advance(b, boundary(5, kRate), 2);
+    emg::rewind(b);
+    emg::advance(b, boundary(7, kRate), 2);
+    const std::uint64_t wantSource[] = {0, 102, 204, 307, 409, 0, 102};
+    ok = true;
+    for (std::uint64_t k = 1; k <= 7; ++k) {
+        const emg::HopMeta* m = emg::nextHop(b, bc);
+        if (m == nullptr || m->hop != k || m->sourceIndex != wantSource[k - 1] ||
+            m->flags != (k == 1 || k == 6 ? emg::kSegmentStart : 0u))
+            ok = false;
+        if (m != nullptr && !onPhase(*m)) phase = false;
+    }
+    expect(ok, "rewind on b(3): hops 4 and 5 run on (source 307, 409), hop 6 at source 0 with the flag, hop 7 at 102 without");
+
+    // On a boundary that is a multiple of 512 (b(5)): at once.
+    emg::Replay a = replay(7680, {2560}, 200);
+    emg::Cursor ac = emg::openCursor(a);
+    emg::advance(a, boundary(5, kRate), 1);
+    emg::rewind(a);
+    expect(!a.rewindPending, "rewind on b(5): nothing is left pending");
+    emg::advance(a, boundary(7, kRate), 2);
     const emg::HopMeta* m = nullptr;
-    for (int k = 1; k <= 4; ++k) m = emg::nextHop(b, bc);
-    expect(m != nullptr && m->hop == 4 && m->sourceIndex == 0 && m->flags == emg::kSegmentStart,
-           "rewind on a boundary: the hop that starts there is at source 0");
-    m = emg::nextHop(b, bc);
-    expect(m != nullptr && m->hop == 5 && m->sourceIndex == 102 && m->flags == 0, "rewind is applied once");
+    for (int k = 1; k <= 6; ++k) {
+        m = emg::nextHop(a, ac);
+        if (m != nullptr && !onPhase(*m)) phase = false;
+    }
+    expect(m != nullptr && m->hop == 6 && m->sourceIndex == 0 && m->flags == emg::kSegmentStart,
+           "rewind on b(5): the hop that starts there is at source 0");
+    m = emg::nextHop(a, ac);
+    expect(m != nullptr && m->hop == 7 && m->sourceIndex == 102 && m->flags == 0, "rewind is applied once");
+
+    // Two rewinds while one is pending: one restart.
+    emg::Replay t = replay(7680, {2560}, 200);
+    emg::Cursor tc = emg::openCursor(t);
+    emg::advance(t, boundary(6, kRate) + 5, 1);
+    emg::rewind(t);
+    emg::advance(t, boundary(8, kRate) + 5, 2);
+    emg::rewind(t);
+    emg::advance(t, boundary(30, kRate), 3);
+    ok = true;
+    flagged.clear();
+    for (std::uint64_t k = 1; k <= 30; ++k) {
+        const emg::HopMeta* h = emg::nextHop(t, tc);
+        if (h == nullptr || h->sourceIndex != h->firstSample - (k >= 11 ? boundary(10, kRate) : 0)) ok = false;
+        if (h != nullptr && (h->flags & emg::kSegmentStart) != 0) flagged.push_back(k);
+        if (h != nullptr && !onPhase(*h)) phase = false;
+    }
+    expect(ok && flagged == std::vector<std::uint64_t>({1, 11}), "two rewinds while one is pending: one restart, at hop 11");
+
+    // A pending rewind that meets a join at the same boundary (b(25) = 2560): source 0, one flag.
+    emg::Replay j = replay(7680, {2560}, 200);
+    emg::Cursor jc = emg::openCursor(j);
+    emg::advance(j, boundary(22, kRate) + 1, 1);
+    emg::rewind(j);
+    emg::advance(j, boundary(30, kRate), 2);
+    ok = true;
+    flagged.clear();
+    for (std::uint64_t k = 1; k <= 30; ++k) {
+        const emg::HopMeta* h = emg::nextHop(j, jc);
+        if (h == nullptr || h->sourceIndex != h->firstSample - (k >= 26 ? 2560u : 0u)) ok = false;
+        if (h != nullptr && (h->flags & emg::kSegmentStart) != 0) flagged.push_back(k);
+        if (h != nullptr && !onPhase(*h)) phase = false;
+    }
+    expect(ok && flagged == std::vector<std::uint64_t>({1, 26}) && j.loops == 0,
+           "rewind pending at a join: hop 26 at source 0 with one flag, not counted as a wrap");
+    expect(phase, "rewinds: firstSample % 512 == sourceIndex % 512 for every hop of every case");
 }
 
 std::vector<unsigned char> fileBytes(std::uint16_t version, std::uint16_t channels, std::uint32_t rate, double scale,

@@ -138,7 +138,9 @@ void advance(Replay& r, std::uint64_t dueSamples, std::uint64_t nowNs) {
         } else if (std::binary_search(r.joins.begin(), r.joins.end(), r.sourcePos)) {
             r.startNext = true;
         }
-        if (r.rewindPending) {
+        // A rewind waits for a boundary on the alignSamples phase, so that hop lengths after it
+        // are again those of a trial cut from its first sample.
+        if (r.rewindPending && end % alignSamples(r.file.rate) == 0) {
             r.rewindPending = false;
             r.sourcePos = 0;
             r.startNext = true;
@@ -168,7 +170,8 @@ const HopMeta* nextHop(Replay& r, Cursor& c) {
 }
 
 void rewind(Replay& r) {
-    if (r.head == boundary(r.hopsDone, r.file.rate)) {  // no hop under way: the boundary is now
+    // No hop under way and the boundary is on the alignSamples phase: it takes effect now.
+    if (r.head == boundary(r.hopsDone, r.file.rate) && r.head % alignSamples(r.file.rate) == 0) {
         r.sourcePos = 0;
         r.startNext = true;
     } else {

@@ -87,7 +87,8 @@ static_assert(sizeof(Info) == 48, "Info layout");
 }  // namespace steadyhand::emg
 
 #ifdef __QNX__
-// Source position 0 from the next hop boundary; global sample and hop numbers continue.
+// Source position 0 from the first hop boundary at or after the request whose global sample
+// index is a multiple of alignSamples(rate); global sample and hop numbers continue.
 #define DCMD_EMG_REWIND __DION(_DCMD_MISC, 0x45)
 #define DCMD_EMG_INFO __DIOF(_DCMD_MISC, 0x46, steadyhand::emg::Info)
 #endif

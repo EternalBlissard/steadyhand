@@ -13,6 +13,9 @@ Rules (b(k) = floor(k * rate * 50 / 1000), from the rate in the `.emg` header):
   4. Hop numbers are contiguous except where `overruns` rises, and there the gap equals the rise.
   5. sourceIndex follows the file modulo its length, across gaps too. The one exception is a
      rewind (`W` line): one later hop may instead start at source 0.
+  5a. Every hop: firstSample % align == sourceIndex % align, with align the shortest run of
+     samples that is a whole number of hops (512 at 2048 Hz). A rewind keeps it, because it
+     waits for a hop boundary that is a multiple of align.
   6. Flag kSegmentStart is set exactly on hops whose sourceIndex is 0 or a join; no other
      flag is set; no hop crosses a join or the end of the file.
   7. completedNs never goes back. The `I` line agrees with the `O` line, the header and the hops.
@@ -22,6 +25,7 @@ Rules (b(k) = floor(k * rate * 50 / 1000), from the rate in the `.emg` header):
 Prints one line. Exit 0 if every rule holds, 1 otherwise, 2 for unusable arguments.
 """
 import argparse
+import math
 import os
 import struct
 import sys
@@ -68,6 +72,7 @@ def check(path, rate, length, joins, synthetic=False, min_gaps=0, want_hops=None
     if lines[-1][0] not in ("I", "K"):
         raise Bad(f"line {len(lines)}: the file ends without an I or K line")
     starts = joins | {0}
+    align = rate * HOP_MS // math.gcd(rate * HOP_MS, 1000)
 
     hops = []          # (hop, firstSample, nSamples, sourceIndex, flags, overruns, completedNs)
     rewind_at = None   # number of hops read when a rewind was sent and has not shown yet
@@ -117,6 +122,10 @@ def check(path, rate, length, joins, synthetic=False, min_gaps=0, want_hops=None
                 # A gap after a rewind: the restart at 0 was among the lost hops and the
                 # position cannot be told from the file's own numbers. Not used by any scenario.
                 raise Bad(f"line {no}: hops were lost between a rewind and its first hop; cannot check the source")
+        if first % align != source % align:
+            raise Bad(f"line {no}: hop {hop} at global sample {first} has sourceIndex {source}: "
+                      f"{first % align} and {source % align} modulo {align}, the hop lengths after it "
+                      f"are not those of the file")
         if rewind_at is not None and len(hops) - rewind_at >= REWIND_WITHIN:
             raise Bad(f"line {no}: no hop at source 0 within {REWIND_WITHIN} hops after the rewind")
         if source + n > length:
