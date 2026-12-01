@@ -11,6 +11,9 @@
 // fixtures of that role in the order they were started (tests/check_senders.py).
 // The emg-* scenarios run emg-resmgr alone, without a supervisor: each reader's record goes to
 // <out-dir>/<name>.reader.<n>.hops (tests/check_emg_hops.py).
+// The clf-* scenarios run the real pipeline: supervisor, hand-sim, emg-resmgr and the classifier.
+// The classifier's send record is <name>.producer.<n>.sent, its windows record
+// <name>.producer.<n>.windows (tests/check_classifier.py).
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -1130,11 +1133,18 @@ int waitExit(pid_t pid, long timeoutMs) {
 
 bool emgPathExists() { return access(kEmgPath, F_OK) == 0; }
 
-pid_t startResmgr(const std::string& name, const std::vector<std::string>& extra = {}) {
+// Without `file`: the synthetic file and its joins. With `file`: that file, and `joins` if given.
+pid_t startResmgr(const std::string& name, const std::vector<std::string>& extra = {}, const std::string& file = "",
+                  const std::string& joins = "") {
     gScenario = name;
     gReaders = 0;
-    writeSyntheticEmg();
-    std::vector<std::string> args = {"emg-resmgr", "-f", emgFile(), "-j", joinsFile()};
+    std::vector<std::string> args = {"emg-resmgr", "-f", file.empty() ? emgFile() : file};
+    if (file.empty()) {
+        writeSyntheticEmg();
+        args.insert(args.end(), {"-j", joinsFile()});
+    } else if (!joins.empty()) {
+        args.insert(args.end(), {"-j", joins});
+    }
     args.insert(args.end(), extra.begin(), extra.end());
     const pid_t pid = spawn(args);
     for (int i = 0; i < 400 && !emgPathExists(); ++i) sleepMs(5);
@@ -1370,6 +1380,387 @@ void emgRewindJoins() {
     finishEmg();
 }
 
+// ---- the classifier on the real pipeline: supervisor, hand-sim, emg-resmgr, classifier ------
+
+// The curated replay of participant 18 (data/sample/), copied next to the binaries by
+// qnx/run-scenarios.sh: rest, hand open, hand close, rest, 10240 samples each.
+const std::uint64_t kReplaySegment = 10240;
+const std::uint64_t kReplaySamples = 4 * kReplaySegment;
+// clf-flatline: where the flat samples lie in the file writeFlatEmg() builds. The same numbers
+// are given to tests/check_classifier.py in qnx/run-scenarios.sh.
+const std::uint64_t kFlatFrom = 5120, kFlatStep = 7680, kFlatTo = 10240, kFlatFileSamples = 15360;
+
+std::string replayFile() { return gBin + "/replay_p18.emg"; }
+std::string replayJoins() { return gBin + "/replay_p18.joins"; }
+std::string flatFile() { return gOut + "/flat.emg"; }
+
+// The first rest segment of the replay with a flat stretch in its middle: samples [0, 5120),
+// 2560 samples all zero, 2560 samples with each channel at its own nonzero constant, then
+// samples [5120, 10240). No joins.
+void writeFlatEmg() {
+    const std::size_t frame = kEmgChannels * 2;
+    std::vector<unsigned char> in(32 + kReplaySegment * frame);
+    FILE* f = fopen(replayFile().c_str(), "rb");
+    std::uint16_t channels = 0;
+    if (f != nullptr && fread(in.data(), 1, in.size(), f) == in.size()) std::memcpy(&channels, &in[6], 2);
+    if (f != nullptr) fclose(f);
+    if (channels != kEmgChannels || std::memcmp(in.data(), "SEMG", 4) != 0) {
+        fprintf(stderr, "scenario: cannot read %s\n", replayFile().c_str());
+        exit(2);
+    }
+    std::vector<unsigned char> out(32 + kFlatFileSamples * frame, 0);
+    std::memcpy(&out[0], &in[0], 32);
+    std::memcpy(&out[24], &kFlatFileSamples, 8);
+    std::memcpy(&out[32], &in[32], kFlatFrom * frame);
+    for (std::uint64_t i = kFlatStep; i < kFlatTo; ++i) {
+        for (std::uint16_t ch = 0; ch < kEmgChannels; ++ch) {
+            const std::int16_t v = static_cast<std::int16_t>((ch % 2 == 0 ? 1 : -1) * 150 * (ch + 1));
+            std::memcpy(&out[32 + i * frame + ch * 2], &v, 2);
+        }
+    }
+    std::memcpy(&out[32 + kFlatTo * frame], &in[32 + kFlatFrom * frame], (kReplaySegment - kFlatFrom) * frame);
+    writeFileOrDie(flatFile(), out.data(), out.size());
+}
+
+// Start the classifier and make it the authorized producer session. Its first command comes
+// four hops (200 ms) after its open at the earliest, so the authorization lands first. Its
+// send record is named as a producer's; the windows record has the same name, `.windows`.
+pid_t startClassifier(const std::vector<std::string>& extra = {}, std::string* windowsFile = nullptr) {
+    const std::string sent = reportFile("producer", gProducers);
+    const std::string windows = sent.substr(0, sent.size() - 5) + ".windows";
+    if (windowsFile != nullptr) *windowsFile = windows;
+    std::vector<std::string> args = {"classifier", "-r", sent, "-w", windows};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
+    authorize(msg::Role::Producer, pid);
+    return pid;
+}
+
+// What a classifier wrote with -w (classifier/main.cpp). The rules on the numbers are checked
+// on the host by tests/check_classifier.py; the scenarios look at counts, order and places.
+struct WinLine {
+    char kind = 0;            // O, G or W
+    unsigned long long a = 0; // O: openHead; G: hop; W: firstHop
+    unsigned long long openNs = 0;
+    unsigned long long lastHop = 0, firstSample = 0, nSamples = 0, source = 0, ageUs = 0;
+    bool overrun = false;     // G: reason
+    bool flat = false;        // W: status
+    long cls = -1;
+};
+
+std::vector<WinLine> readWindows(const std::string& path) {
+    std::vector<WinLine> lines;
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == nullptr) return lines;
+    char line[256];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        WinLine l;
+        char word[16] = "", cls[16] = "", conf[16] = "", seq[16] = "";
+        if (sscanf(line, "O %llu %llu", &l.a, &l.openNs) == 2) {
+            l.kind = 'O';
+        } else if (sscanf(line, "G %llu %15s", &l.a, word) == 2) {
+            l.kind = 'G';
+            l.overrun = std::strcmp(word, "overrun") == 0;
+        } else if (sscanf(line, "W %llu %llu %llu %llu %llu %15s %15s %15s %15s %llu", &l.a, &l.lastHop, &l.firstSample,
+                          &l.nSamples, &l.source, word, cls, conf, seq, &l.ageUs) == 10) {
+            l.kind = 'W';
+            l.flat = std::strcmp(word, "flat") == 0;
+            if (!l.flat) l.cls = std::strtol(cls, nullptr, 10);
+        } else {
+            continue;  // a line cut short by the kill
+        }
+        lines.push_back(l);
+    }
+    fclose(f);
+    return lines;
+}
+
+struct WinCounts {
+    long opens = 0, overruns = 0, segments = 0, sent = 0, flat = 0;
+    long perClass[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
+WinCounts countWindows(const std::vector<WinLine>& lines) {
+    WinCounts c;
+    for (const WinLine& l : lines) {
+        if (l.kind == 'O') ++c.opens;
+        else if (l.kind == 'G') ++(l.overrun ? c.overruns : c.segments);
+        else if (l.flat) ++c.flat;
+        else {
+            ++c.sent;
+            if (l.cls >= 0 && l.cls < 8) ++c.perClass[l.cls];
+        }
+    }
+    return c;
+}
+
+std::string classCounts(const WinCounts& c) {
+    std::string s = "sent by class:";
+    for (int i = 0; i < 6; ++i) s += " " + num(i) + "=" + num(c.perClass[i]);
+    return s;
+}
+
+// The first window after the open at lines[open]: its age at the send, and the time from the
+// open to that send. The second is not one clock reading: it is the stream time from the head
+// at the open to the end of the window (samples at 2048 Hz) plus the age. The age starts when
+// the resource manager marked the last hop complete, which its 10 ms timer may do late.
+std::string firstCommandTimes(const std::vector<WinLine>& lines, std::size_t open) {
+    for (std::size_t i = open + 1; i < lines.size() && lines[i].kind != 'O'; ++i) {
+        const WinLine& w = lines[i];
+        if (w.kind != 'W') continue;
+        const unsigned long long end = w.firstSample + w.nSamples;
+        const unsigned long long streamUs = (end - lines[open].a) * 1000000ull / kEmgRate;
+        return "first window hops " + num(static_cast<long>(w.a)) + ".." + num(static_cast<long>(w.lastHop)) +
+               ", age at the send " + num(static_cast<long>(w.ageUs)) + " us, open to first command about " +
+               num(static_cast<long>((streamUs + w.ageUs) / 1000)) + " ms (QEMU guest times)";
+    }
+    return "no window after the open";
+}
+
+// The four pieces every clf-* scenario starts with. The resource manager is given `file`.
+struct Pipeline {
+    pid_t supervisor;
+    std::uint64_t streamStartMs;  // when /dev/emg appeared: the stream is at most a few ms older
+};
+
+Pipeline startPipeline(const std::string& name, const std::string& file, const std::string& joins,
+                       const std::vector<std::string>& resmgrExtra = {}) {
+    Pipeline pl{};
+    pl.supervisor = startSupervisor(name);
+    startHandSim();
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    startResmgr(name, resmgrExtra, file, joins);
+    pl.streamStartMs = nowMs();
+    return pl;
+}
+
+void sleepUntil(std::uint64_t ms) {
+    const std::uint64_t now = nowMs();
+    if (ms > now) sleepMs(static_cast<long>(ms - now));
+}
+
+// Readers of /dev/emg are stopped before the resource manager, newest child first, so that no
+// classifier ends on a failed read.
+void finishPipeline(const Pipeline& pl) {
+    for (std::size_t i = gChildren.size(); i-- > 0;) {
+        if (gChildren[i] == -1 || gChildren[i] == pl.supervisor) continue;
+        kill(gChildren[i], SIGKILL);
+        waitpid(gChildren[i], nullptr, 0);
+        gChildren[i] = -1;
+    }
+    finish(pl.supervisor);
+    finishEmg();
+}
+
+// Gestures of the commands in the supervisor's log (trace kind 1), as counts per gesture.
+std::vector<long> loggedGestures(const std::string& name) {
+    std::vector<long> counts(8, 0);
+    FILE* f = fopen((gOut + "/" + name + ".trace").c_str(), "r");
+    if (f == nullptr) return counts;
+    char line[512];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        long kind = 0, seq = 0, gesture = 0;
+        if (sscanf(line, "%ld %ld %ld", &kind, &seq, &gesture) == 3 && kind == 1 && gesture >= 0 && gesture < 8)
+            ++counts[static_cast<std::size_t>(gesture)];
+    }
+    fclose(f);
+    return counts;
+}
+
+// The replay with its joins, once through and past the wrap, then a rewind.
+void clfReplay() {
+    const Pipeline pl = startPipeline("clf-replay", replayFile(), replayJoins());
+    printf("scenario   -- the stream runs for 300 ms, then the classifier starts\n");
+    sleepMs(300);
+    std::string file;
+    startClassifier({}, &file);
+    expectMode("ACTIVE during the first rest segment", kActive, 3000);
+    check(nowMs() - pl.streamStartMs < 5000, "that was inside the first 5 s of the stream",
+          num(static_cast<long>(nowMs() - pl.streamStartMs)) + " ms after the stream started");
+
+    printf("scenario   -- three joins and the wrap (21.5 s of stream), then a reader sends the rewind\n");
+    sleepUntil(pl.streamStartMs + 21500);
+    std::string hopsFile;
+    const pid_t reader = startReader({"-c", "2", "-w", "1"}, &hopsFile);
+    const int rc = waitExit(reader, 2000);
+    check(rc == 0 && readHops(hopsFile).rewinds == 1, "the reader sent one rewind", "exit " + num(rc));
+    sleepMs(2000);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> lines = readWindows(file);
+    const WinCounts c = countWindows(lines);
+    // Source position of the first window after each segment start, in order, and whether that
+    // window starts at the segment-start hop (three hops without a window).
+    std::string starts;
+    std::vector<unsigned long long> sources;
+    bool threeHops = true;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].kind != 'G' || lines[i].overrun) continue;
+        if (i + 1 >= lines.size() || lines[i + 1].kind != 'W') continue;
+        const WinLine& w = lines[i + 1];
+        if (w.a != lines[i].a || w.lastHop != lines[i].a + 3) threeHops = false;
+        if (i > 0 && lines[i - 1].kind == 'W' && lines[i - 1].lastHop + 1 != lines[i].a) threeHops = false;
+        sources.push_back(w.source);
+        starts += (starts.empty() ? "" : ", ") + num(static_cast<long>(lines[i].a)) + "@" + num(static_cast<long>(w.source));
+    }
+    const std::vector<unsigned long long> want = {kReplaySegment, 2 * kReplaySegment, 3 * kReplaySegment, 0, 0};
+    check(c.opens == 1 && c.overruns == 0, "one open, no overrun",
+          num(c.opens) + " open(s), " + num(c.overruns) + " overrun gap(s)");
+    check(sources == want, "a window was dropped at the three joins, at the wrap and at the rewind (hop@source)", starts);
+    check(threeHops && c.segments == 5,
+          "after each, exactly three hops without a window; the next window starts at the segment start",
+          num(c.segments) + " segment start(s)");
+    // The rewind is not a wrap: the wrap comes at a multiple of the file length, the rewind does not.
+    if (sources == want) {
+        unsigned long long firstSamples[2] = {0, 0};
+        int n = 0;
+        for (std::size_t i = 0; i + 1 < lines.size(); ++i)
+            if (lines[i].kind == 'G' && lines[i + 1].kind == 'W' && lines[i + 1].source == 0 && n < 2)
+                firstSamples[n++] = lines[i + 1].firstSample;
+        check(firstSamples[0] == kReplaySamples && firstSamples[1] > kReplaySamples && firstSamples[1] % kReplaySamples != 0,
+              "the fourth is the wrap (global sample 40960), the fifth the rewind",
+              "global samples " + num(static_cast<long>(firstSamples[0])) + " and " + num(static_cast<long>(firstSamples[1])));
+    }
+    const std::vector<long> logged = loggedGestures("clf-replay");
+    check(logged[0] > 0 && logged[1] > 0 && logged[2] > 0, "commands with gesture 0, 1 and 2 are in the supervisor log",
+          "logged 0=" + num(logged[0]) + " 1=" + num(logged[1]) + " 2=" + num(logged[2]) + " 3=" + num(logged[3]) +
+              " 4=" + num(logged[4]) + " 5=" + num(logged[5]) + "; " + classCounts(c));
+    check(c.flat == 0, "no window of the recording is exactly flat", num(c.flat) + " flat");
+    printf("scenario   info  clf-replay: %s\n", firstCommandTimes(lines, 0).c_str());
+}
+
+// The classifier stops reading for 1000 ms with a ring of 8 hops: it loses hops, drops its
+// window, opens again and warms up from the live head. The supervisor's deadline covers the pause.
+void clfOverrun() {
+    const Pipeline pl = startPipeline("clf-overrun", replayFile(), replayJoins(), {"-n", "8"});
+    std::string file;
+    const std::uint64_t started = nowMs();
+    startClassifier({"-s", "30:1000"}, &file);
+    expectMode("ACTIVE before the pause", kActive, 1200);
+    printf("scenario   -- the classifier sleeps 1000 ms after its 30th hop (about 1.5 s after its open)\n");
+    sleepUntil(started + 1900);
+    msg::StatusReply s = status();
+    const bool away = neverActive(300);
+    check(away && s.run == msg::Run::Running, "the supervisor is not ACTIVE in the middle of the pause (deadline)",
+          std::string(kModeNames[s.mode]) + ", " + num(s.ticksSinceValid) + " ticks since a valid command");
+    expectMode("ACTIVE again after the classifier warmed up from the live head", kActive, 3000);
+    sleepMs(300);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> lines = readWindows(file);
+    const WinCounts c = countWindows(lines);
+    check(c.overruns >= 1 && c.opens == c.overruns + 1, "the window was dropped at an overrun and the device opened again",
+          num(c.overruns) + " overrun gap(s), " + num(c.opens) + " open(s)");
+    for (std::size_t i = 0; i + 1 < lines.size(); ++i) {
+        if (lines[i].kind != 'G' || !lines[i].overrun || lines[i + 1].kind != 'O') continue;
+        unsigned long long lastBefore = 0;
+        for (std::size_t k = 0; k < i; ++k)
+            if (lines[k].kind == 'W') lastBefore = lines[k].lastHop;
+        const WinLine* next = nullptr;
+        for (std::size_t k = i + 2; k < lines.size() && next == nullptr; ++k)
+            if (lines[k].kind == 'W') next = &lines[k];
+        check(next != nullptr && next->firstSample >= lines[i + 1].a && next->a > lines[i].a,
+              "the next window holds only hops from after the reopen",
+              "last window before ended at hop " + num(static_cast<long>(lastBefore)) + ", gap seen at hop " +
+                  num(static_cast<long>(lines[i].a)) + ", head at the reopen " + num(static_cast<long>(lines[i + 1].a)) +
+                  (next != nullptr ? ", next window from hop " + num(static_cast<long>(next->a)) + " (sample " +
+                                         num(static_cast<long>(next->firstSample)) + ")"
+                                   : ", no window after it"));
+        printf("scenario   info  clf-overrun after the reopen: %s\n", firstCommandTimes(lines, i + 1).c_str());
+        break;
+    }
+}
+
+// Classifier A is killed; B is started and authorized 300 ms later and warms up from the live head.
+void clfRestart() {
+    const Pipeline pl = startPipeline("clf-restart", replayFile(), replayJoins());
+    std::string fileA, fileB;
+    const pid_t a = startClassifier({}, &fileA);
+    expectMode("ACTIVE with classifier A", kActive, 1200);
+    sleepMs(500);
+    printf("scenario   -- kill classifier A; start and authorize B 300 ms later\n");
+    stopChild(a);
+    const std::uint64_t killed = nowMs();
+    msg::StatusReply s{};
+    const long left = waitFor(280, [](const msg::StatusReply& r) { return r.mode != kActive; }, &s);
+    check(left >= 0 && s.run == msg::Run::Running, "the supervisor leaves ACTIVE when the commands stop (deadline)",
+          left >= 0 ? std::string(kModeNames[s.mode]) + " after " + num(left) + " ms" : "still ACTIVE");
+    sleepUntil(killed + 300);
+    startClassifier({}, &fileB);
+    expectMode("ACTIVE again with classifier B", kActive, 2000);
+    sleepMs(300);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> la = readWindows(fileA), lb = readWindows(fileB);
+    unsigned long long lastA = 0;
+    for (const WinLine& l : la)
+        if (l.kind == 'W') lastA = l.lastHop;
+    const WinLine* firstB = nullptr;
+    for (const WinLine& l : lb)
+        if (l.kind == 'W' && firstB == nullptr) firstB = &l;
+    const bool opened = !lb.empty() && lb[0].kind == 'O';
+    check(lastA > 0 && firstB != nullptr && opened && firstB->a > lastA && firstB->firstSample >= lb[0].a,
+          "B's first window starts above A's last hop and at or after the head at B's open",
+          "A's last hop " + num(static_cast<long>(lastA)) +
+              (firstB != nullptr && opened ? ", B's head at open " + num(static_cast<long>(lb[0].a)) + ", first window from hop " +
+                                                 num(static_cast<long>(firstB->a)) + " (sample " +
+                                                 num(static_cast<long>(firstB->firstSample)) + ")"
+                                           : ", B has no window"));
+    const WinCounts cb = countWindows(lb);
+    check(cb.opens == 1 && cb.overruns == 0, "B opened once and lost nothing", num(cb.opens) + " open(s), " + num(cb.overruns) + " overrun gap(s)");
+    printf("scenario   info  clf-restart A: %s\n", firstCommandTimes(la, 0).c_str());
+    printf("scenario   info  clf-restart B: %s\n", firstCommandTimes(lb, 0).c_str());
+}
+
+// An exactly flat stretch in the stream: nothing is sent for the flat windows, no rest command
+// is made up, and the supervisor's deadline applies.
+void clfFlatline() {
+    writeFlatEmg();
+    const Pipeline pl = startPipeline("clf-flatline", flatFile(), "");
+    std::string file;
+    startClassifier({}, &file);
+    expectMode("ACTIVE on the real samples before the flat part", kActive, 1500);
+    printf("scenario   -- flat from 2.5 s to 5.0 s of the stream: all zero, then each channel its own constant\n");
+    sleepUntil(pl.streamStartMs + 2950);
+    msg::StatusReply s = status();
+    const std::uint32_t noRunBefore = s.commandsNoRun;
+    const bool away = neverActive(1800);
+    check(away && s.run == msg::Run::Running, "the supervisor is not ACTIVE during the flat part (deadline)",
+          std::string(kModeNames[s.mode]) + " at 2.95 s, watched for 1800 ms");
+    expectMode("ACTIVE again on the real samples after the flat part", kActive, 2000);
+    s = status();
+    check(s.run == msg::Run::Running && s.runId == 1 && s.commandsNoRun == noRunBefore, "the run went on throughout",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+    sleepMs(300);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> lines = readWindows(file);
+    const WinCounts c = countWindows(lines);
+    bool inside = true, sentInside = false;
+    for (const WinLine& l : lines) {
+        if (l.kind != 'W') continue;
+        const unsigned long long end = l.source + l.nSamples;
+        const bool in = (l.source >= kFlatFrom && end <= kFlatStep) || (l.source >= kFlatStep && end <= kFlatTo);
+        if (l.flat && !in) inside = false;
+        if (!l.flat && in) sentInside = true;
+    }
+    // 25 hops in each flat half: 22 windows lie inside it.
+    check(c.flat == 44 && inside && !sentInside,
+          "the 44 windows inside the zero half and the constant half are flat, and no other",
+          num(c.flat) + " flat, " + num(c.sent) + " sent");
+    // The sends: one S line per `sent` window and none for a flat one.
+    long sends = 0;
+    const std::string sentFile = file.substr(0, file.size() - 8) + ".sent";
+    if (FILE* f = fopen(sentFile.c_str(), "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f) != nullptr)
+            if (line[0] == 'S') ++sends;
+        fclose(f);
+    }
+    check(sends == c.sent || sends == c.sent - 1, "nothing was sent for a flat window: one send per scored window",
+          num(sends) + " send(s), " + num(c.sent) + " scored window(s); " + classCounts(c));
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -1405,6 +1796,10 @@ const Entry kScenarios[] = {
     {"emg-overrun", emgOverrun},
     {"emg-reopen", emgReopen},
     {"emg-rewind-joins", emgRewindJoins},
+    {"clf-replay", clfReplay},
+    {"clf-overrun", clfOverrun},
+    {"clf-restart", clfRestart},
+    {"clf-flatline", clfFlatline},
 };
 
 }  // namespace

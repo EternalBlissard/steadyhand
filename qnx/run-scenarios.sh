@@ -2,7 +2,8 @@
 # Copy the first-loop programs into the running guest, run scenarios there, and bring
 # the transcript, the supervisor's ordered logs and the fixtures' own records of what they sent
 # back to build/qnx/run/<selection>/. The /dev/emg readers' records (*.hops) come back too and
-# are checked by tests/check_emg_hops.py. The logs are then replayed through the Lean model
+# are checked by tests/check_emg_hops.py; the classifier's window records (*.windows) by
+# tests/check_classifier.py. The logs are then replayed through the Lean model
 # (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py);
 # tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
 #
@@ -21,10 +22,11 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 mkdir -p "$OUT"
-rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.hops "$OUT"/*.emg "$OUT"/*.joins "$OUT"/transcript.txt
+rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.emg "$OUT"/*.joins "$OUT"/transcript.txt
 
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
-"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,scenario} \
+    "$ROOT"/data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {
     echo "# steadyhand first-loop transcript"
@@ -93,10 +95,29 @@ done
 if compgen -G "$OUT/*.hops" >/dev/null; then
     echo "emg hop records:" | tee -a "$OUT/transcript.txt"
     for f in "$OUT"/*.hops; do
-        flags=(--synthetic)
-        case "$(basename "$f")" in emg-overrun.*) flags+=(--min-gaps 1) ;; esac
-        result="$(python3 "$ROOT/tests/check_emg_hops.py" --emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins" \
-                  "${flags[@]}" "$f" 2>&1)" || rc=1
+        flags=(--emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins" --synthetic)
+        case "$(basename "$f")" in
+            emg-overrun.*) flags+=(--min-gaps 1) ;;
+            # The reader that sends the rewind in clf-replay reads the curated replay, not the synthetic file.
+            clf-replay.*) flags=(--emg "$ROOT/data/sample/replay_p18.emg" --joins "$ROOT/data/sample/replay_p18.joins" --hops 2) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_emg_hops.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+    done
+fi
+
+# The classifier's own record of its windows, against the hop schedule and its send record.
+# clf-flatline: the flat samples of the file fixtures/scenario.cpp builds (writeFlatEmg()).
+if compgen -G "$OUT/*.windows" >/dev/null; then
+    echo "classifier window records:" | tee -a "$OUT/transcript.txt"
+    for f in "$OUT"/*.windows; do
+        flags=(--sent "${f%.windows}.sent")
+        case "$(basename "$f")" in
+            clf-replay.*) flags+=(--min-segments 5) ;;
+            clf-overrun.*) flags+=(--min-overruns 1) ;;
+            clf-flatline.*) flags+=(--flat-range 5120:7680 --flat-range 7680:10240) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_classifier.py" "${flags[@]}" "$f" 2>&1)" || rc=1
         printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
     done
 fi

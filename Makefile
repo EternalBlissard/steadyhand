@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant emg-replay model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant emg-replay classifier model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -60,6 +60,13 @@ build/emg_replay_test: tests/emg_replay_test.cpp emg-resmgr/replay.cpp emg-resmg
 emg-replay: build/emg_replay_test           ## host tests for the replay behind /dev/emg
 	./build/emg_replay_test
 
+build/classifier_test: tests/classifier_test.cpp classifier/window.cpp classifier/window.h common/emg_stream.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tests/classifier_test.cpp classifier/window.cpp
+
+classifier: build/classifier_test           ## host tests for the classifier's window
+	./build/classifier_test
+
 # The classifier's model. `make model` needs the arrays of a training run
 # (modal run ml/modal_train.py::export, asked every time); the header is committed.
 MODEL_WEIGHTS ?= build/ml/model_p18.npz
@@ -103,7 +110,7 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 	@head -1 build/qnx/replay.out; echo "guest report identical to host report"
 
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
-           build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/scenario
+           build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/scenario
 QNX_DEPS = common/messages.h common/params.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
@@ -119,6 +126,11 @@ build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/repla
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp
 
+build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/window.h classifier/features.h \
+                      classifier/model_eval.h common/model.h common/emg_stream.h common/messages.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ classifier/main.cpp classifier/window.cpp
+
 build/qnx/emg_reader: common/emg_stream.h
 
 build/qnx/%: fixtures/%.cpp $(QNX_DEPS)
@@ -133,7 +145,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring plant emg-replay model-parity   ## everything that runs without QNX
+test-host: proofs trace run-control event-ring plant emg-replay classifier model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.
