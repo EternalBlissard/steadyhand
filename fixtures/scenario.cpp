@@ -14,6 +14,8 @@
 // The clf-* scenarios run the real pipeline: supervisor, hand-sim, emg-resmgr and the classifier.
 // The classifier's send record is <name>.producer.<n>.sent, its windows record
 // <name>.producer.<n>.windows (tests/check_classifier.py).
+// The launch-* scenarios start `launcher`, which starts and owns that pipeline; the scenario is
+// then not the supervisor's parent. The launcher's log is <name>.launcher.
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -1761,6 +1763,304 @@ void clfFlatline() {
           num(sends) + " send(s), " + num(c.sent) + " scored window(s); " + classCounts(c));
 }
 
+// ---- the launcher in the launcher's place ----------------------------------------------
+//
+// In launch-* scenarios this program is not the supervisor's parent and never opens the
+// supervisor's name. It starts `launcher`, reads the launcher's own log file, and sends
+// signals: to the launcher as requests, and SIGKILL to a child of the launcher as the fault.
+
+struct Launched {
+    pid_t pid = -1;
+    std::string logFile;   // <out>/<name>.launcher
+    pthread_t reader{};
+    int readFd = -1;
+};
+
+pthread_mutex_t gCapturedLock = PTHREAD_MUTEX_INITIALIZER;
+std::string gCaptured;  // stdout of the launcher and of everything it started
+
+// Passes the launcher's pipe on to this program's stdout and keeps a copy.
+void* captureOutput(void* arg) {
+    const int fd = *static_cast<int*>(arg);
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = read(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        fwrite(buf, 1, static_cast<std::size_t>(n), stdout);
+        pthread_mutex_lock(&gCapturedLock);
+        gCaptured.append(buf, static_cast<std::size_t>(n));
+        pthread_mutex_unlock(&gCapturedLock);
+    }
+    fflush(stdout);
+    return nullptr;
+}
+
+// Start `launcher -b <bin> <extra>` with its stdout (and so its children's) on a pipe.
+// `l` must outlive the reader thread: finishLauncher() joins it.
+void startLauncher(Launched& l, const std::string& name, const std::vector<std::string>& extra) {
+    gScenario = name;
+    l.logFile = gOut + "/" + name + ".launcher";
+    pthread_mutex_lock(&gCapturedLock);
+    gCaptured.clear();
+    pthread_mutex_unlock(&gCapturedLock);
+    int fds[2];
+    if (pipe(fds) != 0) {
+        fprintf(stderr, "scenario: pipe: %s\n", strerror(errno));
+        exit(2);
+    }
+    std::vector<std::string> args = {"launcher", "-b", gBin};
+    args.insert(args.end(), extra.begin(), extra.end());
+    std::vector<char*> argv;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    const std::string path = gBin + "/launcher";
+    fflush(stdout);
+    const int rc = posix_spawn(&l.pid, path.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc != 0) {
+        fprintf(stderr, "scenario: cannot start %s: %s\n", path.c_str(), strerror(rc));
+        exit(2);
+    }
+    l.readFd = fds[0];
+    pthread_create(&l.reader, nullptr, captureOutput, &l.readFd);
+}
+
+std::vector<std::string> readLines(const std::string& path) {
+    std::vector<std::string> lines;
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == nullptr) return lines;
+    char line[512];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        std::string s = line;
+        if (s.empty() || s.back() != '\n') break;  // a line still being written
+        s.pop_back();
+        lines.push_back(s);
+    }
+    fclose(f);
+    return lines;
+}
+
+// Poll `file` until a line after line number `after` (1-based; 0: from the top) holds `text`
+// and, if `without` is given, does not hold `without`. Returns that line's number, or -1 after
+// the timeout. timeoutMs 0: look once.
+long waitForLine(const std::string& file, const std::string& text, long timeoutMs, std::string* found = nullptr,
+                 long after = 0, const std::string& without = "") {
+    const std::uint64_t start = nowMs();
+    for (;;) {
+        const std::vector<std::string> lines = readLines(file);
+        for (std::size_t i = static_cast<std::size_t>(after < 0 ? 0 : after); i < lines.size(); ++i) {
+            if (lines[i].find(text) == std::string::npos) continue;
+            if (!without.empty() && lines[i].find(without) != std::string::npos) continue;
+            if (found != nullptr) *found = lines[i];
+            return static_cast<long>(i) + 1;
+        }
+        if (nowMs() - start >= static_cast<std::uint64_t>(timeoutMs)) return -1;
+        sleepMs(5);
+    }
+}
+
+// "launcher     1234 ms  text": the stamp, and the text.
+long stampMs(const std::string& line) {
+    long ms = -1;
+    sscanf(line.c_str(), "launcher %ld ms", &ms);
+    return ms;
+}
+
+std::string lineText(const std::string& line) {
+    const std::size_t at = line.find(" ms  ");
+    return at == std::string::npos ? line : line.substr(at + 5);
+}
+
+// The number after `key` in `line`, or -1.
+long numberAfter(const std::string& line, const std::string& key) {
+    const std::size_t at = line.find(key);
+    if (at == std::string::npos) return -1;
+    return std::strtol(line.c_str() + at + key.size(), nullptr, 10);
+}
+
+// The launcher's exit status after `sig`, then the end of its output. If it does not exit in
+// time, it and every pid in its spawn lines are killed so that the next scenario starts clean.
+int finishLauncher(Launched& l, int sig, long timeoutMs) {
+    kill(l.pid, sig);
+    const int rc = waitExit(l.pid, timeoutMs);
+    if (rc == -1) {
+        for (const std::string& line : readLines(l.logFile)) {
+            const long pid = line.find("  spawn ") != std::string::npos ? numberAfter(line, " pid ") : -1;
+            if (pid > 0) kill(static_cast<pid_t>(pid), SIGKILL);
+        }
+    }
+    pthread_join(l.reader, nullptr);
+    close(l.readFd);
+    return rc;
+}
+
+// First fields of every line of a supervisor log: input kind and the mode after it. An "R"
+// line (a run starts) has kind -1.
+struct TraceLine {
+    int kind = -1;
+    int mode = -1;
+};
+
+std::vector<TraceLine> readTrace(const std::string& path) {
+    std::vector<TraceLine> out;
+    for (const std::string& line : readLines(path)) {
+        TraceLine t;
+        long a = 0, b = 0, c = 0;
+        if (line != "R" && sscanf(line.c_str(), "%d %ld %ld %ld %d", &t.kind, &a, &b, &c, &t.mode) != 5) continue;
+        out.push_back(t);
+    }
+    return out;
+}
+
+// The real pipeline under the launcher: classifier 1 is killed, the launcher starts and
+// authorizes classifier 2, then a restart request starts run 2, then a stop request.
+void launchKillRecover() {
+    const std::string name = "launch-kill-recover";
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name});
+    const std::string& log = l.logFile;
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0, "the pipeline the launcher started reaches ACTIVE", active1 > 0 ? lineText(line) : "no such line");
+    std::string spawnLine;
+    waitForLine(log, "spawn classifier 1 pid ", 0, &spawnLine);
+    const long clf1 = numberAfter(spawnLine, "spawn classifier 1 pid ");
+    if (active1 < 0 || clf1 <= 0) {
+        check(false, "classifier 1's pid is in the launcher's log", spawnLine);
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    printf("scenario   -- 500 ms later: SIGKILL to classifier 1 (pid %ld, from the launcher's spawn line)\n", clf1);
+    sleepMs(500);
+    kill(static_cast<pid_t>(clf1), SIGKILL);
+    std::string endedLine, leftLine, spawn2Line, auth2Line, active2Line;
+    const long ended = waitForLine(log, "classifier 1 pid " + num(clf1) + " ended (signal 9)", 1000, &endedLine, active1);
+    check(ended > 0, "the launcher reports the end of classifier 1", ended > 0 ? lineText(endedLine) : "no such line");
+    const long left = waitForLine(log, "status ", 2000, &leftLine, ended, "mode=ACTIVE");
+    const long spawn2 = waitForLine(log, "spawn classifier 2 pid ", 2000, &spawn2Line, ended);
+    const long clf2 = numberAfter(spawn2Line, "spawn classifier 2 pid ");
+    const long auth2 = waitForLine(log, "authorize producer: classifier 2 pid " + num(clf2) + ": ok", 1000, &auth2Line, spawn2);
+    check(spawn2 > 0 && auth2 > 0 && clf2 > 0 && clf2 != clf1, "the launcher starts classifier 2 and authorizes it as the producer",
+          auth2 > 0 ? lineText(auth2Line) : "spawn: " + lineText(spawn2Line));
+    const long active2 = waitForLine(log, "mode=ACTIVE", 4000, &active2Line, auth2);
+    check(left > ended && active2 > 0 && left < active2 && leftLine.find("run=Running runId=1") != std::string::npos,
+          "the supervisor leaves ACTIVE after the kill, run 1 goes on, and it is ACTIVE again with classifier 2",
+          (left > 0 ? lineText(leftLine) : std::string("never left ACTIVE")) + "; then " +
+              (active2 > 0 ? lineText(active2Line) : std::string("not ACTIVE again")));
+    if (ended > 0 && auth2 > 0 && active2 > 0) {
+        printf("scenario   info  launch-kill-recover: classifier 1's end seen by the launcher -> classifier 2 authorized %ld ms"
+               " -> ACTIVE again %ld ms (launcher's stamps, 10 ms loop; QEMU guest times)\n",
+               stampMs(auth2Line) - stampMs(endedLine), stampMs(active2Line) - stampMs(endedLine));
+    }
+
+    const bool noneYet = waitForLine(log, "restart", 0) == -1 && waitForLine(log, "runId=2", 0) == -1;
+    check(noneYet, "no restart was requested or sent so far, and there is no run 2", noneYet ? "none" : "found one");
+
+    printf("scenario   -- SIGUSR1 to the launcher: restart request\n");
+    kill(l.pid, SIGUSR1);
+    std::string sentLine, run2Line, active3Line;
+    const long asked = waitForLine(log, "request: restart", 1000, &line, active2);
+    const long sent = waitForLine(log, "restart sent to the supervisor: ok", 1000, &sentLine, asked);
+    check(asked > 0 && sent > 0, "the launcher passes the request on as one restart", sent > 0 ? lineText(sentLine) : "not sent");
+    const long run2 = waitForLine(log, "run=Running runId=2", 2000, &run2Line, sent);
+    check(run2 > 0, "run 2 starts after the restart, on hand-sim's echo", run2 > 0 ? lineText(run2Line) : "no run 2");
+    const long active3 = waitForLine(log, "run=Running runId=2 mode=ACTIVE", 4000, &active3Line, sent);
+    check(active3 > 0, "run 2 reaches ACTIVE with classifier 2", active3 > 0 ? lineText(active3Line) : "not ACTIVE in run 2");
+    sleepMs(300);
+
+    printf("scenario   -- SIGTERM to the launcher: stop request\n");
+    const std::uint64_t stopAt = nowMs();
+    const int rc = finishLauncher(l, SIGTERM, 2000);
+    check(rc == 0, "the launcher exits 0 within 2 s", "exit " + num(rc) + " after " + num(static_cast<long>(nowMs() - stopAt)) + " ms");
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+
+    // The whole log, now complete.
+    const std::vector<std::string> lines = readLines(log);
+    long restartsSent = 0, firstRun2 = -1, spawns = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find("restart sent") != std::string::npos) ++restartsSent;
+        if (lines[i].find("runId=2") != std::string::npos && firstRun2 < 0) firstRun2 = static_cast<long>(i) + 1;
+        if (lines[i].find("  spawn ") != std::string::npos) ++spawns;
+    }
+    check(restartsSent == 1 && firstRun2 > asked, "exactly one restart was sent, and run 2 appears only after the request",
+          num(restartsSent) + " sent; request on line " + num(asked) + ", first runId=2 on line " + num(firstRun2));
+    check(spawns == 5, "five spawns in all: supervisor, hand-sim, emg-resmgr and two classifiers", num(spawns) + " spawn line(s)");
+
+    // The supervisor's own lines: who it takes for its launcher, and whether it refused it.
+    pthread_mutex_lock(&gCapturedLock);
+    const std::string captured = gCaptured;
+    pthread_mutex_unlock(&gCapturedLock);
+    long supervisorSays = -1;
+    bool refusedLauncher = false;
+    long refusals = 0;
+    for (std::size_t at = 0; at < captured.size();) {
+        std::size_t end = captured.find('\n', at);
+        if (end == std::string::npos) end = captured.size();
+        const std::string one = captured.substr(at, end - at);
+        at = end + 1;
+        if (one.compare(0, 10, "supervisor") != 0) continue;
+        if (one.find("ready:") != std::string::npos) supervisorSays = numberAfter(one, "launcher pid ");
+        if (one.find("REFUSED") != std::string::npos) {
+            ++refusals;
+            if (numberAfter(one, "from pid ") == static_cast<long>(l.pid)) refusedLauncher = true;
+        }
+    }
+    check(supervisorSays == static_cast<long>(l.pid) && !refusedLauncher,
+          "the supervisor's launcher pid is the launcher's pid, and no request of the launcher was refused",
+          "supervisor says " + num(supervisorSays) + ", launcher is " + num(static_cast<long>(l.pid)) + ", " + num(refusals) +
+              " REFUSED line(s) in all");
+
+    // The supervisor's step log: in run 1 a session replacement while not ACTIVE, with ACTIVE
+    // before and after it; and two runs.
+    const std::vector<TraceLine> trace = readTrace(gOut + "/" + name + ".trace");
+    long runs = 0, replacements = 0;
+    bool activeBefore = false, replacedAway = false, activeAfter = false;
+    for (const TraceLine& t : trace) {
+        if (t.kind == -1) {
+            ++runs;
+            continue;
+        }
+        if (runs != 1) continue;
+        if (t.kind == 4) {
+            ++replacements;
+            if (activeBefore && t.mode != kActive) replacedAway = true;
+        } else if (t.mode == kActive) {
+            (replacedAway ? activeAfter : activeBefore) = true;
+        }
+    }
+    check(runs == 2 && replacedAway && activeAfter,
+          "step log: run 1 was ACTIVE, the session was replaced while it was not, and it was ACTIVE again; then run 2",
+          num(runs) + " run(s), " + num(replacements) + " session replacement(s) in run 1");
+
+    // The two classifiers' window records, as in clf-restart.
+    const std::string base = gOut + "/" + name + ".producer.";
+    const std::vector<WinLine> la = readWindows(base + "1.windows"), lb = readWindows(base + "2.windows");
+    unsigned long long lastA = 0;
+    for (const WinLine& w : la)
+        if (w.kind == 'W') lastA = w.lastHop;
+    const WinLine* firstB = nullptr;
+    for (const WinLine& w : lb)
+        if (w.kind == 'W' && firstB == nullptr) firstB = &w;
+    const bool opened = !lb.empty() && lb[0].kind == 'O';
+    check(lastA > 0 && firstB != nullptr && opened && firstB->a > lastA && firstB->firstSample >= lb[0].a,
+          "classifier 2's first window starts above classifier 1's last hop and at or after the head at its open",
+          "1's last hop " + num(static_cast<long>(lastA)) +
+              (firstB != nullptr && opened ? ", 2's head at open " + num(static_cast<long>(lb[0].a)) + ", first window from hop " +
+                                                 num(static_cast<long>(firstB->a)) + " (sample " +
+                                                 num(static_cast<long>(firstB->firstSample)) + ")"
+                                           : ", 2 has no window"));
+    printf("scenario   info  launch-kill-recover classifier 2: %s\n", firstCommandTimes(lb, 0).c_str());
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -1800,6 +2100,7 @@ const Entry kScenarios[] = {
     {"clf-overrun", clfOverrun},
     {"clf-restart", clfRestart},
     {"clf-flatline", clfFlatline},
+    {"launch-kill-recover", launchKillRecover},
 };
 
 }  // namespace
