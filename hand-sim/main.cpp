@@ -2,7 +2,7 @@
 // fixtures/force_fixture.cpp in the real pipeline and speaks the same Force / ForceReply
 // messages.
 //
-//   hand-sim [-p <period-ms>] [-o <contact-angle>|none] [-r <report-file>]
+//   hand-sim [-p <period-ms>] [-o <contact-angle>|none] [-r <report-file>] [-t <ipv4>:<port>]
 //
 // Every period it advances the plant by one step (hand-sim/plant.h), sends the force
 // reading with a CLOCK_MONOTONIC timestamp and a strictly increasing sample number, and
@@ -23,6 +23,12 @@
 //            `A <sampleSeq> <outcome> <runId> <value>` after the reply, outcome refused,
 //            waiting, failed or run. Each line is flushed at once, because the process is
 //            ended with SIGKILL.
+//   -t a:p   telemetry: a second thread connects to that address and sends one line per new
+//            snapshot of the plant (hand-sim/telemetry.h). It only sends; this option is the
+//            one thing it is told. Without -t there is no thread and no socket. The force
+//            loop hands its snapshot over without waiting and never depends on the listener:
+//            no listener, a slow one or a closed connection cost lines, nothing else. If the
+//            thread cannot be started, one line says so and the force loop runs on.
 //
 // Reply length: the supervisor replies with status EOK, so MsgSend does not return the
 // number of bytes. The reply buffer is larger than the message and filled with a marker
@@ -32,6 +38,7 @@
 //
 // Runs until killed.
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +50,7 @@
 
 #include "../common/messages.h"
 #include "plant.h"
+#include "telemetry.h"
 
 using namespace steadyhand;
 
@@ -69,7 +77,9 @@ int main(int argc, char** argv) {
     long periodMs = 10;
     const char* reportPath = nullptr;
     sim::Plant plant;
-    for (int opt; (opt = getopt(argc, argv, "p:o:r:")) != -1;) {
+    sim::Target telemetryTo;
+    bool wantTelemetry = false;
+    for (int opt; (opt = getopt(argc, argv, "p:o:r:t:")) != -1;) {
         if (opt == 'p') {
             periodMs = atol(optarg);
         } else if (opt == 'o') {
@@ -86,6 +96,12 @@ int main(int argc, char** argv) {
             }
         } else if (opt == 'r') {
             reportPath = optarg;
+        } else if (opt == 't') {
+            if (!sim::parseTarget(optarg, telemetryTo)) {
+                fprintf(stderr, "hand-sim: -t wants <ipv4>:<port>, as in 10.0.2.2:9200\n");
+                return 2;
+            }
+            wantTelemetry = true;
         } else {
             return 2;
         }
@@ -109,6 +125,14 @@ int main(int argc, char** argv) {
     if (coid == -1) {
         fprintf(stderr, "hand-sim: name_open: %s\n", strerror(errno));
         return 1;
+    }
+
+    // A connection the listener closed must cost a line, never the process.
+    signal(SIGPIPE, SIG_IGN);
+    static sim::Slot slot;
+    if (wantTelemetry && !sim::startTelemetry(slot, telemetryTo)) {
+        fprintf(stderr, "hand-sim: telemetry could not be started; running without it\n");
+        wantTelemetry = false;
     }
 
     msg::ForceReply applied{};  // the last accepted reply
@@ -183,6 +207,29 @@ int main(int argc, char** argv) {
                     printf("hand-sim: reply refused, %ld so far (%ld bytes, run %u gen %u)\n", refusedReplies, len,
                            r.runId, r.generation);
             }
+        }
+
+        if (wantTelemetry) {
+            sim::Snapshot snap;
+            snap.sampleSeq = m.sampleSeq;
+            snap.timestampNs = m.timestampNs;
+            snap.runEcho = m.runEcho;
+            if (haveReply) {
+                snap.runId = applied.runId;
+                snap.run = applied.run;
+                snap.generation = applied.generation;
+            }
+            for (int i = 0; i < 5; ++i) {
+                snap.joints[i] = plant.joints[i];
+                snap.targets[i] = plant.targets[i];
+            }
+            snap.force = plant.force;
+            snap.limit = plant.limit;
+            snap.driven = plant.driven;
+            snap.hasObject = plant.hasObject;
+            snap.contact = plant.contact;
+            snap.refused = static_cast<std::uint64_t>(refusedReplies);
+            slot.publish(snap);  // never waits
         }
 
         // Fixed cadence. After a stop longer than a period the schedule starts again from

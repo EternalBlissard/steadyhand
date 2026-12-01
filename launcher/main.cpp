@@ -1,6 +1,6 @@
 // launcher: the trusted process that starts the pipeline and owns the sender sessions.
 //
-//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>]
+//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>]
 //
 // It starts the supervisor (and so is the parent the supervisor takes its launcher requests
 // from), then hand-sim, emg-resmgr and the classifier, and authorizes hand-sim as the force
@@ -12,6 +12,10 @@
 // classifier their own records (<prefix>.force.1.sent, <prefix>.producer.<n>.sent and
 // .windows), and the launcher's lines also go to <prefix>.launcher. Without -o: demo run, no
 // file is written by anyone and no model-agreement claim can be made for the run.
+//
+// With -t: hand-sim is started with the same -t and sends its telemetry lines there
+// (hand-sim/telemetry.h), in audit and demo runs alike. The launcher passes the text on as it
+// is and opens no socket itself; a text hand-sim refuses ends hand-sim, and with it the start.
 //
 // Requests, until the control interface exists: SIGUSR1 sends one restart to the supervisor;
 // SIGTERM or SIGINT stops the classifier, emg-resmgr and hand-sim, asks the supervisor to quit
@@ -320,7 +324,7 @@ void checkAwait(Launcher& l) {
 }
 
 int usage() {
-    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>]\n");
+    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>]\n");
     return 2;
 }
 
@@ -329,7 +333,7 @@ int usage() {
 int main(int argc, char** argv) {
     Launcher l;
     bool haveBin = false;
-    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:")) != -1;) {
+    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:")) != -1;) {
         if (opt == 'b') {
             l.bin = optarg;
             haveBin = true;
@@ -339,6 +343,8 @@ int main(int argc, char** argv) {
             l.cfg.joins = optarg;
         } else if (opt == 'o') {
             l.cfg.prefix = optarg;
+        } else if (opt == 't') {
+            l.cfg.telemetry = optarg;
         } else if (opt == 'c') {
             char* end = nullptr;
             const long ms = strtol(optarg, &end, 10);

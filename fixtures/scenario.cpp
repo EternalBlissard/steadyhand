@@ -16,6 +16,8 @@
 // <name>.producer.<n>.windows (tests/check_classifier.py).
 // The launch-* scenarios start `launcher`, which starts and owns that pipeline; the scenario is
 // then not the supervisor's parent. The launcher's log is <name>.launcher.
+// The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
+// the guest's own loopback address, and the one that reads, floods, closes or ignores it.
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -25,10 +27,16 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
+#include <sys/ioctl.h>
 #include <sys/neutrino.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -2061,6 +2069,254 @@ void launchKillRecover() {
     printf("scenario   info  launch-kill-recover classifier 2: %s\n", firstCommandTimes(lb, 0).c_str());
 }
 
+// ---- hand-sim telemetry -----------------------------------------------------------
+
+// One telemetry line as hand-sim/telemetry.h describes it.
+struct TeleLine {
+    unsigned seq = 0, runId = 0, gen = 0, echo = 0, joints[5]{}, targets[5]{}, force = 0, limit = 0;
+    unsigned long long tNs = 0, skipped = 0, refused = 0;
+    char run[16]{}, driven[8]{}, object[16]{};
+};
+
+// The whole line must match: every key, in order, nothing after the closing brace.
+bool parseTele(const std::string& text, TeleLine& l) {
+    int end = -1;
+    const int n = sscanf(text.c_str(),
+                         "{\"v\":1,\"seq\":%u,\"tNs\":%llu,\"runId\":%u,\"run\":\"%15[A-Za-z]\",\"gen\":%u,\"echo\":%u,"
+                         "\"joints\":[%u,%u,%u,%u,%u],\"targets\":[%u,%u,%u,%u,%u],\"force\":%u,\"limit\":%u,"
+                         "\"driven\":%7[a-z],\"object\":%15[a-z0-9],\"skipped\":%llu,\"refused\":%llu}%n",
+                         &l.seq, &l.tNs, &l.runId, l.run, &l.gen, &l.echo, &l.joints[0], &l.joints[1], &l.joints[2],
+                         &l.joints[3], &l.joints[4], &l.targets[0], &l.targets[1], &l.targets[2], &l.targets[3],
+                         &l.targets[4], &l.force, &l.limit, l.driven, l.object, &l.skipped, &l.refused, &end);
+    return n == 22 && end == static_cast<int>(text.size());
+}
+
+struct Listener {
+    int fd = -1;
+    int port = 0;
+};
+
+// A socket bound to a free port on the loopback address. It refuses connections until
+// listen() is called on it. rcvbuf > 0: asked for before listen, so accepted sockets have it.
+Listener bindListener(int rcvbuf) {
+    Listener l;
+    l.fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (l.fd == -1 || (rcvbuf > 0 && setsockopt(l.fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf) == -1) ||
+        bind(l.fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == -1 ||
+        getsockname(l.fd, reinterpret_cast<sockaddr*>(&a), &len) == -1) {
+        fprintf(stderr, "scenario: telemetry listener: %s\n", strerror(errno));
+        exit(2);
+    }
+    l.port = ntohs(a.sin_port);
+    return l;
+}
+
+// The next connection, or -1 when none came within `ms`.
+int acceptWithin(const Listener& l, long ms) {
+    pollfd p{l.fd, POLLIN, 0};
+    if (poll(&p, 1, static_cast<int>(ms)) <= 0) return -1;
+    return accept(l.fd, nullptr, nullptr);
+}
+
+struct Stream {
+    std::vector<std::string> lines;  // complete lines, without the '\n'
+    std::string partial;
+    bool ended = false;  // the other side closed, or the connection failed
+};
+
+// Read whatever arrives on `fd` for `ms`.
+void receiveFor(int fd, long ms, Stream& st) {
+    const std::uint64_t until = nowMs() + static_cast<std::uint64_t>(ms);
+    while (!st.ended) {
+        const std::uint64_t now = nowMs();
+        if (now >= until) break;
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, static_cast<int>(until - now)) <= 0) continue;
+        char buf[4096];
+        const ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) {
+            st.ended = true;
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                st.lines.push_back(st.partial);
+                st.partial.clear();
+            } else {
+                st.partial.push_back(buf[i]);
+            }
+        }
+    }
+}
+
+// Watch for `ms`: true if the run is Running with id `runId` at every poll.
+bool staysRunning(long ms, std::uint32_t runId, msg::StatusReply* last = nullptr) {
+    const std::uint64_t start = nowMs();
+    while (nowMs() - start < static_cast<std::uint64_t>(ms)) {
+        const msg::StatusReply s = status();
+        if (last != nullptr) *last = s;
+        if (s.run != msg::Run::Running || s.runId != runId) return false;
+        sleepMs(2);
+    }
+    return true;
+}
+
+std::string runNow(const msg::StatusReply& s) {
+    return std::string(kRunNames[static_cast<int>(s.run)]) + ", run " + num(s.runId) + ", " + kModeNames[s.mode];
+}
+
+// hand-sim with telemetry: no listener at first, then one that reads, one that writes back,
+// one that closes, and one that comes back.
+void simTelemetry() {
+    const pid_t sup = startSupervisor("sim-telemetry");
+    const Listener l = bindListener(0);
+    const std::uint64_t t0 = nowMs();
+    startHandSim({"-t", "127.0.0.1:" + num(l.port)});
+    expectRun("run starts with nobody listening for telemetry", msg::Run::Running, 500);
+    startProducer("2:0:20");  // grip until the scenario ends
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    const std::uint64_t spent = nowMs() - t0;
+    bool ok = staysRunning(spent < 500 ? static_cast<long>(500 - spent) : 1, 1, &s);
+    check(ok, "still RUNNING 500 ms after the start, connections refused all that time",
+          runNow(s) + " at " + num(static_cast<long>(nowMs() - t0)) + " ms");
+
+    printf("scenario   -- the listener opens\n");
+    listen(l.fd, 4);
+    std::uint64_t t = nowMs();
+    int fd = acceptWithin(l, 2000);
+    check(fd != -1, "hand-sim connects within 2 s", fd != -1 ? num(static_cast<long>(nowMs() - t)) + " ms" : "no connection");
+    Stream st;
+    if (fd != -1) receiveFor(fd, 1000, st);
+    long bad = 0, outOfOrder = 0, otherRun = 0, overLimit = 0, jointRange = 0;
+    unsigned largestJoint = 0, largestLimit = 0;
+    TeleLine prev, cur;
+    bool havePrev = false;
+    std::string firstBad;
+    for (const std::string& text : st.lines) {
+        if (!parseTele(text, cur)) {
+            if (bad++ == 0) firstBad = text;
+            continue;
+        }
+        if (havePrev && cur.seq <= prev.seq) ++outOfOrder;
+        if (cur.runId != 1 || strcmp(cur.run, "Running") != 0) ++otherRun;
+        if (cur.force > cur.limit || cur.limit > p::forceSensorMax) ++overLimit;
+        for (unsigned j : cur.joints) {
+            if (j > 900) ++jointRange;
+            if (j > largestJoint) largestJoint = j;
+        }
+        if (cur.limit > largestLimit) largestLimit = cur.limit;
+        prev = cur;
+        havePrev = true;
+    }
+    check(st.lines.size() >= 25, "at least 25 lines in 1 s", num(static_cast<long>(st.lines.size())) + " lines");
+    check(bad == 0 && havePrev, "every line has the documented keys in order", bad == 0 ? "0 bad" : num(bad) + " bad, first: " + firstBad);
+    check(outOfOrder == 0, "seq strictly increasing", num(outOfOrder) + " out of order, last seq " + num(prev.seq));
+    check(otherRun == 0, "every line says run 1, Running", num(otherRun) + " other");
+    check(overLimit == 0, "force <= limit <= forceSensorMax in every line",
+          num(overLimit) + " over, largest limit " + num(largestLimit) + ", last force " + num(prev.force));
+    check(jointRange == 0 && largestJoint > 0, "joints within 0..900 and away from the rest pose",
+          num(jointRange) + " out of range, largest joint " + num(largestJoint));
+    const unsigned lastForce = prev.force;
+    long took = waitFor(30, [lastForce](const msg::StatusReply& r) { return r.lastForce == lastForce; }, &s);
+    check(took >= 0, "the last line's force is the supervisor's lastForce within two samples",
+          "line " + num(lastForce) + ", status " + num(s.lastForce) + ", " + num(took) + " ms");
+    printf("scenario   info  last line: %s\n", st.lines.empty() ? "(none)" : st.lines.back().c_str());
+
+    printf("scenario   -- the listener writes 64 kB into the connection\n");
+    long wrote = 0;
+    if (fd != -1) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        char junk[1024];
+        memset(junk, 'x', sizeof junk);
+        const std::uint64_t until = nowMs() + 1000;
+        while (wrote < 64 * 1024 && nowMs() < until) {
+            const ssize_t n = send(fd, junk, sizeof junk, 0);
+            if (n > 0) {
+                wrote += n;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd w{fd, POLLOUT, 0};
+                poll(&w, 1, 50);
+            } else {
+                break;
+            }
+        }
+    }
+    ok = staysRunning(500, 1, &s);
+    check(ok, "still RUNNING 500 ms after bytes were written at hand-sim",
+          runNow(s) + ", " + num(wrote) + " bytes taken by the connection");
+    const unsigned seqBefore = prev.seq;
+    Stream after;
+    if (fd != -1) receiveFor(fd, 200, after);
+    printf("scenario   info  lines on the same connection after the bytes: %ld%s\n", static_cast<long>(after.lines.size()),
+           after.ended ? " (connection ended)" : "");
+
+    printf("scenario   -- the listener closes the connection, then accepts again\n");
+    if (fd != -1) close(fd);
+    ok = staysRunning(500, 1, &s);
+    check(ok, "still RUNNING 500 ms after the listener closed", runNow(s));
+    t = nowMs();
+    fd = acceptWithin(l, 3000);
+    Stream again;
+    if (fd != -1) receiveFor(fd, 500, again);
+    TeleLine first;
+    const bool resumed = !again.lines.empty() && parseTele(again.lines.front(), first) && first.seq > seqBefore;
+    check(resumed, "hand-sim connects again and the lines resume with a higher seq",
+          fd == -1 ? "no connection"
+                   : num(static_cast<long>(again.lines.size())) + " lines, first seq " + num(first.seq) + " after " +
+                         num(seqBefore) + ", connected after " + num(static_cast<long>(nowMs() - t) - 500) + " ms");
+    s = status();
+    check(s.run == msg::Run::Running && s.runId == 1, "run 1 is RUNNING at the end", runNow(s));
+    if (fd != -1) close(fd);
+    close(l.fd);
+    finish(sup);
+}
+
+long sentSamples(const std::string& path) {
+    long n = 0;
+    for (const std::string& line : readLines(path))
+        if (line.rfind("S ", 0) == 0) ++n;
+    return n;
+}
+
+// A listener that accepts and never reads: the force loop keeps its cadence.
+void simTelemetryStalled() {
+    const pid_t sup = startSupervisor("sim-telemetry-stalled");
+    const Listener l = bindListener(1024);
+    listen(l.fd, 8);
+    startHandSim({"-t", "127.0.0.1:" + num(l.port)});
+    const std::string record = gOut + "/" + gScenario + ".force.1.sent";
+    expectRun("run starts", msg::Run::Running, 500);
+    startProducer("2:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    const int fd = acceptWithin(l, 2000);
+    check(fd != -1, "hand-sim connects to the listener", fd != -1 ? "connected" : "no connection");
+
+    const long kStallMs = 3000, kPeriodMs = 10;  // hand-sim's default send period
+    const long before = sentSamples(record);
+    const std::uint64_t t = nowMs();
+    msg::StatusReply s{};
+    const bool ok = staysRunning(kStallMs, 1, &s);
+    const long watched = static_cast<long>(nowMs() - t);
+    const long sent = sentSamples(record) - before;
+    check(ok, "RUNNING at every poll while the listener reads nothing for 3 s", runNow(s) + " after " + num(watched) + " ms");
+    const long full = kStallMs / kPeriodMs;
+    check(sent * 10 >= full * 8, "hand-sim sent at least 80 % of its force samples in that time",
+          num(sent) + " of " + num(full) + " in " + num(watched) + " ms (guest time)");
+    int unread = 0;
+    if (fd != -1) ioctl(fd, FIONREAD, &unread);
+    int waiting = 0;  // connections hand-sim made after its send timed out, never accepted
+    for (int c; (c = acceptWithin(l, 0)) != -1; close(c)) ++waiting;
+    printf("scenario   info  unread bytes on the stalled connection: %d; later connections waiting: %d\n", unread, waiting);
+    if (fd != -1) close(fd);
+    close(l.fd);
+    finish(sup);
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -2092,6 +2348,8 @@ const Entry kScenarios[] = {
     {"sim-force-loss-empty", [] { simForceLoss(false); }},
     {"sim-consumer-loss", simConsumerLoss},
     {"sim-restart-gripping", simRestartGripping},
+    {"sim-telemetry", simTelemetry},
+    {"sim-telemetry-stalled", simTelemetryStalled},
     {"emg-live-head", emgLiveHead},
     {"emg-overrun", emgOverrun},
     {"emg-reopen", emgReopen},

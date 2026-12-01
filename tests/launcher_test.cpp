@@ -272,6 +272,18 @@ void argumentLists() {
     d.joins.clear();
     expect(join(childArgs(d, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg", "no joins file: no -j");
 
+    // -t goes to hand-sim only, unchanged, after the record option; demo runs too.
+    Config t = audit();
+    t.telemetry = "10.0.2.2:9200";
+    expect(join(childArgs(t, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent -t 10.0.2.2:9200",
+           "audit with -t: hand-sim gets it after its record");
+    expect(join(childArgs(t, Role::Supervisor, 0)) == "supervisor -o logs/run" &&
+               join(childArgs(t, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins" &&
+               join(childArgs(t, Role::Classifier, 1)) == join(childArgs(a, Role::Classifier, 1)),
+           "-t changes no other child's arguments");
+    t.prefix.clear();
+    expect(join(childArgs(t, Role::HandSim, 0)) == "hand-sim -t 10.0.2.2:9200", "demo with -t: hand-sim gets only -t");
+
     // The decisions are the same in a demo run.
     Lifecycle lc = up(d);
     react(lc, d, at(EventKind::ChildExited, 1000, Role::Classifier));

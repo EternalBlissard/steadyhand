@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant emg-replay classifier launcher model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -52,6 +52,13 @@ build/plant_test: tests/plant_test.cpp hand-sim/plant.cpp hand-sim/plant.h commo
 
 plant: build/plant_test                     ## host tests for the simulated hand
 	./build/plant_test
+
+build/telemetry_test: tests/telemetry_test.cpp hand-sim/telemetry.cpp hand-sim/telemetry.h common/messages.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread -o $@ tests/telemetry_test.cpp hand-sim/telemetry.cpp
+
+telemetry: build/telemetry_test             ## host tests for hand-sim's telemetry line and hand-over
+	./build/telemetry_test
 
 build/emg_replay_test: tests/emg_replay_test.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h
 	mkdir -p build
@@ -126,9 +133,9 @@ build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervis
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/event_ring.cpp supervisor/step.cpp
 
-build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h $(QNX_DEPS)
+build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h hand-sim/telemetry.cpp hand-sim/telemetry.h $(QNX_DEPS)
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ hand-sim/main.cpp hand-sim/plant.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ hand-sim/main.cpp hand-sim/plant.cpp hand-sim/telemetry.cpp -lsocket
 
 build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h
 	mkdir -p build/qnx
@@ -145,6 +152,11 @@ build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.
 
 build/qnx/emg_reader: common/emg_stream.h
 
+# The scenario runner listens on a TCP port for hand-sim's telemetry.
+build/qnx/scenario: fixtures/scenario.cpp $(QNX_DEPS)
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket
+
 build/qnx/%: fixtures/%.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $<
@@ -157,7 +169,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring plant emg-replay classifier launcher model-parity   ## everything that runs without QNX
+test-host: proofs trace run-control event-ring plant telemetry emg-replay classifier launcher model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.

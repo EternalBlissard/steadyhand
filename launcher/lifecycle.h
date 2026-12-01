@@ -31,6 +31,7 @@ struct Config {
     std::string emgFile;             // -f
     std::string joins;               // -j, may be empty
     std::string prefix;              // -o; empty: demo run, no child gets a record option
+    std::string telemetry;           // -t; handed to hand-sim as it is, may be empty
     std::uint64_t respawnMs = 300;   // -c: from the classifier's end to the next one's start
     std::uint64_t startTimeoutMs = 5000;  // for each start step
 };
