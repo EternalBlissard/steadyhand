@@ -56,7 +56,8 @@ def rows(n_hops, rewind_hop=None):
             n = b(k) - b(k - 4)
             seq += 1
             gesture, confidence = python_class(sources[k - 3], n)
-            out.append(["W", k - 3, k, b(k - 4), n, sources[k - 3], "sent", gesture, confidence, seq, 80])
+            # The last column, the gesture sent, is not this checker's: it is written as the class.
+            out.append(["W", k - 3, k, b(k - 4), n, sources[k - 3], "sent", gesture, confidence, seq, 80, gesture])
     return out
 
 
@@ -113,6 +114,7 @@ def test_flat_line_needs_the_schedule_but_no_class(tmp_path):
     lines = rows(30)
     row = windows(lines)[5]
     row[6:10] = ["flat", "-", "-", "-"]
+    row[11] = "-"
     code, out = run(tmp_path, lines)
     assert code == 0 and f"{len(windows(lines)) - 1} classes equal" in out, out
     row[5] += 1
@@ -133,6 +135,18 @@ def test_rewind_off_the_512_sample_phase(tmp_path):
     lines = rows(40, rewind_hop=14)   # b(13) = 1331
     code, out = run(tmp_path, lines)
     assert code == 1 and "rewind shows at global sample 1331, not a multiple of 512" in out, out
+
+
+def test_class_is_read_and_not_the_gesture_sent(tmp_path):
+    lines = rows(30)
+    n = len(windows(lines))
+    for row in windows(lines):
+        row[11] = 0   # what was sent differs from the class: no rule of this checker
+    code, out = run(tmp_path, lines)
+    assert code == 0 and f"{n} classes equal Python's" in out, out
+    del windows(lines)[3][11]   # the ten-field line of before
+    code, out = run(tmp_path, lines)
+    assert code == 1 and "cannot read" in out, out
 
 
 def test_cut_last_line_is_ignored(tmp_path):
@@ -159,7 +173,7 @@ def test_tie_rule(tmp_path, monkeypatch):
         return lambda model, feats: np.array([first, second, 0, 0, 0, 1 - first - second], dtype=np.float32)
 
     monkeypatch.setattr(check_model_parity, "reference_scores", scores(0.500004, 0.499996))
-    path.write_text("O 0 1\nW 7 10 614 410 614 sent 1 16000 1 80\n")
+    path.write_text("O 0 1\nW 7 10 614 410 614 sent 1 16000 1 80 1\n")
     c = checker.check(str(path), SAMPLES, RATE, segments, MODEL)
     assert c["ties"] == ["line 2: 1 for 0"] and c["classes"] == 1
     monkeypatch.setattr(check_model_parity, "reference_scores", scores(0.5001, 0.4999))

@@ -13,7 +13,8 @@ s = sourceIndex and n = nSamples:
      or the end of the file.
   2. (s - replay_start, s - replay_start + n) is an entry of
      `features.window_bounds(segment n_samples, rate)`: the training schedule of that trial.
-  3. `sent` lines: the class is the argmax of `check_model_parity.reference_scores()` on
+  3. `sent` lines: the class (the model's class, not the last column, the gesture sent: that
+     one is tests/check_classifier.py's rule 9) is the argmax of `check_model_parity.reference_scores()` on
      `features.window_features()` of samples [s, s + n). A different class while Python's two
      largest scores are within 2 x SCORE_LIMIT is counted as a tie and printed, not failed.
      `flat` lines: rules 1 and 2 only.
@@ -67,7 +68,7 @@ def check(path, samples, rate, segments, model):
             after_segment = len(f) == 3 and f[0] == "G" and f[2] == "segment"
             continue
         try:
-            if len(f) != 11 or f[6] not in ("sent", "flat"):
+            if len(f) != 12 or f[6] not in ("sent", "flat"):
                 raise ValueError
             first_sample, n, s = int(f[3]), int(f[4]), int(f[5])
             gesture, confidence = (int(f[7]), int(f[8])) if f[6] == "sent" else (None, None)

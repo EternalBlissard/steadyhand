@@ -1,12 +1,13 @@
 // Host tests for the classifier's window (classifier/window.cpp): when a window exists, what
-// a gap and a segment start do to it, what it holds, which windows are exactly flat, and the
-// Q15 confidence.
+// a gap and a segment start do to it, what it holds, which windows are exactly flat, the
+// Q15 confidence, and the gesture sent for a model class (classifier/hold.h).
 //
 // Prints one line per failed expectation and exits 1; on success prints the count.
 #include <cstdio>
 #include <string>
 #include <vector>
 
+#include "../classifier/hold.h"
 #include "../classifier/window.h"
 #include "../common/emg_stream.h"
 
@@ -274,12 +275,38 @@ void q15() {
     expect(toQ15(zero / zero) == 0, "q15: not a number gives 0");
 }
 
+// The gesture sent for each model class of a sequence, from a new process.
+void hold() {
+    struct Case {
+        std::vector<std::uint32_t> classes, want;
+        const char* what;
+    };
+    const Case cases[] = {
+        {{5}, {0}, "wrist extension before any finger gesture sends rest"},
+        {{2, 5, 5, 2}, {2, 2, 2, 2}, "wrist extension mid-grip sends the grip gesture"},
+        {{2, 0, 5}, {2, 0, 0}, "rest counts as the last gesture"},
+        {{2, 6, 5, 7}, {2, 6, 2, 7}, "a class above wrist extension is passed through and not remembered"},
+        {{5, 3, 5, 4, 5}, {0, 3, 3, 4, 4}, "the newest finger gesture is the one held"},
+    };
+    expect(classifier::kWristClass == 5, "hold: wrist extension is class 5 (got " + n(classifier::kWristClass) + ")");
+    for (const Case& c : cases) {
+        classifier::Hold h;
+        std::string got, want;
+        for (std::size_t i = 0; i < c.classes.size(); ++i) {
+            got += n(h.gesture(c.classes[i])) + " ";
+            want += n(c.want[i]) + " ";
+        }
+        expect(got == want, std::string("hold: ") + c.what + " (want " + want + "got " + got + ")");
+    }
+}
+
 }  // namespace
 
 int main() {
     windows();
     flat();
     q15();
+    hold();
     if (failures != 0) {
         printf("classifier_test: %d of %d expectation(s) FAILED\n", failures, checks);
         return 1;

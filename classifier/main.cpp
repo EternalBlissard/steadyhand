@@ -18,9 +18,12 @@
 // sent for it; no rest gesture is made up. This detects an exactly flat full window only, not
 // absence of movement, a valid rest, a failure of some channels, or noise.
 //
-// Command: gesture is the model's class index unchanged (class 5, wrist extension, included:
-// the supervisor rejects it). confidence is the class's score as Q15, truncated; predictions
-// below the supervisor's floor are sent all the same. seq starts at 1 and rises by 1 per send.
+// Command: gesture is the model's class index, except for wrist extension (class 5): then it is
+// the last class below 5 this process predicted, rest (0) included, or rest if there was none
+// yet (classifier/hold.h). A class above 5 is sent unchanged; the supervisor rejects it.
+// confidence is the score of the model's class for this window as Q15, truncated, also when
+// the gesture sent is a held one; predictions below the supervisor's floor are sent all the
+// same. seq starts at 1 and rises by 1 per send.
 // receiptId is 0. A refused send (EPERM) or a reply without a run is counted and the loop goes
 // on; any other MsgSend error ends the process.
 //
@@ -34,9 +37,9 @@
 //   -w  for tests/check_classifier.py:
 //         O openHead openNs       every open: head sample then, CLOCK_MONOTONIC after open()
 //         G hop reason            a window was dropped at this hop; reason overrun or segment
-//         W firstHop lastHop firstSample nSamples sourceIndex status class confidence seq ageUs
-//       status is sent or flat; for flat, class, confidence and seq are `-`. The W line is
-//       written before the send. ageUs: CLOCK_MONOTONIC just before the send (for flat: when
+//         W firstHop lastHop firstSample nSamples sourceIndex status class confidence seq ageUs gesture
+//       status is sent or flat; for flat, class, confidence, seq and gesture are `-`. class is
+//       the model's class, gesture is what was sent. The W line is written before the send. ageUs: CLOCK_MONOTONIC just before the send (for flat: when
 //       the window was found flat) minus the last hop's completedNs. The age is recorded and
 //       never used as a limit.
 //   -s  test hook: sleep <ms> once after <after> hops, without reading (forces an overrun).
@@ -58,6 +61,7 @@
 #include "../common/messages.h"
 #include "../common/model.h"
 #include "features.h"
+#include "hold.h"
 #include "model_eval.h"
 #include "window.h"
 
@@ -156,6 +160,7 @@ int main(int argc, char** argv) {
     std::uint32_t seq = 0;
     long hopsRead = 0;
     bool flat = false;
+    classifier::Hold hold;
     for (;;) {
         const ssize_t got = read(fd, buffer.data(), buffer.size());
         if (got == -1) {
@@ -205,7 +210,7 @@ int main(int argc, char** argv) {
             }
             if (nowFlat) {
                 if (windows != nullptr) {
-                    fprintf(windows, "W %llu %llu %llu %zu %llu flat - - - %llu\n", static_cast<ull>(first.hop),
+                    fprintf(windows, "W %llu %llu %llu %zu %llu flat - - - %llu -\n", static_cast<ull>(first.hop),
                             static_cast<ull>(last.hop), static_cast<ull>(first.firstSample), window.nSamples(),
                             static_cast<ull>(first.sourceIndex), (nowNs() - last.completedNs) / 1000);
                     fflush(windows);
@@ -218,15 +223,16 @@ int main(int argc, char** argv) {
                 msg::Command m{};
                 m.type = msg::kCommand;
                 m.seq = ++seq;
-                m.gesture = classifier::bestClass(scores);
-                m.confidence = classifier::toQ15(scores[m.gesture]);
+                const std::uint32_t best = classifier::bestClass(scores);
+                m.gesture = hold.gesture(best);
+                m.confidence = classifier::toQ15(scores[best]);
                 m.receiptId = 0;
                 msg::CommandReply r{};
                 const ull ageUs = (nowNs() - last.completedNs) / 1000;
                 if (windows != nullptr) {
-                    fprintf(windows, "W %llu %llu %llu %zu %llu sent %u %u %u %llu\n", static_cast<ull>(first.hop),
+                    fprintf(windows, "W %llu %llu %llu %zu %llu sent %u %u %u %llu %u\n", static_cast<ull>(first.hop),
                             static_cast<ull>(last.hop), static_cast<ull>(first.firstSample), window.nSamples(),
-                            static_cast<ull>(first.sourceIndex), m.gesture, m.confidence, m.seq, ageUs);
+                            static_cast<ull>(first.sourceIndex), best, m.confidence, m.seq, ageUs, m.gesture);
                     fflush(windows);
                 }
                 if (sent != nullptr) {

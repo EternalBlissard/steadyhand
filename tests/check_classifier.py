@@ -2,13 +2,15 @@
 """Check one `.windows` file written by classifier/main.cpp against the rules for its windows.
 
     check_classifier.py [--sent <file>.sent] [--flat-range A:B]... [--min-overruns N]
-                        [--min-segments N] [--rate HZ] <file.windows>
+                        [--min-segments N] [--min-held N] [--rate HZ] <file.windows>
 
 Lines of the file:
     O openHead openNs
     G hop reason                      reason: overrun or segment
-    W firstHop lastHop firstSample nSamples sourceIndex status class confidence seq ageUs
-                                      status: sent or flat (then class, confidence, seq are `-`)
+    W firstHop lastHop firstSample nSamples sourceIndex status class confidence seq ageUs gesture
+                                      status: sent or flat (then class, confidence, seq and
+                                      gesture are `-`); class is the model's class, gesture
+                                      is what was sent
 
 Rules (b(k) = floor(k * rate * 50 / 1000)):
   1. The first line is `O`. Hop numbers only rise: every `W` ends after the one before, every
@@ -21,14 +23,21 @@ Rules (b(k) = floor(k * rate * 50 / 1000)):
      window, if no other `G` or `O` comes first, starts exactly there (three hops without a
      window), and a `W` directly before it ends at the hop before. `overrun`: later windows
      start after that hop, and the next line is an `O` (the device was opened again).
-  6. `sent` lines carry seq 1, 2, 3, ... without a hole, a class and a Q15 confidence; `flat`
-     lines carry none of the three.
+  6. `sent` lines carry seq 1, 2, 3, ... without a hole, a class, a Q15 confidence and a
+     gesture; `flat` lines carry none of the four.
   7. A `flat` line is allowed only for a window whose source range lies inside one --flat-range
      (file positions, end exclusive), and every window inside one must be `flat`. Without
      --flat-range no `flat` line is accepted.
   8. With --sent: the `S` lines of that file are the seq numbers of the `sent` lines, in order.
      The classifier writes `W` before `S` and is killed, so the last `sent` line may have no `S`.
+  9. Over the `sent` lines in order, gesture is the mapping of classifier/hold.h applied to
+     class, starting with nothing remembered: a class below 5 is sent and remembered (rest,
+     class 0, included); class 5 (wrist extension) sends the remembered class, 0 before any;
+     a class above 5 is sent unchanged and not remembered. `flat` lines, `G` and `O` lines
+     change nothing. One file is one classifier process (the launcher and the scenarios number
+     the files per start), so the memory starts empty at the first line.
   --min-overruns N, --min-segments N: at least N `G` lines of that reason.
+  --min-held N: at least N `sent` lines with class 5.
 
 A last line without its newline was cut short by the kill and is ignored.
 Prints one line. Exit 0 if every rule holds, 1 otherwise, 2 for unusable arguments.
@@ -40,6 +49,22 @@ import sys
 HOP_MS = 50
 HOPS_PER_WINDOW = 4
 Q15_MAX = 32767
+WRIST_CLASS = 5         # kWristClass in classifier/hold.h
+W_FIELDS = 11           # after the `W`
+
+
+class Hold:
+    """As Hold in classifier/hold.h."""
+
+    def __init__(self):
+        self.last = 0
+
+    def gesture(self, model_class):
+        if model_class == WRIST_CLASS:
+            return self.last
+        if model_class < WRIST_CLASS:
+            self.last = model_class
+        return model_class
 
 
 def boundary(k, rate):
@@ -80,7 +105,8 @@ def check(path, rate, flat_ranges, sent_path):
     g_hop = None            # hop of the newest G
     need_open = None        # line number of an overrun G still waiting for its O
     next_seq = 1
-    counts = {"opens": 0, "overrun": 0, "segment": 0, "sent": 0, "flat": 0}
+    counts = {"opens": 0, "overrun": 0, "segment": 0, "sent": 0, "flat": 0, "held": 0}
+    hold = Hold()
     sent_seqs = []
     first_hop_seen = last_hop_seen = None
 
@@ -114,7 +140,9 @@ def check(path, rate, flat_ranges, sent_path):
                     floor = hop + 1
                     exact = None
                     need_open = no
-            elif kind == "W" and len(f) == 11 and f[6] in ("sent", "flat"):
+            elif kind == "W" and len(f) == W_FIELDS and f[6] in ("sent", "flat"):
+                raise Bad(f"line {no}: a `W` line of {W_FIELDS - 1} fields: the last column, `gesture`, is missing")
+            elif kind == "W" and len(f) == W_FIELDS + 1 and f[6] in ("sent", "flat"):
                 first, last, first_sample, n_samples, source = (int(x) for x in f[1:6])
                 int(f[10])
                 if last != first + HOPS_PER_WINDOW - 1:
@@ -141,20 +169,24 @@ def check(path, rate, flat_ranges, sent_path):
                 exact = None
                 inside = any(a <= source and source + n_samples <= b for a, b in flat_ranges)
                 if f[6] == "sent":
-                    gesture, confidence, seq = int(f[7]), int(f[8]), int(f[9])
-                    if gesture < 0 or not 0 <= confidence <= Q15_MAX:
-                        raise Bad(f"line {no}: class {gesture}, confidence {confidence}")
+                    model_class, confidence, seq, gesture = int(f[7]), int(f[8]), int(f[9]), int(f[11])
+                    if model_class < 0 or not 0 <= confidence <= Q15_MAX:
+                        raise Bad(f"line {no}: class {model_class}, confidence {confidence}")
                     if seq != next_seq:
                         raise Bad(f"line {no}: seq {seq}, expected {next_seq}")
                     if inside:
                         raise Bad(f"line {no}: window at source {source}..{source + n_samples} lies inside a "
                                   f"flat range and was sent")
+                    want = hold.gesture(model_class)
+                    if gesture != want:
+                        raise Bad(f"line {no}: class {model_class} was sent as gesture {gesture}, expected {want}")
+                    counts["held"] += model_class == WRIST_CLASS
                     next_seq += 1
                     sent_seqs.append(seq)
                     counts["sent"] += 1
                 else:
-                    if f[7:10] != ["-", "-", "-"]:
-                        raise Bad(f"line {no}: a `flat` line carries class, confidence or seq")
+                    if f[7:10] + f[11:] != ["-", "-", "-", "-"]:
+                        raise Bad(f"line {no}: a `flat` line carries class, confidence, seq or gesture")
                     if not inside:
                         raise Bad(f"line {no}: `flat` window at source {source}..{source + n_samples} is "
                                   f"not inside a flat range")
@@ -185,6 +217,7 @@ def main():
     ap.add_argument("--flat-range", action="append", default=[])
     ap.add_argument("--min-overruns", type=int, default=0)
     ap.add_argument("--min-segments", type=int, default=0)
+    ap.add_argument("--min-held", type=int, default=0)
     ap.add_argument("--rate", type=int, default=2048)
     args = ap.parse_args()
     name = os.path.basename(args.windows)
@@ -202,6 +235,8 @@ def main():
             raise Bad(f"{c['overrun']} overrun gap(s), at least {args.min_overruns} expected")
         if c["segment"] < args.min_segments:
             raise Bad(f"{c['segment']} segment start(s), at least {args.min_segments} expected")
+        if c["held"] < args.min_held:
+            raise Bad(f"{c['held']} held window(s) (class {WRIST_CLASS}), at least {args.min_held} expected")
     except OSError as e:
         print(f"windows BAD  {name}: {e}")
         return 2
@@ -210,7 +245,7 @@ def main():
         return 1
     span = f"hops {c['first']}..{c['last']}" if c["first"] is not None else "no window"
     print(f"windows OK   {name}: {c['sent']} sent, {c['flat']} flat, {span}, {c['opens']} open(s), "
-          f"{c['overrun']} overrun gap(s), {c['segment']} segment start(s)"
+          f"{c['overrun']} overrun gap(s), {c['segment']} segment start(s), {c['held']} held"
           f"{', sends match the .sent record' if args.sent else ''}")
     return 0
 

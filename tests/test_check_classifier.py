@@ -11,11 +11,19 @@ def b(k):
     return (k * RATE * 50) // 1000
 
 
-def w(last, seq=None, source_offset=0, age=900):
-    """A well-formed W row for the window that ends at hop `last`; flat when seq is None."""
+def w(last, seq=None, source_offset=0, age=900, cls=1, gesture=None):
+    """A well-formed W row for the window that ends at hop `last`; flat when seq is None.
+    The gesture is the class unless one is given."""
     first = last - 3
     row = ["W", first, last, b(first - 1), b(last) - b(first - 1), b(first - 1) - source_offset]
-    return row + (["flat", "-", "-", "-", age] if seq is None else ["sent", 1, 30000, seq, age])
+    if seq is None:
+        return row + ["flat", "-", "-", "-", age, "-"]
+    return row + ["sent", cls, 30000, seq, age, cls if gesture is None else gesture]
+
+
+def held(*pairs):
+    """An open and one sent window per (class, gesture) pair, from hop 4 on."""
+    return [["O", 0, 1]] + [w(4 + i, i + 1, cls=c, gesture=g) for i, (c, g) in enumerate(pairs)]
 
 
 def good():
@@ -61,7 +69,7 @@ def test_good_file(tmp_path):
     rows = good()
     code, out = run(tmp_path, rows, "--min-overruns", "1", "--min-segments", "1", sent=sent_seqs(rows))
     assert code == 0 and out.startswith("windows OK") and "35 sent, 0 flat" in out and "hops 5..71" in out, out
-    assert "2 open(s), 1 overrun gap(s), 1 segment start(s)" in out and "sends match" in out, out
+    assert "2 open(s), 1 overrun gap(s), 1 segment start(s), 0 held" in out and "sends match" in out, out
 
 
 def test_window_spanning_a_segment_start(tmp_path):
@@ -209,6 +217,61 @@ def test_minimum_counts(tmp_path):
     assert code == 1 and "1 overrun gap(s), at least 2 expected" in out, out
     code, out = run(tmp_path, good(), "--min-segments", "2")
     assert code == 1 and "1 segment start(s), at least 2 expected" in out, out
+
+
+def test_hold_is_replayed(tmp_path):
+    # Wrist before any gesture sends rest; mid-grip it sends the grip; the newest gesture is held.
+    code, out = run(tmp_path, held((5, 0), (2, 2), (5, 2), (5, 2), (2, 2), (3, 3), (5, 3)), "--min-held", "4")
+    assert code == 0 and "7 sent" in out and "4 held" in out, out
+    # A gap, a reopen and a flat window leave the memory as it is.
+    rows = [["O", 0, 1], w(4, 1, cls=2), w(5), w(6, 2, cls=5, gesture=2), ["G", 20, "overrun"], ["O", b(21), 2],
+            w(25, 3, cls=5, gesture=2), ["G", 26, "segment"], w(29, 4, cls=5, gesture=2)]
+    code, out = run(tmp_path, rows, "--flat-range", f"{b(1)}:{b(5)}")
+    assert code == 0 and "3 held" in out, out
+
+
+def test_wrist_class_sent_as_itself(tmp_path):
+    code, out = run(tmp_path, held((2, 2), (5, 5)))
+    assert code == 1 and "line 3: class 5 was sent as gesture 5, expected 2" in out, out
+
+
+def test_held_gesture_skips_an_intervening_rest(tmp_path):
+    code, out = run(tmp_path, held((2, 2), (0, 0), (5, 2)))
+    assert code == 1 and "line 4: class 5 was sent as gesture 2, expected 0" in out, out
+    code, out = run(tmp_path, held((2, 2), (0, 0), (5, 0)))
+    assert code == 0 and "1 held" in out, out
+
+
+def test_class_above_wrist_is_passed_through_and_not_remembered(tmp_path):
+    code, out = run(tmp_path, held((2, 2), (6, 6), (5, 2), (7, 7)))
+    assert code == 0 and "1 held" in out, out
+    code, out = run(tmp_path, held((2, 2), (6, 6), (5, 6)))
+    assert code == 1 and "class 5 was sent as gesture 6, expected 2" in out, out
+    code, out = run(tmp_path, held((2, 2), (6, 2)))
+    assert code == 1 and "class 6 was sent as gesture 2, expected 6" in out, out
+
+
+def test_finger_class_sent_as_another(tmp_path):
+    code, out = run(tmp_path, held((2, 3)))
+    assert code == 1 and "class 2 was sent as gesture 3, expected 2" in out, out
+
+
+def test_min_held_not_met(tmp_path):
+    code, out = run(tmp_path, held((2, 2), (5, 2)), "--min-held", "2")
+    assert code == 1 and "1 held window(s) (class 5), at least 2 expected" in out, out
+    code, out = run(tmp_path, good(), "--min-held", "1")
+    assert code == 1 and "0 held window(s)" in out, out
+
+
+def test_line_without_the_gesture_column(tmp_path):
+    rows = good()
+    del rows[3][11]
+    code, out = run(tmp_path, rows)
+    assert code == 1 and "line 4" in out and "`gesture`, is missing" in out, out
+    rows = [["O", 0, 1], w(4, 1), w(5)]
+    rows[2][11] = 0
+    code, out = run(tmp_path, rows, "--flat-range", f"{b(1)}:{b(5)}")
+    assert code == 1 and "`flat` line carries" in out, out
 
 
 def test_first_line_must_be_an_open(tmp_path):

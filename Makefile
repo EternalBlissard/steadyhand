@@ -60,7 +60,8 @@ build/emg_replay_test: tests/emg_replay_test.cpp emg-resmgr/replay.cpp emg-resmg
 emg-replay: build/emg_replay_test           ## host tests for the replay behind /dev/emg
 	./build/emg_replay_test
 
-build/classifier_test: tests/classifier_test.cpp classifier/window.cpp classifier/window.h common/emg_stream.h
+build/classifier_test: tests/classifier_test.cpp classifier/window.cpp classifier/window.h classifier/hold.h \
+                       common/model.h common/emg_stream.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ tests/classifier_test.cpp classifier/window.cpp
 
@@ -134,7 +135,7 @@ build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/repla
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp
 
 build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/window.h classifier/features.h \
-                      classifier/model_eval.h common/model.h common/emg_stream.h common/messages.h
+                      classifier/model_eval.h classifier/hold.h common/model.h common/emg_stream.h common/messages.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ classifier/main.cpp classifier/window.cpp
 
