@@ -19,9 +19,9 @@ GUEST_SCP = scp -P 2222 -i $(IMAGE_DIR)/guest_key -o IdentitiesOnly=yes -o Stric
 params:            ## regenerate Lean and C++ parameters from common/params.toml
 	python3 common/gen_params.py
 
-proofs:            ## build the Lean model and all proofs
+proofs:            ## build the Lean model and all proofs; fail on sorry or a foreign axiom
 	python3 common/gen_params.py --check
-	cd lean && lake build
+	python3 tests/check_proofs.py
 
 build/trace.txt: lean/TraceGen.lean lean/Steadyhand/Step.lean lean/Steadyhand/Params.lean
 	mkdir -p build
