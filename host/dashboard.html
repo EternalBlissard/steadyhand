@@ -271,7 +271,8 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 
 /* States (DD-1, DD-7). Classes on #frame, written only by render():
    state-<mode> for the badge, source-<live|stale|disconnected>, run-<waiting|running|failed>,
-   restart-pending, replay, wrist-lit, mode-cue. */
+   restart-pending, replay, wrist-lit, mode-cue; on the live feed also state-nodata (no
+   supervisor status received) and no-prediction. */
 #frame.state-active     { --mode-c: var(--mode-active); }
 #frame.state-hold-safe  { --mode-c: var(--mode-hold-safe); }
 #frame.state-relax-safe { --mode-c: var(--mode-relax-safe); }
@@ -283,6 +284,10 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   color: var(--ground);
 }
 .source-live #region-hand { border-color: var(--mode-c); }
+/* No mode was ever confirmed: the badge says so in every source state, in the WAITING style. */
+.state-nodata #mode-badge { color: var(--muted); border-color: var(--muted); border-style: dashed; }
+.state-nodata.source-stale #mode-badge, .state-nodata.source-disconnected #mode-badge { display: block; }
+.state-nodata.source-stale #mode-last, .state-nodata.source-disconnected #mode-last { display: none; }
 
 /* Mode-change cue (DD-11): the two border colours move over 200 ms; the outline holds while
    render() keeps mode-cue on the frame. Nothing else on the page has a transition. */
@@ -301,7 +306,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 .replay #watermark { display: flex; }
 .replay #region-faults button { display: none; }
 .replay.source-live #source-status { color: var(--text); }
-.wrist-lit #gesture-caption { display: block; }
+.wrist-lit #gesture-caption, .no-prediction #gesture-caption { display: block; }
 .state-recovering.source-live #mode-progress { display: block; }
 
 .run-waiting #run-line { color: var(--muted); }
@@ -364,18 +369,18 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
       <!-- Placeholder outline, not the real hand drawing. -->
       <svg id="hand" viewBox="-80 0 480 520" aria-hidden="true">
         <rect class="bone" x="110" y="280" width="200" height="220" rx="32"/>
-        <rect class="bone" x="116" y="110" width="40" height="170" rx="20"/>
-        <rect class="bone" x="166" y="60"  width="40" height="220" rx="20"/>
-        <rect class="bone" x="216" y="80"  width="40" height="200" rx="20"/>
-        <rect class="bone" x="266" y="140" width="40" height="140" rx="20"/>
-        <rect class="bone" x="40"  y="290" width="40" height="150" rx="20" transform="rotate(-28 80 440)"/>
+        <rect class="bone" data-finger="1" x="116" y="110" width="40" height="170" rx="20"/>
+        <rect class="bone" data-finger="2" x="166" y="60"  width="40" height="220" rx="20"/>
+        <rect class="bone" data-finger="3" x="216" y="80"  width="40" height="200" rx="20"/>
+        <rect class="bone" data-finger="4" x="266" y="140" width="40" height="140" rx="20"/>
+        <rect class="bone" data-finger="0" x="40"  y="290" width="40" height="150" rx="20" transform="rotate(-28 80 440)"/>
       </svg>
       <div id="hand-hatch"></div>
       <div id="watermark"><span>TELEMETRY REPLAY</span></div>
     </div>
     <div id="gesture-block">
       <div id="gesture-row"><span class="label">Prediction</span></div>
-      <div id="gesture-caption">wrist extension: recognised, wrist not modelled</div>
+      <div id="gesture-caption"></div>
     </div>
     <div id="fail-panel">
       <div id="fail-reason"></div>
@@ -421,12 +426,22 @@ const TEXTS = {
   faults: ["Fault 1", "Fault 2", "Fault 3", "Fault 4", "Fault 5", "Fault 6"],
 };
 
-// Scripted session: one entry per second. Hand-written, not supervisor output.
-// The frame shape is a placeholder, not a contract (the bridge is a later task). Field names
-// and values are spelled as in common/messages.h (Run, FailReason, runId, pendingRunId) and
-// supervisor/step.h (Mode). null: no frame arrives in that second. { connected: false }: the
-// connection closed. source ("RecordedEmg" | "Fixture") and gesture (the classifier's class,
-// 0..5 in the order of GESTURES) are placeholders too; replay stays the replay flag.
+// Two feeds.
+//
+// Live feed (?live=1, page served by host/bridge.py): frames arrive on /stream as server-sent
+// events. Their shape is v1 of the bridge-to-page contract, written down in host/bridge.py:
+//   { v: 1, connected: true, replay, source, sim: { seq, runId, run, joints[5], targets[5],
+//     force, limit, driven, object }, sup: null, gaps, bad }     or     { v: 1, connected: false }
+// sim holds the simulator's own values. sup is reserved for the supervisor's status (a later
+// task); while it is null the page shows mode, prediction and fail reason as missing and
+// derives none of them from sim.
+//
+// Scripted session (no ?live): one entry per second. Hand-written, not supervisor output.
+// Its flat frame shape is a placeholder, not a contract. Field names and values are spelled as
+// in common/messages.h (Run, FailReason, runId, pendingRunId) and supervisor/step.h (Mode).
+// null: no frame arrives in that second. { connected: false }: the connection closed. source
+// ("RecordedEmg" | "Fixture") and gesture (the classifier's class, 0..5 in the order of
+// GESTURES) are placeholders too; replay stays the replay flag.
 const SCRIPT = [
   /*  0 */ { mode: "RelaxSafe", run: "WaitingForForce", failReason: "None", runId: 6, pendingRunId: 7, connected: true, replay: false, source: "Fixture", gesture: 0 },
   /*  1 */ { mode: "Active",    run: "Running",         failReason: "None", runId: 7, pendingRunId: 0, connected: true, replay: false, source: "Fixture", gesture: 2 },
@@ -500,6 +515,21 @@ const SOURCES = {
 // The classifier's classes, in the order of GESTURES in ml/train.py.
 const GESTURES = ["rest", "hand open", "hand close", "pinch", "point", "wrist extension"];
 const WRIST = 5;
+const WRIST_CAPTION = "wrist extension: recognised, wrist not modelled";
+// Live feed, supervisor status not received (sup: null).
+const NO_MODE = { cls: "state-nodata", label: "MODE: NO DATA" };
+const NO_PREDICTION = "prediction: no data";
+const NO_REASON = "reason not received";
+// Live feed: where the feed stands, one text each (view.feed).
+const FEED_WORDS = {
+  none: "no frame yet",
+  open: "bridge reached · no frame yet",
+  lost: "bridge not reachable",
+  "no-telemetry": "bridge up · no telemetry connection",
+  ok: "simulator telemetry",
+};
+const JOINT_MAX = 900;      // joint units, the supervisor's 0..900
+const BONE_BEND = 0.6;      // a fully closed finger is drawn this much shorter
 const RUNS = {
   WaitingForForce: { cls: "run-waiting", label: "WAITING" },
   Running:         { cls: "run-running", label: "RUNNING" },
@@ -521,16 +551,25 @@ const el = (tag, text, cls) => {
   return e;
 };
 const query = new URLSearchParams(location.search);
+const LIVE_FEED = query.get("live") === "1" && !query.has("frame");
 
 // Static regions.
 $("mode-progress").textContent = TEXTS.recoveryProgress;
-$("force-value").textContent = TEXTS.forceValue;
-$("force-unit").textContent = TEXTS.forceUnit;
-for (const [name, value] of TEXTS.diagnostics) {
+const diagRow = ([name, value]) => {
   const row = el("div", undefined, "row");
   row.append(el("dt", name), el("dd", value, "num"));
-  $("diag-rows").append(row);
+  return row;
+};
+if (!LIVE_FEED) {   // sample values; on the live feed render() writes these three places
+  $("force-value").textContent = TEXTS.forceValue;
+  $("force-unit").textContent = TEXTS.forceUnit;
+  $("diag-rows").append(...TEXTS.diagnostics.map(diagRow));
 }
+// The five finger outlines in telemetry order, with the drawn (rest) position of each.
+const fingerBones = [0, 1, 2, 3, 4].map((i) => {
+  const rect = document.querySelector('#hand [data-finger="' + i + '"]');
+  return { rect, y: parseFloat(rect.getAttribute("y")), h: parseFloat(rect.getAttribute("height")) };
+});
 const faultButtons = TEXTS.faults.map((name) => {
   const b = el("button", name);
   b.type = "button";
@@ -546,7 +585,7 @@ const gestureChips = GESTURES.map((name) => {
 // Events. applyEvents() and noteRun() are the only ways into the model; renderEvents() is the
 // only code that writes #events and #incident-sentence. Rows are ordered by (runId, seq): a
 // trial divider sits before seq 1 of its run, a lost range at its first cursor.
-const model = { rows: [], firstRun: null, dirty: true };
+const model = { rows: [], firstRun: null, dirty: true, fed: false };
 const rowOrder = (x, y) => x.runId - y.runId || x.seq - y.seq || x.rank - y.rank;
 
 function addRow(row) {
@@ -563,6 +602,8 @@ function noteRun(runId) {
 }
 
 function applyEvents(batch, nowMs) {
+  model.fed = true;
+  model.dirty = true;
   if (batch.lost) {   // permanent: nothing removes a lost row, entries arriving later included
     addRow({ runId: batch.lost.first.runId, seq: batch.lost.first.seq, rank: 0, type: "lost", lost: batch.lost });
   }
@@ -621,6 +662,7 @@ const STEP_INCIDENTS = {
 // The newest incident in the model. A lost range newer than every known incident is stated as
 // lost; the older sentence is not carried over as if current.
 function incidentSentence() {
+  if (LIVE_FEED && !model.fed) return "No event data received";   // not the same as no incident
   for (let i = model.rows.length - 1; i >= 0; i--) {
     const r = model.rows[i];
     if (r.type === "lost") return "Events " + lostSpan(r.lost) + " lost; current incident not known";
@@ -674,15 +716,23 @@ const view = {
   connected: false,
   trial: null,           // run id of the newest run seen Running
   restartPending: null,  // { failedRunId } from the button press until the new run is Running
+  feed: "none",          // live feed only: a key of FEED_WORDS
 };
 let clock = () => performance.now();
 
 function applyFrame(frame, nowMs) {
   if (frame.connected === false) {   // keeps the last confirmed frame and its age
     view.connected = false;
+    view.feed = frame.feed || "no-telemetry";
     return;
   }
+  if (frame.v === 1) {   // bridge frame: run and run id are the simulator's; the rest waits for sup
+    frame = { connected: true, replay: frame.replay, source: frame.source, sim: frame.sim, sup: frame.sup,
+              gaps: frame.gaps, bad: frame.bad, run: frame.sim.run, runId: frame.sim.runId,
+              mode: null, failReason: null, gesture: null };
+  }
   view.connected = true;
+  view.feed = "ok";
   if (view.frame !== null && frame.mode !== view.frame.mode) view.modeChangedAt = nowMs;
   view.frame = frame;
   view.frameAt = nowMs;
@@ -704,33 +754,59 @@ function render(nowMs) {
   const source = sourceState(nowMs);
   const ageS = f ? Math.floor((nowMs - view.frameAt) / 1000) : 0;
   const pending = view.restartPending !== null;
-  const mode = f ? (MODES[f.mode] || { cls: "", label: String(f.mode) }) : { cls: "", label: "" };
+  const noSup = LIVE_FEED && (f === null || f.sup === null);
+  const mode = noSup ? NO_MODE : f ? (MODES[f.mode] || { cls: "", label: String(f.mode) }) : { cls: "", label: "" };
   const run = f ? (RUNS[f.run] || { cls: "", label: String(f.run) }) : { cls: "", label: "" };
   const failed = f !== null && f.run === "Failed";
-  const reason = failed ? (FAIL_WORDS[f.failReason] || String(f.failReason)) : "";
+  const reason = !failed ? "" : noSup ? NO_REASON : FAIL_WORDS[f.failReason] || String(f.failReason);
   const live = source === "live";
   const replay = f !== null && f.replay === true;
   // A prediction is current only while the source is live.
-  const lit = live && Number.isInteger(f.gesture) ? f.gesture : null;
+  const lit = live && !noSup && Number.isInteger(f.gesture) ? f.gesture : null;
   const cue = live && view.modeChangedAt !== null && nowMs - view.modeChangedAt < MODE_CUE_MS;
 
   $("frame").className = [mode.cls, "source-" + source, pending ? "run-waiting" : run.cls,
                           pending ? "restart-pending" : "", replay ? "replay" : "",
-                          lit === WRIST ? "wrist-lit" : "", cue ? "mode-cue" : ""].filter(Boolean).join(" ");
+                          lit === WRIST ? "wrist-lit" : "", cue ? "mode-cue" : "",
+                          noSup ? "no-prediction" : ""].filter(Boolean).join(" ");
 
   $("source-status").textContent =
     source === "stale" ? "STALE · " + ageS + " s" : source === "disconnected" ? "DISCONNECTED" :
     replay ? "TELEMETRY REPLAY" : SOURCES[f.source] || "LIVE · " + String(f.source);
   gestureChips.forEach((c, i) => c.classList.toggle("lit", i === lit));
   $("mode-badge").textContent = mode.label;
-  $("mode-last").textContent = f ? "Last confirmed: " + mode.label + ", " + ageS + " s ago" : "";
+  $("mode-last").textContent = f && !noSup ? "Last confirmed: " + mode.label + ", " + ageS + " s ago" : "";
+  $("gesture-caption").textContent = noSup ? NO_PREDICTION : WRIST_CAPTION;
   $("run-line").textContent =
     pending ? "WAITING: reset not yet confirmed" : failed ? "FAILED: " + reason : run.label;
   $("fail-reason").textContent = reason;
   $("trial").textContent = view.trial === null ? "" : "Trial " + view.trial;
-  $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending);
+  $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending && !noSup);
   for (const b of faultButtons) b.disabled = pending;
+  if (LIVE_FEED) renderSim(f ? f.sim : null, source, noSup);
   renderEvents();
+}
+
+// Live feed only, called by render() only: force, finger outlines and the diagnostics rows.
+let diagShown = "";
+function renderSim(sim, source, noSup) {
+  $("force-value").textContent = sim ? String(sim.force) : "no data";
+  $("force-unit").textContent = sim ? "of limit " + sim.limit + " · sensor units" : "";
+  if (sim && source === "live") {   // stale or disconnected: the outline stays as it was
+    fingerBones.forEach((bone, i) => {
+      const h = bone.h * (1 - BONE_BEND * Math.min(sim.joints[i], JOINT_MAX) / JOINT_MAX);
+      bone.rect.setAttribute("height", h);
+      bone.rect.setAttribute("y", bone.y + bone.h - h);   // the base stays where it is
+    });
+  }
+  const f = view.frame;
+  const rows = [["Feed", FEED_WORDS[view.feed] + (source === "stale" ? " · silent" : "")]];
+  if (noSup) rows.push(["Supervisor status", "not received"]);
+  if (f && f.gaps + f.bad > 0) rows.push(["telemetry lines missing", String(f.gaps + f.bad)]);
+  const key = JSON.stringify(rows);
+  if (key === diagShown) return;
+  diagShown = key;
+  $("diag-rows").replaceChildren(...rows.map(diagRow));
 }
 
 // Later target: the launcher's restart action through the existing control route (T5d).
@@ -768,6 +844,24 @@ if (query.has("frame")) {
   }
   now += (parseFloat(query.get("age")) || 0) * 1000;
   render(now);
+} else if (LIVE_FEED) {
+  // Live feed: frames from the bridge. The page's own clock makes a silent feed STALE; an
+  // EventSource error is a closed connection (the browser connects again by itself).
+  const take = (frame) => {
+    const now = clock();
+    applyFrame(frame, now);
+    render(now);
+  };
+  const stream = new EventSource("/stream");
+  stream.onopen = () => take({ connected: false, feed: "open" });
+  stream.onerror = () => take({ connected: false, feed: "lost" });
+  stream.onmessage = (message) => {
+    let frame = null;
+    try { frame = JSON.parse(message.data); } catch (error) { return; }
+    if (frame && frame.v === 1) take(frame);
+  };
+  render(clock());
+  setInterval(() => render(clock()), TICK_MS);
 } else {
   // Live: the script plays in real time; each entry repeats every tick, as a bridge would.
   let index = 0;
@@ -788,8 +882,9 @@ if (query.has("frame")) {
   setInterval(tick, TICK_MS);
 }
 
-// Probe: layout and status facts for tests/check_dashboard.py.
-if (query.get("probe") === "1") {
+// Probe: layout and status facts for tests/check_dashboard.py. Written into #probe once at
+// load; window.probeNow() gives them again later (the live feed changes after load).
+function probeNow() {
   const box = (e) => {
     const r = e.getBoundingClientRect();
     return { x: r.x, y: r.y, w: r.width, h: r.height };
@@ -825,7 +920,7 @@ if (query.get("probe") === "1") {
                     "hand-hatch", "force-value", "header-line", "gesture-caption"]) {
     status[id] = { text: $(id).textContent, rendered: rendered($(id)), box: box($(id)) };
   }
-  $("probe").textContent = JSON.stringify({
+  return {
     innerWidth: window.innerWidth,
     innerHeight: window.innerHeight,
     scrollWidth: document.documentElement.scrollWidth,
@@ -857,7 +952,17 @@ if (query.get("probe") === "1") {
     handOpacity: parseFloat(getComputedStyle($("hand")).opacity),
     handBox: box($("hand")),
     classes: $("frame").className.split(" ").filter(Boolean),
-  });
+    forceText: $("force-value").textContent,
+    forceUnit: $("force-unit").textContent,
+    modeBadge: { text: $("mode-badge").textContent, rendered: rendered($("mode-badge")) },
+    bones: fingerBones.map((bone) => parseFloat(bone.rect.getAttribute("height"))),
+    diagnostics: [...document.querySelectorAll("#diag-rows .row")].map((row) =>
+      [row.querySelector("dt").textContent, row.querySelector("dd").textContent]),
+  };
+}
+if (query.get("probe") === "1") {
+  window.probeNow = probeNow;
+  $("probe").textContent = JSON.stringify(probeNow());
 }
 </script>
 </body>

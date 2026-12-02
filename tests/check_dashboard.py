@@ -9,20 +9,28 @@ build/dashboard/state-<row>.png. Rows with event keys also check the event list 
 incident sentence (scripted event batches inside the page, EVENT_SCRIPT). Every row checks the
 header, the fixed chips, the source mode, the gesture chips, the replay watermark and the
 mode-change cue; one more run with reduced motion checks that the cue has no transition.
+The live row starts host/bridge.py on free ports, plays hand-sim's part on the telemetry port
+and reads the page (?live=1) through Chromium's DevTools port while the frames arrive: before
+any telemetry, rest pose, closed pose in a running trial, a failed run, sender closed.
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
 Not a pytest file on purpose: it needs a browser, so it is not part of the host tests.
 """
+import base64
 import glob
 import html
 import json
 import os
 import re
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -310,6 +318,282 @@ def row_problems(p, want):
     return bad
 
 
+# Live row.
+
+NO_MODE = "MODE: NO DATA"
+NO_PREDICTION = "prediction: no data"
+NO_TELEMETRY = "bridge up · no telemetry connection"
+REST_BONES = [150, 170, 220, 200, 140]      # drawn heights: thumb, index, middle, ring, little
+CLOSED = [900, 900, 900, 450, 0]            # joint units; the outline loses 0.6 * joint / 900
+
+
+class Cdp:
+    """Enough of the DevTools protocol over a WebSocket to call one method at a time."""
+
+    def __init__(self, url):
+        host, port, path = re.match(r"ws://([^:/]+):(\d+)(/.*)", url).groups()
+        self.sock = socket.create_connection((host, int(port)), timeout=20)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n").encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            self.buf += self._recv()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0] + b" ":
+            raise OSError("no WebSocket upgrade: " + head.decode("utf-8", "replace")[:80])
+        self.last_id = 0
+
+    def _recv(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise OSError("DevTools connection closed")
+        return chunk
+
+    def _take(self, n):
+        while len(self.buf) < n:
+            self.buf += self._recv()
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _send(self, text):
+        data = text.encode()
+        n = len(data)
+        size = (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack(">H", n) if n < 65536
+                else bytes([0x80 | 127]) + struct.pack(">Q", n))
+        mask = os.urandom(4)
+        self.sock.sendall(b"\x81" + size + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def _message(self):
+        data = b""
+        while True:
+            first, second = self._take(2)
+            n = second & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._take(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._take(8))[0]
+            payload = self._take(n)
+            opcode = first & 0x0F
+            if opcode == 8:
+                raise OSError("DevTools connection closed")
+            if opcode in (9, 10):
+                continue
+            data += payload
+            if first & 0x80:
+                return data.decode()
+
+    def call(self, method, **params):
+        self.last_id += 1
+        self._send(json.dumps({"id": self.last_id, "method": method, "params": params}))
+        while True:
+            reply = json.loads(self._message())
+            if reply.get("id") == self.last_id:
+                if "error" in reply:
+                    raise OSError(f"{method}: {reply['error']}")
+                return reply["result"]
+
+
+def telemetry_line(seq, **over):
+    """A line as hand-sim writes it (hand-sim/telemetry.h)."""
+    fields = {"v": 1, "seq": seq, "tNs": seq * 10_000_000, "runId": 0, "run": "Waiting", "gen": 0, "echo": 0,
+              "joints": [0] * 5, "targets": [0] * 5, "force": 0, "limit": 300, "driven": False, "object": 500,
+              "skipped": 0, "refused": 0}
+    fields.update(over)
+    return (json.dumps(fields, separators=(",", ":")) + "\n").encode()
+
+
+class Sender(threading.Thread):
+    """Plays hand-sim's part: the current pose every 20 ms, every second seq, until stop()."""
+
+    def __init__(self, port):
+        super().__init__(daemon=True)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.pose = {}
+        self.done = threading.Event()
+
+    def run(self):
+        seq = 1
+        while not self.done.wait(0.02):
+            self.sock.sendall(telemetry_line(seq, **self.pose))
+            seq += 2
+
+    def stop(self):
+        self.done.set()
+        self.join()
+        self.sock.close()
+
+
+def live_problems(chrome):
+    """Runs the live row. Returns (problems, text shown on a pass)."""
+    bad = []
+
+    def same(step, name, got, exp):
+        if got != exp:
+            bad.append(f"{step}: {name} {got!r}, expected {exp!r}")
+
+    bridge = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
+                               "--http-port", "0"], stdout=subprocess.PIPE, text=True)
+    browser = sender = None
+    try:
+        telemetry_port = int(bridge.stdout.readline().rsplit(":", 1)[1])
+        page_url = bridge.stdout.readline().split()[1]
+        with tempfile.TemporaryDirectory(prefix="dashboard-live-") as profile:
+            browser = subprocess.Popen(
+                [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
+                 f"--user-data-dir={profile}", f"--window-size={W},{H}", "--force-device-scale-factor=1",
+                 "--remote-debugging-port=0", page_url + "&probe=1"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                port_file = Path(profile) / "DevToolsActivePort"
+                until = time.monotonic() + 30
+                while not port_file.exists() or not port_file.read_text().strip():
+                    if time.monotonic() > until:
+                        return ["Chromium opened no DevTools port"], ""
+                    time.sleep(0.05)
+                port = int(port_file.read_text().split()[0])
+                cdp = None
+                while cdp is None:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=10) as reply:
+                        pages = [t for t in json.load(reply) if t.get("type") == "page"]
+                    if pages:
+                        cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
+                    elif time.monotonic() > until:
+                        return ["Chromium shows no page"], ""
+                    else:
+                        time.sleep(0.05)
+
+                def probe():
+                    value = cdp.call("Runtime.evaluate", returnByValue=True,
+                                     expression="JSON.stringify(window.probeNow ? window.probeNow() : null)")
+                    return json.loads(value["result"].get("value") or "null")
+
+                def wait(step, test):
+                    """The first probe that passes `test`, else the last one with a problem noted."""
+                    until = time.monotonic() + 10
+                    while True:
+                        p = probe()
+                        if p is not None and test(p):
+                            return p
+                        if time.monotonic() > until:
+                            bad.append(f"{step}: not reached; source bar "
+                                       f"{p['status']['source-status']['text']!r}, run line "
+                                       f"{p['status']['run-line']['text']!r}, diagnostics {p['diagnostics']!r}"
+                                       if p else f"{step}: no probe")
+                            return p
+                        time.sleep(0.05)
+
+                def shot(name):
+                    path = OUT_DIR / name
+                    if path.exists():
+                        path.unlink()
+                    path.write_bytes(base64.b64decode(cdp.call("Page.captureScreenshot", format="png")["data"]))
+                    if png_size(path) != (W, H):
+                        bad.append(f"screenshot {name} is {png_size(path)}")
+
+                def common(step, p, source):
+                    st = p["status"]
+                    same(step, "source bar", st["source-status"]["text"], source)
+                    same(step, "mode badge", p["modeBadge"], {"text": NO_MODE, "rendered": True})
+                    same(step, "last-confirmed text", st["mode-last"]["text"], "")
+                    same(step, "lit chips", [c["text"] for c in p["gestureChips"] if c["lit"]], [])
+                    same(step, "caption", (st["gesture-caption"]["text"], st["gesture-caption"]["rendered"]),
+                         (NO_PREDICTION, True))
+                    same(step, "restart disabled", p["restartDisabled"], True)
+                    same(step, "hand border colour", p["handBorderColour"], p["hairlineColour"])
+                    same(step, "incident", p["incident"], "No event data received")
+                    same(step, "supervisor row", ["Supervisor status", "not received"] in p["diagnostics"], True)
+                    same(step, "fixed chips", p["fixedChips"], FIXED_CHIPS)
+                    same(step, "force value px", p["forceValuePx"], 40)
+                    small = p["smallestText"]
+                    if small is None or small["px"] < 18:
+                        bad.append(f"{step}: smallest text {small}")
+                    if p["scrollWidth"] > W or p["scrollHeight"] > H or (p["innerWidth"], p["innerHeight"]) != (W, H):
+                        bad.append(f"{step}: page {p['innerWidth']}x{p['innerHeight']} scrolls "
+                                   f"{p['scrollWidth']}x{p['scrollHeight']}")
+                    hand = p["regions"]["region-hand"]
+                    for name in ("mode-badge", "run-line", "trial", "fail-reason", "restart", "gesture-caption",
+                                 "force-value"):
+                        if st[name]["rendered"] and not inside(st[name]["box"], hand):
+                            bad.append(f"{step}: {name} leaves the hand region")
+                        if st[name]["rendered"] and overlap(st[name]["box"], p["handBox"]):
+                            bad.append(f"{step}: {name} overlaps the hand")
+
+                feed_row = lambda p: dict(map(tuple, p["diagnostics"])).get("Feed")
+
+                step = "no telemetry"
+                p = wait(step, lambda p: feed_row(p) == NO_TELEMETRY)
+                if p is None:
+                    return bad, ""
+                common(step, p, "DISCONNECTED")
+                same(step, "force text", (p["forceText"], p["forceUnit"]), ("no data", ""))
+                same(step, "run line", p["status"]["run-line"]["text"], "")
+
+                step = "rest pose"
+                sender = Sender(telemetry_port)
+                sender.start()
+                p = wait(step, lambda p: p["status"]["source-status"]["text"] == RECORDED)
+                common(step, p, RECORDED)
+                same(step, "bones", p["bones"], REST_BONES)
+                same(step, "run line", p["status"]["run-line"]["text"], "WAITING")
+                same(step, "trial", p["status"]["trial"]["text"], "")
+                same(step, "force text", (p["forceText"], p["forceUnit"]), ("0", "of limit 300 · sensor units"))
+                same(step, "feed row", feed_row(p), "simulator telemetry")
+
+                step = "running"
+                sender.pose = dict(runId=4, run="Running", gen=9, echo=4, joints=CLOSED, targets=CLOSED,
+                                   force=120, limit=300, driven=True)
+                p = wait(step, lambda p: p["forceText"] == "120")
+                common(step, p, RECORDED)
+                same(step, "run line", p["status"]["run-line"]["text"], "RUNNING")
+                same(step, "trial", p["status"]["trial"]["text"], "Trial 4")
+                same(step, "force unit", p["forceUnit"], "of limit 300 · sensor units")
+                want_bones = [h * (1 - 0.6 * j / 900) for h, j in zip(REST_BONES, CLOSED)]
+                if any(abs(got - exp) > EPS for got, exp in zip(p["bones"], want_bones)):
+                    bad.append(f"{step}: bones {p['bones']!r}, expected {want_bones!r}")
+                same(step, "hand dimmed", p["handOpacity"] < 1, False)
+                same(step, "lines-missing row", [r for r in p["diagnostics"] if "missing" in r[0]], [])
+                running_bones = p["bones"]
+                shot("state-live.png")
+
+                step = "failed"
+                sender.pose = dict(sender.pose, run="Failed", force=310)
+                p = wait(step, lambda p: p["status"]["run-line"]["text"].startswith("FAILED"))
+                common(step, p, RECORDED)
+                same(step, "run line", p["status"]["run-line"]["text"], "FAILED: reason not received")
+                same(step, "fail reason", (p["status"]["fail-reason"]["text"], p["status"]["fail-reason"]["rendered"]),
+                     ("reason not received", True))
+                same(step, "restart shown", p["status"]["restart"]["rendered"], True)
+                shot("state-live-failed.png")
+
+                step = "sender closed"
+                sender.stop()
+                sender = None
+                p = wait(step, lambda p: p["status"]["source-status"]["text"] == "DISCONNECTED")
+                common(step, p, "DISCONNECTED")
+                same(step, "bones", p["bones"], running_bones)
+                same(step, "force text", p["forceText"], "310")
+                same(step, "trial", p["status"]["trial"]["text"], "Trial 4")
+                same(step, "feed row", feed_row(p), NO_TELEMETRY)
+                same(step, "hand dimmed", p["handOpacity"] < 1, True)
+                same(step, "source-disconnected class", "source-disconnected" in p["classes"], True)
+                shot("state-live-closed.png")
+            finally:
+                browser.kill()
+                browser.wait()
+    except (OSError, ValueError, IndexError, KeyError, TypeError) as error:
+        bad.append(f"{type(error).__name__}: {error}")
+    finally:
+        if sender is not None:
+            sender.done.set()
+        bridge.kill()
+        bridge.wait()
+    shown = (f"{RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
+             f"FAILED: reason not received | then DISCONNECTED, bones kept")
+    return bad, shown
+
+
 def main():
     chrome = find_chrome()
     if not chrome:
@@ -420,6 +704,9 @@ def main():
         got = (calm["badgeTransition"], calm["handRegionTransition"], "mode-cue" in calm["classes"])
         check("reduced motion", got == ("0s", "0s", True),
               f"badge transition {got[0]}, hand region {got[1]}, outline {'kept' if got[2] else 'missing'}")
+
+    live_bad, live_shown = live_problems(chrome)
+    check("row live bridge feed", not live_bad, live_shown if not live_bad else "; ".join(live_bad))
 
     print("dashboard  PASS" if failed == 0 else f"dashboard  FAIL ({failed} check(s))")
     return 0 if failed == 0 else 1
