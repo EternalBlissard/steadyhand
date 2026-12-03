@@ -11,7 +11,10 @@ header, the fixed chips, the source mode, the gesture chips, the replay watermar
 mode-change cue; one more run with reduced motion checks that the cue has no transition.
 The live row starts host/bridge.py on free ports, plays hand-sim's part on the telemetry port
 and reads the page (?live=1) through Chromium's DevTools port while the frames arrive: before
-any telemetry, rest pose, closed pose in a running trial, a failed run, sender closed.
+any telemetry, rest pose, closed pose in a running trial, a failed run, sender closed. Then it
+plays the launcher's part on the bridge's stdin (status and event lines of launcher -s): mode,
+fail reason and event list from the supervisor's data, a lost range, a late batch, and the
+status going stale while telemetry stays fresh.
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
@@ -425,6 +428,42 @@ class Sender(threading.Thread):
         self.sock.close()
 
 
+def launcher_line(prefix, **fields):
+    """A line as launcher -s writes it (launcher/status_lines.h)."""
+    return prefix + " " + json.dumps(fields, separators=(",", ":")) + "\n"
+
+
+class Launcher(threading.Thread):
+    """Plays the launcher's part on the bridge's stdin: the same status line every 200 ms until
+    stop(), and event lines when asked."""
+
+    def __init__(self, pipe, **status):
+        super().__init__(daemon=True)
+        self.pipe = pipe
+        self.lock = threading.Lock()
+        self.status = dict(v=1, ms=0, tickMs=10, source="RecordedEmg", **status)
+        self.done = threading.Event()
+
+    def write(self, text):
+        with self.lock:
+            self.pipe.write(text)
+            self.pipe.flush()
+
+    def events(self, rows, lost=None):
+        self.write(launcher_line("@events", v=1, ms=0, runId=self.status["runId"], run=self.status["run"],
+                                 more=False, lost=lost, next=[0, 0], e=rows))
+
+    def run(self):
+        while True:
+            self.write(launcher_line("@status", **self.status))
+            if self.done.wait(0.2):
+                return
+
+    def stop(self):
+        self.done.set()
+        self.join()
+
+
 def live_problems(chrome):
     """Runs the live row. Returns (problems, text shown on a pass)."""
     bad = []
@@ -434,8 +473,9 @@ def live_problems(chrome):
             bad.append(f"{step}: {name} {got!r}, expected {exp!r}")
 
     bridge = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
-                               "--http-port", "0"], stdout=subprocess.PIPE, text=True)
-    browser = sender = None
+                               "--http-port", "0", "--launcher-lines", "-"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True)
+    browser = sender = launcher = None
     try:
         telemetry_port = int(bridge.stdout.readline().rsplit(":", 1)[1])
         page_url = bridge.stdout.readline().split()[1]
@@ -562,7 +602,7 @@ def live_problems(chrome):
                 sender.sock.sendall(b"not a telemetry line\n")
                 p = wait(step, lambda p: p["status"]["run-line"]["text"].startswith("FAILED"))
                 same(step, "skipped row", ["snapshots skipped by the simulator", "7"] in p["diagnostics"], True)
-                same(step, "bad row", ["telemetry lines dropped as bad", "1"] in p["diagnostics"], True)
+                same(step, "bad row", ["lines dropped as bad", "1"] in p["diagnostics"], True)
                 common(step, p, RECORDED)
                 same(step, "run line", p["status"]["run-line"]["text"], "FAILED: reason not received")
                 same(step, "fail reason", (p["status"]["fail-reason"]["text"], p["status"]["fail-reason"]["rendered"]),
@@ -582,6 +622,78 @@ def live_problems(chrome):
                 same(step, "hand dimmed", p["handOpacity"] < 1, True)
                 same(step, "source-disconnected class", "source-disconnected" in p["classes"], True)
                 shot("state-live-closed.png")
+
+                # From here on the supervisor's data: status and event lines as launcher -s
+                # prints them, written to the bridge's stdin.
+                step = "supervisor"
+                sender = Sender(telemetry_port)
+                sender.pose = dict(runId=4, run="Failed", gen=9, echo=4, joints=CLOSED, targets=CLOSED,
+                                   force=310, limit=300, driven=True)
+                sender.start()
+                launcher = Launcher(bridge.stdin, runId=4, run="Failed", failReason="ForceStale", mode="HOLD_SAFE",
+                                    target=2, refused=0, held=0)
+                launcher.start()
+                # [runId, seq, tick, kind, code, a, b]: run started; EnteredHold, ACTIVE to HOLD_SAFE
+                launcher.events([[4, 1, 1000, 2, 0, 12, 0], [4, 2, 1010, 1, 0, 0, 1]])
+                first_at = time.monotonic()
+                time.sleep(0.9)
+                # The second batch arrives 800 ms later than its ticks say, whatever the sleep
+                # really took: TargetChanged, then the run fails (ForceStale); 4-9 lost before.
+                tick = 1000 + round(((time.monotonic() - first_at) * 1000 - 800) / 10)
+                launcher.events([[4, 10, tick, 1, 6, 1, 1], [4, 11, tick + 1, 3, 1, 0, 0]], lost=[4, 4, 4, 9])
+                p = wait(step, lambda p: p["modeBadge"]["text"] == "HOLD_SAFE" and
+                         any("late" in r["classes"] for r in p["events"]))
+                st = p["status"]
+                same(step, "source bar", st["source-status"]["text"], RECORDED)
+                same(step, "mode badge", p["modeBadge"], {"text": "HOLD_SAFE", "rendered": True})
+                same(step, "last-confirmed shown", st["mode-last"]["rendered"], False)
+                same(step, "run line", st["run-line"]["text"], "FAILED: " + REASON)
+                same(step, "fail reason", (st["fail-reason"]["text"], st["fail-reason"]["rendered"]), (REASON, True))
+                same(step, "restart disabled", p["restartDisabled"], False)
+                same(step, "trial", st["trial"]["text"], "Trial 4")
+                same(step, "lit chips", [c["text"] for c in p["gestureChips"] if c["lit"]], [])
+                same(step, "wrist-lit class", "wrist-lit" in p["classes"], False)
+                same(step, "caption", (st["gesture-caption"]["text"], st["gesture-caption"]["rendered"]),
+                     (NO_PREDICTION, True))
+                same(step, "supervisor row", [r for r in p["diagnostics"] if r[0].startswith("Supervisor")],
+                     [["Supervisor target", "hand close"]])
+                same(step, "count rows", [r for r in p["diagnostics"] if "refused" in r[0] or "held" in r[0]], [])
+                same(step, "incident", p["incident"], "Run failed: " + REASON)
+                same(step, "lost rows", [r["text"] for r in p["events"] if "lost" in r["classes"]], [LOST])
+                late_rows = [r["text"] for r in p["events"] if "late" in r["classes"]]
+                same(step, "late rows", late_rows,
+                     [f"{tick:,}".replace(",", " ") + "  Target changed" + LATE,
+                      f"{tick + 1:,}".replace(",", " ") + "  Run failed · " + REASON + LATE])
+                texts = [r["text"] for r in p["events"]]
+                order = ["Run started · force 12", "Entered hold · ACTIVE → HOLD_SAFE", LOST, "Target changed",
+                         "Run failed"]
+                at = [next((i for i, t in enumerate(texts) if part in t), None) for part in order]
+                if None in at or at != sorted(at):
+                    bad.append(f"{step}: row order {at} for {order!r} in {texts!r}")
+                same(step, "on-time rows unmarked", [t for t in texts[:2] if t.endswith("late")], [])
+                bad.extend(f"{step}: {problem}" for problem in event_problems(p, {}))
+                small = p["smallestText"]
+                if small is None or small["px"] < 18:
+                    bad.append(f"{step}: smallest text {small}")
+                shot("state-live-sup.png")
+
+                step = "supervisor status stale"
+                launcher.stop()         # no more status lines; telemetry goes on
+                launcher = None
+                p = wait(step, lambda p: "sup-stale" in p["classes"])
+                st = p["status"]
+                same(step, "source bar", st["source-status"]["text"], RECORDED)
+                same(step, "badge shown", p["modeBadge"]["rendered"], False)
+                same(step, "last confirmed", (st["mode-last"]["text"], st["mode-last"]["rendered"]),
+                     ("Last confirmed: HOLD_SAFE, 1 s ago", True))
+                same(step, "fail reason not current", st["fail-reason"]["text"].startswith("last confirmed 1 s ago: "),
+                     True)
+                same(step, "restart disabled", p["restartDisabled"], True)
+                same(step, "hand dimmed", p["handOpacity"] < 1, False)
+                same(step, "lost rows kept", [r["text"] for r in p["events"] if "lost" in r["classes"]], [LOST])
+                shot("state-live-sup-stale.png")
+                sender.stop()
+                sender = None
             finally:
                 browser.kill()
                 browser.wait()
@@ -590,10 +702,13 @@ def live_problems(chrome):
     finally:
         if sender is not None:
             sender.done.set()
+        if launcher is not None:
+            launcher.done.set()
         bridge.kill()
         bridge.wait()
     shown = (f"{RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
-             f"FAILED: reason not received | then DISCONNECTED, bones kept")
+             f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
+             f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | then status stale, last confirmed")
     return bad, shown
 
 

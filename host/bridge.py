@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Bridge: hand-sim's telemetry lines in, dashboard frames out.
+"""Bridge: hand-sim's telemetry lines and the launcher's status lines in, dashboard frames out.
 
     bridge.py [--telemetry-port 9200] [--http-port 8600] [--source RecordedEmg|Fixture]
+              [--launcher-lines -]
 
 Listens on 127.0.0.1 for the telemetry connection of hand-sim (hand-sim/telemetry.h), serves
 host/dashboard.html and pushes frames to it as server-sent events. Port 0 picks a free port.
@@ -14,6 +15,12 @@ Telemetry side. One connection at a time; a new one replaces the old. Nothing is
 to it. A line that is not a v1 object with the keys of telemetry.h, or whose "seq" is not above
 the last one of the same connection, is counted ("bad") and dropped.
 
+Launcher side, with --launcher-lines -: the stdout of `launcher -s` on the bridge's stdin, read
+by a thread that only reads. Lines starting "@status " or "@events " (launcher/status_lines.h)
+are taken; a line starting "@" that is not acceptable is counted ("bad") and dropped; every
+other line goes to the bridge's stderr unchanged. Nothing is ever written to the launcher. At
+the end of the input the last status stays and ages.
+
 HTTP side. GET / and /dashboard.html give the page, GET /stream the event stream. Nothing
 else is served and no request changes the bridge's state.
 
@@ -22,31 +29,62 @@ Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
     {"v":1,"connected":true,"replay":false,"source":"RecordedEmg",
      "sim":{"seq":N,"runId":N,"run":"WaitingForForce|Running|Failed","joints":[5],
             "targets":[5],"force":N,"limit":N,"driven":bool,"object":N|null},
-     "sup":null,"skipped":N,"bad":N}
+     "sup":null|{"runId":N,"run":"...","failReason":"None|ForceStale|...",
+                 "mode":"ACTIVE|HOLD_SAFE|RELAX_SAFE|RECOVERING","target":N,"refused":N,"held":N,
+                 "ageMs":N},
+     "skipped":N,"bad":N}
 
   sim    the simulator's own values from the newest line; "run" spelled as in
          common/messages.h
-  sup    the place for the supervisor's status. The bridge has none yet, so it is null. Mode,
-         prediction and fail reason are never derived from telemetry.
+  sup    the supervisor's status from the newest "@status" line, spelled as the launcher
+         spells it; null until the first one. ageMs: bridge clock since that line arrived.
+         Mode and fail reason are never derived from telemetry; there is no prediction.
+  source the launcher's, once it sent a status line; --source before that
   skipped  hand-sim's own count from the newest line: snapshots its force loop could not
            hand to its telemetry thread. Since that hand-sim started.
-  bad      lines the bridge dropped since the bridge started
+  bad      telemetry lines and "@" lines the bridge dropped since the bridge started
 
 No loss is inferred from jumps in "seq": hand-sim sends about every second sample, and the two
 periods drift against each other, so a jump says nothing by itself.
 
-A frame goes out at most once per 50 ms per page client, and only when a line came since that
-client's last frame: the newest line wins and nothing queues. With no new line the stream
+A frame goes out at most once per 50 ms per page client, and only when a telemetry or status
+line came since that client's last frame and the current telemetry connection has given a
+line: the newest line wins and nothing queues. With no new line the stream
 carries only the comment ": idle" once a second. When the telemetry connection ends, and to
 every new page client while there is none, the stream carries {"v":1,"connected":false}. A page
 client that connects while telemetry is connected gets its first frame with the next line.
 
+Events. A second kind of message, never held back for pacing and always in order:
+
+    event: events
+    data: {"events":[{"at":{"runId":N,"seq":N},"tick":N,"kind":"Step|RunStarted|RunFailed|
+           RestartRequested|Refused","code":...,"a":...,"b":...}],
+           "lost":{"first":{"runId":N,"seq":N},"last":{...}},"lateMs":N}
+
+  events  entries of "@events" lines with kinds and codes by name: a Step's code as in
+          supervisor/step.h ("None" for a mode change without an event) and its a, b as mode
+          names (Active, HoldSafe, RelaxSafe, Recovering); a RunFailed's code as FailReason; a
+          RestartRequested's code as Run; a Refused's code as the message type (kCommand, ...).
+          A number with no name stays a number.
+  lost    only when given: the supervisor's own lost range (kEventsLost), or the range of
+          entries this page client did not get from the bridge (see below). Never inferred
+          from a jump in seq.
+  lateMs  only when the batch arrived late. The bridge measures: delay = arrival on its
+          monotonic clock - tick * tickMs of the batch's oldest entry; the smallest delay
+          among the batches of the last 60 s is the baseline; lateMs = delay - baseline, given
+          when above 500 (PROVISIONAL). No lateness is measured before a status line gave tickMs.
+
+The bridge holds the newest 4096 items (entries and lost ranges). A new page client first gets
+all of them, with the lateness measured when each arrived. A client that fell behind what is
+held gets one batch whose "lost" is exactly the range it missed.
+
 Each page client is served by its own thread from the one newest line, so a client that does
-not read loses frames and delays neither the telemetry reader nor another client.
+not read loses frames and delays neither the readers nor another client.
 
 Standard library only.
 """
 import argparse
+import collections
 import json
 import select
 import socket
@@ -68,6 +106,27 @@ FRAME_MIN_S = 0.050      # at most one frame per this time and client
 IDLE_S = 1.0             # a comment goes out after this long without anything else
 CLIENT_SEND_TIMEOUT_S = 5.0
 LINE_LIMIT = 4096        # an unfinished line longer than this is dropped (kLineMax is 400)
+
+STATUS_KEYS = ("v", "ms", "tickMs", "source", "runId", "run", "failReason", "mode", "target", "refused", "held")
+STATUS_COUNTERS = ("ms", "tickMs", "runId", "target", "refused", "held")
+EVENTS_KEYS = ("v", "ms", "runId", "run", "more", "lost", "next", "e")
+RUNS = ("WaitingForForce", "Running", "Failed")                 # msg::Run
+FAIL_REASONS = ("None", "ForceStale", "ForceOrder", "ForceTimestamp", "ForceRange", "ForceMalformed")
+SUP_MODES = ("ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING")  # as the launcher prints them
+EVENT_KINDS = {1: "Step", 2: "RunStarted", 3: "RunFailed", 4: "RestartRequested", 5: "Refused"}
+STEP_EVENTS = ("EnteredHold", "EnteredRelax", "HoldTimeout", "RecoveryStarted", "RecoveryFailed",
+               "Recovered", "TargetChanged", "CommandRejected", "SessionReplaced")   # steadyhand::Event
+STEP_NO_EVENT = 0xFFFF
+STEP_MODES = ("Active", "HoldSafe", "RelaxSafe", "Recovering")  # steadyhand::Mode
+MESSAGE_TYPES = {0x5301: "kCommand", 0x5302: "kForce", 0x5303: "kAuthorize", 0x5304: "kRestart",
+                 0x5305: "kStatus", 0x5306: "kQuit", 0x5307: "kEvents"}
+EVENT_BATCH_MAX = 16     # kEventBatchMax
+
+EVENT_STORE = 4096           # items held for page clients
+EVENTS_PER_WAIT = 256        # items one page client is sent at a time
+LATE_BASE_WINDOW_MS = 60_000
+LATE_AFTER_MS = 500          # PROVISIONAL
+LAUNCHER_LINE_LIMIT = 65536  # a launcher line is read in pieces of at most this (kLineMax is 2048)
 
 DOWN = b'data: {"v":1,"connected":false}\n\n'
 IDLE = b": idle\n\n"
@@ -100,28 +159,122 @@ def parse_line(text, last_seq):
     return line
 
 
-def make_frame(line, source, bad):
+def parse_status(text):
+    """The JSON of an "@status" line as a dict, or None when it is not acceptable."""
+    try:
+        line = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(line, dict) or set(line) != set(STATUS_KEYS) or line["v"] != 1:
+        return None
+    if not all(is_count(line[key]) for key in STATUS_COUNTERS) or line["tickMs"] == 0:
+        return None
+    if (line["source"] not in SOURCES or line["run"] not in RUNS or line["failReason"] not in FAIL_REASONS or
+            line["mode"] not in SUP_MODES):
+        return None
+    return line
+
+
+def named(names, number):
+    """The name for `number`; a number without a name stays a number."""
+    if isinstance(names, dict):
+        return names.get(number, number)
+    return names[number] if number < len(names) else number
+
+
+def is_cursor(value, length=2):
+    return isinstance(value, list) and len(value) == length and all(is_count(v) for v in value)
+
+
+def parse_events(text):
+    """The JSON of an "@events" line as {"lost": None or a range, "events": [entries as the
+    page takes them]}, or None when it is not acceptable."""
+    try:
+        line = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(line, dict) or set(line) != set(EVENTS_KEYS) or line["v"] != 1:
+        return None
+    if not (is_count(line["ms"]) and is_count(line["runId"]) and line["run"] in RUNS and
+            isinstance(line["more"], bool) and is_cursor(line["next"])):
+        return None
+    lost = line["lost"]
+    if lost is not None and not is_cursor(lost, 4):
+        return None
+    rows = line["e"]
+    if not (isinstance(rows, list) and len(rows) <= EVENT_BATCH_MAX and all(is_cursor(r, 7) for r in rows)):
+        return None
+    events = []
+    for run_id, seq, tick, kind, code, a, b in rows:
+        if kind == 1:
+            code = "None" if code == STEP_NO_EVENT else named(STEP_EVENTS, code)
+            a, b = named(STEP_MODES, a), named(STEP_MODES, b)
+        elif kind == 3:
+            code = named(FAIL_REASONS, code)
+        elif kind == 4:
+            code = named(RUNS, code)
+        elif kind == 5:
+            code = named(MESSAGE_TYPES, code)
+        events.append({"at": {"runId": run_id, "seq": seq}, "tick": tick, "kind": named(EVENT_KINDS, kind),
+                       "code": code, "a": a, "b": b})
+    if lost is not None:
+        lost = {"first": {"runId": lost[0], "seq": lost[1]}, "last": {"runId": lost[2], "seq": lost[3]}}
+    return {"lost": lost, "events": events}
+
+
+def late_ms(history, now_ms, delay_ms):
+    """How late a batch is against the smallest delay of the last LATE_BASE_WINDOW_MS, this
+    batch included, or None when not above LATE_AFTER_MS. `history`: a deque of
+    (arrival ms, delay ms) that this call adds to and prunes."""
+    history.append((now_ms, delay_ms))
+    while history[0][0] < now_ms - LATE_BASE_WINDOW_MS:
+        history.popleft()
+    late = delay_ms - min(delay for _, delay in history)
+    return late if late > LATE_AFTER_MS else None
+
+
+def make_sup(status, age_ms):
+    return {"runId": status["runId"], "run": status["run"], "failReason": status["failReason"],
+            "mode": status["mode"], "target": status["target"], "refused": status["refused"],
+            "held": status["held"], "ageMs": age_ms}
+
+
+def item_span(item):
+    """First and last cursor an item of the event store stands for."""
+    if "lost" in item:
+        return item["lost"]["first"], item["lost"]["last"]
+    return item["e"]["at"], item["e"]["at"]
+
+
+def events_message(batches):
+    return b"".join(b"event: events\ndata: " + json.dumps(batch, separators=(",", ":")).encode() + b"\n\n"
+                    for batch in batches)
+
+
+def make_frame(line, source, bad, sup=None):
     return {
         "v": 1, "connected": True, "replay": False, "source": source,
         "sim": {"seq": line["seq"], "runId": line["runId"], "run": RUN_NAMES[line["run"]],
                 "joints": line["joints"], "targets": line["targets"], "force": line["force"],
                 "limit": line["limit"], "driven": line["driven"], "object": line["object"]},
-        "sup": None, "skipped": line["skipped"], "bad": bad,
+        "sup": sup, "skipped": line["skipped"], "bad": bad,
     }
 
 
 class Client:
     """What one page client has been sent so far."""
 
-    def __init__(self, version, drops):
+    def __init__(self, version, drops, pos):
         self.version = version
         self.drops = drops
         self.next_ok = 0.0
+        self.pos = pos          # items of the event store sent or missed so far
+        self.missed = None      # [first cursor, last cursor] of items dropped before it got them
 
 
 class Feed:
-    """The newest accepted line and the counters, shared by the telemetry reader and the
-    page clients. Everything is guarded by `changed`."""
+    """The newest accepted lines, the event store and the counters, shared by the telemetry
+    reader, the launcher-line reader and the page clients. Everything is guarded by `changed`."""
 
     def __init__(self, source):
         self.changed = threading.Condition()
@@ -129,17 +282,24 @@ class Feed:
         self.connected = False
         self.drops = 0          # telemetry connections that ended
         self.line = None
-        self.version = 0        # accepted lines so far
-        self.fresh_from = 0     # `version` when the current connection opened
+        self.version = 0        # accepted telemetry and status lines so far
+        self.fresh = False      # the current telemetry connection has given a line
         self.last_seq = None
         self.bad = 0
+        self.status = None      # newest "@status" line
+        self.status_at = 0.0    # its arrival, bridge clock, seconds
+        self.tick_ms = None
+        self.store = collections.deque()   # {"lost": range} or {"e": entry, "lateMs": N or None}
+        self.total = 0          # items ever stored; the oldest held has index total - len(store)
+        self.delays = collections.deque()
+        self.clients = set()
 
     def opened(self):
         """A telemetry connection opened (or replaced the one before)."""
         with self.changed:
             self.connected = True
             self.last_seq = None    # seq rises within one connection; a new hand-sim starts again
-            self.fresh_from = self.version
+            self.fresh = False
             self.changed.notify_all()
 
     def closed(self):
@@ -161,17 +321,89 @@ class Feed:
                 return False
             self.last_seq = line["seq"]
             self.line = line
+            self.fresh = True
             self.version += 1
             self.changed.notify_all()
             return True
 
-    def frame(self):
+    def take_launcher(self, text, clock=time.monotonic):
+        """One complete line of the launcher that starts with "@". True when it was accepted."""
+        now = clock()
         with self.changed:
-            return None if self.line is None else make_frame(self.line, self.source, self.bad)
+            if text.startswith("@status "):
+                status = parse_status(text[8:])
+                if status is not None:
+                    self.status, self.status_at = status, now
+                    self.tick_ms = status["tickMs"]
+                    self.source = status["source"]
+                    self.version += 1
+                    self.changed.notify_all()
+                    return True
+            elif text.startswith("@events "):
+                batch = parse_events(text[8:])
+                if batch is not None:
+                    self._store(batch, now * 1000.0)
+                    self.changed.notify_all()
+                    return True
+            self.bad += 1
+            return False
+
+    def _store(self, batch, now_ms):
+        late = None
+        if batch["events"] and self.tick_ms is not None:
+            late = late_ms(self.delays, now_ms, now_ms - batch["events"][0]["tick"] * self.tick_ms)
+            late = None if late is None else round(late)
+        items = [{"lost": batch["lost"]}] if batch["lost"] is not None else []
+        items += [{"e": entry, "lateMs": late} for entry in batch["events"]]
+        for item in items:
+            if len(self.store) == EVENT_STORE:
+                index = self.total - len(self.store)
+                first, last = item_span(self.store.popleft())
+                for client in self.clients:     # whoever had not got it has now missed it
+                    if client.pos <= index:
+                        client.missed = [first, last] if client.missed is None else [client.missed[0], last]
+                        client.pos = index + 1
+            self.store.append(item)
+            self.total += 1
+
+    def _sup(self, now):
+        return None if self.status is None else make_sup(self.status, max(0, round((now - self.status_at) * 1000)))
+
+    def frame(self, clock=time.monotonic):
+        with self.changed:
+            return None if self.line is None else make_frame(self.line, self.source, self.bad, self._sup(clock()))
 
     def client(self):
+        """A new page client. It is owed everything the event store holds."""
         with self.changed:
-            return Client(self.version, self.drops if self.connected else self.drops - 1)
+            client = Client(self.version, self.drops if self.connected else self.drops - 1,
+                            self.total - len(self.store))
+            self.clients.add(client)
+            return client
+
+    def gone(self, client):
+        with self.changed:
+            self.clients.discard(client)
+
+    def _events_for(self, client):
+        """The batches `client` is owed now, at most EVENTS_PER_WAIT items; moves its position."""
+        batches = []
+        if client.missed is not None:
+            batches.append({"lost": {"first": client.missed[0], "last": client.missed[1]}, "events": []})
+            client.missed = None
+        offset = client.pos - (self.total - len(self.store))
+        count = min(len(self.store) - offset, EVENTS_PER_WAIT)
+        for i in range(offset, offset + count):
+            item = self.store[i]
+            if "lost" in item:
+                batches.append({"lost": item["lost"], "events": []})
+                continue
+            late = item["lateMs"]
+            if not batches or batches[-1].get("lateMs") != late:
+                batches.append({"events": []} if late is None else {"lateMs": late, "events": []})
+            batches[-1]["events"].append(item["e"])
+        client.pos += count
+        return batches
 
     def wait(self, client, clock=time.monotonic):
         """Blocks until `client` is owed something and returns the bytes for its stream."""
@@ -182,12 +414,14 @@ class Feed:
                 if client.drops != self.drops:
                     client.drops = self.drops
                     return DOWN
+                if client.missed is not None or client.pos < self.total:
+                    return events_message(self._events_for(client))
                 until = idle_at
-                if self.connected and self.version > max(client.version, self.fresh_from):
+                if self.connected and self.fresh and self.version > client.version:
                     if now >= client.next_ok:
                         client.version = self.version
                         client.next_ok = now + FRAME_MIN_S
-                        frame = make_frame(self.line, self.source, self.bad)
+                        frame = make_frame(self.line, self.source, self.bad, self._sup(now))
                         return b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
                     until = min(until, client.next_ok)
                 if now >= idle_at:
@@ -224,6 +458,17 @@ def telemetry_loop(server, feed):
         if len(pending) > LINE_LIMIT:
             pending = b""
             feed.reject()
+
+
+def launcher_loop(stream, feed, other):
+    """Reads the launcher's stdout to its end. Never writes to it. Lines that do not start
+    with "@" go to `other` as they are."""
+    for raw in iter(lambda: stream.readline(LAUNCHER_LINE_LIMIT), b""):
+        if raw.startswith(b"@"):
+            feed.take_launcher(raw.decode("utf-8", "replace").rstrip("\r\n"))
+        else:
+            other.write(raw)
+            other.flush()
 
 
 def make_handler(feed):
@@ -267,6 +512,8 @@ def make_handler(feed):
                     self.wfile.flush()
             except OSError:
                 pass    # the client went away or stopped reading
+            finally:
+                feed.gone(client)
 
         def log_message(self, *args):
             pass
@@ -280,11 +527,13 @@ class HttpServer(ThreadingHTTPServer):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="hand-sim telemetry to the dashboard page")
+    parser = argparse.ArgumentParser(description="hand-sim telemetry and launcher status lines to the dashboard page")
     parser.add_argument("--telemetry-port", type=int, default=9200)
     parser.add_argument("--http-port", type=int, default=8600)
     parser.add_argument("--source", choices=SOURCES, default="RecordedEmg",
                         help="what feeds the pipeline in the guest; shown in the page's source bar")
+    parser.add_argument("--launcher-lines", choices=("-",), default=None,
+                        help="'-': read the stdout of `launcher -s` from stdin")
     args = parser.parse_args(argv)
 
     telemetry = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -301,6 +550,9 @@ def main(argv=None):
     print(f"telemetry 127.0.0.1:{telemetry.getsockname()[1]}")
     print(f"page http://127.0.0.1:{http.server_address[1]}/?live=1", flush=True)
     threading.Thread(target=telemetry_loop, args=(telemetry, feed), daemon=True).start()
+    if args.launcher_lines == "-":
+        threading.Thread(target=launcher_loop, args=(sys.stdin.buffer, feed, sys.stderr.buffer),
+                         daemon=True).start()
     try:
         http.serve_forever()
     except KeyboardInterrupt:

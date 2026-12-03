@@ -272,7 +272,8 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 /* States (DD-1, DD-7). Classes on #frame, written only by render():
    state-<mode> for the badge, source-<live|stale|disconnected>, run-<waiting|running|failed>,
    restart-pending, replay, wrist-lit, mode-cue; on the live feed also state-nodata (no
-   supervisor status received) and no-prediction. */
+   supervisor status received), no-prediction and sup-stale (the supervisor's status is older
+   than the stale limit while the simulator's telemetry may be fresh). */
 #frame.state-active     { --mode-c: var(--mode-active); }
 #frame.state-hold-safe  { --mode-c: var(--mode-hold-safe); }
 #frame.state-relax-safe { --mode-c: var(--mode-relax-safe); }
@@ -322,8 +323,8 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   color: var(--text);
   background: repeating-linear-gradient(135deg, var(--hairline) 0 8px, transparent 8px 16px);
 }
-.source-stale #mode-badge, .source-disconnected #mode-badge { display: none; }
-.source-stale #mode-last, .source-disconnected #mode-last { display: block; }
+.source-stale #mode-badge, .source-disconnected #mode-badge, .sup-stale #mode-badge { display: none; }
+.source-stale #mode-last, .source-disconnected #mode-last, .sup-stale #mode-last { display: block; }
 .source-stale #hand, .source-disconnected #hand { opacity: 0.35; }
 .source-stale #hand-hatch {
   display: block;
@@ -431,11 +432,16 @@ const TEXTS = {
 // Live feed (?live=1, page served by host/bridge.py): frames arrive on /stream as server-sent
 // events. Their shape is v1 of the bridge-to-page contract, written down in host/bridge.py:
 //   { v: 1, connected: true, replay, source, sim: { seq, runId, run, joints[5], targets[5],
-//     force, limit, driven, object }, sup: null, skipped, bad }  or     { v: 1, connected: false }
+//     force, limit, driven, object }, sup: null | { runId, run, failReason, mode, target, refused,
+//     held, ageMs }, skipped, bad }                          or     { v: 1, connected: false }
 // sim holds the simulator's own values; skipped is its own count of snapshots it could not send,
-// bad the bridge's count of lines it dropped. sup is reserved for the supervisor's status (a later
-// task); while it is null the page shows mode, prediction and fail reason as missing and
-// derives none of them from sim.
+// bad the bridge's count of lines it dropped. sup is the supervisor's status as the launcher
+// printed it (mode as "ACTIVE", "HOLD_SAFE", ...), ageMs its age at the bridge. While sup is null
+// the page shows mode and fail reason as missing and derives neither from sim. With sup, mode,
+// fail reason, run and run id are the supervisor's. There is no prediction on the live feed:
+// the chips stay unlit and the supervisor's target is a diagnostics row.
+// Event batches arrive on the same stream as "events" messages, in the shape described at
+// EVENT_SCRIPT with kinds and codes by name; lost ranges and lateMs are the bridge's.
 //
 // Scripted session (no ?live): one entry per second. Hand-written, not supervisor output.
 // Its flat frame shape is a placeholder, not a contract. Field names and values are spelled as
@@ -462,7 +468,7 @@ const SCRIPT_STEP_MS = 1000;
 
 // Scripted event batches, indexed like SCRIPT: the batches that arrive in that second, or null.
 // Hand-written, not supervisor output; ticks, pids and the lateness are invented sample data.
-// The batch shape is a placeholder, not a contract, spelled as EventsReply in common/messages.h:
+// The batch shape is the one the bridge sends on the live feed, spelled as EventsReply in common/messages.h:
 // events[] of { at: { runId, seq }, tick, kind, code, a, b }, optional lost: { first, last }
 // (cursors, both inclusive), optional lateMs (how late the batch arrived; the page shows the
 // number it is given). Kinds and codes by name: EventKind, steadyhand::Event (supervisor/step.h),
@@ -517,6 +523,7 @@ const SOURCES = {
 const GESTURES = ["rest", "hand open", "hand close", "pinch", "point", "wrist extension"];
 const WRIST = 5;
 const WRIST_CAPTION = "wrist extension: recognised, wrist not modelled";
+const SUP_MODES = Object.fromEntries(Object.entries(MODES).map(([key, m]) => [m.label, key]));
 // Live feed, supervisor status not received (sup: null).
 const NO_MODE = { cls: "state-nodata", label: "MODE: NO DATA" };
 const NO_PREDICTION = "prediction: no data";
@@ -555,13 +562,14 @@ const query = new URLSearchParams(location.search);
 const LIVE_FEED = query.get("live") === "1" && !query.has("frame");
 
 // Static regions.
-$("mode-progress").textContent = TEXTS.recoveryProgress;
 const diagRow = ([name, value]) => {
   const row = el("div", undefined, "row");
   row.append(el("dt", name), el("dd", value, "num"));
   return row;
 };
-if (!LIVE_FEED) {   // sample values; on the live feed render() writes these three places
+if (!LIVE_FEED) {   // sample values; on the live feed render() writes the last three places and
+                    // the recovery progress stays empty (the status line carries no streak)
+  $("mode-progress").textContent = TEXTS.recoveryProgress;
   $("force-value").textContent = TEXTS.forceValue;
   $("force-unit").textContent = TEXTS.forceUnit;
   $("diag-rows").append(...TEXTS.diagnostics.map(diagRow));
@@ -727,10 +735,15 @@ function applyFrame(frame, nowMs) {
     view.feed = frame.feed || "no-telemetry";
     return;
   }
-  if (frame.v === 1) {   // bridge frame: run and run id are the simulator's; the rest waits for sup
-    frame = { connected: true, replay: frame.replay, source: frame.source, sim: frame.sim, sup: frame.sup,
-              skipped: frame.skipped, bad: frame.bad, run: frame.sim.run, runId: frame.sim.runId,
-              mode: null, failReason: null, gesture: null };
+  if (frame.v === 1) {
+    // Bridge frame. Without sup, run and run id are the simulator's and mode and fail reason are
+    // missing; with sup all four are the supervisor's. No prediction either way.
+    const sup = frame.sup || null;
+    frame = { connected: true, replay: frame.replay, source: frame.source, sim: frame.sim, sup,
+              skipped: frame.skipped, bad: frame.bad,
+              run: sup ? sup.run : frame.sim.run, runId: sup ? sup.runId : frame.sim.runId,
+              mode: sup ? SUP_MODES[sup.mode] || sup.mode : null,
+              failReason: sup ? sup.failReason : null, gesture: null };
   }
   view.connected = true;
   view.feed = "ok";
@@ -756,33 +769,40 @@ function render(nowMs) {
   const ageS = f ? Math.floor((nowMs - view.frameAt) / 1000) : 0;
   const pending = view.restartPending !== null;
   const noSup = LIVE_FEED && (f === null || f.sup === null);
+  // The supervisor's status has its own age: what the bridge measured plus the frame's age here.
+  const supAgeMs = LIVE_FEED && !noSup ? f.sup.ageMs + (nowMs - view.frameAt) : null;
+  const supStale = supAgeMs !== null && supAgeMs > STALE_AFTER_MS;
+  const confirmedS = supAgeMs !== null ? Math.floor(supAgeMs / 1000) : ageS;
   const mode = noSup ? NO_MODE : f ? (MODES[f.mode] || { cls: "", label: String(f.mode) }) : { cls: "", label: "" };
   const run = f ? (RUNS[f.run] || { cls: "", label: String(f.run) }) : { cls: "", label: "" };
   const failed = f !== null && f.run === "Failed";
-  const reason = !failed ? "" : noSup ? NO_REASON : FAIL_WORDS[f.failReason] || String(f.failReason);
+  const failWords = !failed || noSup ? "" : FAIL_WORDS[f.failReason] || String(f.failReason);
+  // A reason from a status that is stale while telemetry is fresh is not shown as current.
+  const reason = !failed ? "" : noSup ? NO_REASON :
+    supStale && source === "live" ? "last confirmed " + confirmedS + " s ago: " + failWords : failWords;
   const live = source === "live";
   const replay = f !== null && f.replay === true;
   // A prediction is current only while the source is live.
   const lit = live && !noSup && Number.isInteger(f.gesture) ? f.gesture : null;
-  const cue = live && view.modeChangedAt !== null && nowMs - view.modeChangedAt < MODE_CUE_MS;
+  const cue = live && !supStale && view.modeChangedAt !== null && nowMs - view.modeChangedAt < MODE_CUE_MS;
 
   $("frame").className = [mode.cls, "source-" + source, pending ? "run-waiting" : run.cls,
                           pending ? "restart-pending" : "", replay ? "replay" : "",
                           lit === WRIST ? "wrist-lit" : "", cue ? "mode-cue" : "",
-                          noSup ? "no-prediction" : ""].filter(Boolean).join(" ");
+                          LIVE_FEED ? "no-prediction" : "", supStale ? "sup-stale" : ""].filter(Boolean).join(" ");
 
   $("source-status").textContent =
     source === "stale" ? "STALE · " + ageS + " s" : source === "disconnected" ? "DISCONNECTED" :
     replay ? "TELEMETRY REPLAY" : SOURCES[f.source] || "LIVE · " + String(f.source);
   gestureChips.forEach((c, i) => c.classList.toggle("lit", i === lit));
   $("mode-badge").textContent = mode.label;
-  $("mode-last").textContent = f && !noSup ? "Last confirmed: " + mode.label + ", " + ageS + " s ago" : "";
-  $("gesture-caption").textContent = noSup ? NO_PREDICTION : WRIST_CAPTION;
+  $("mode-last").textContent = f && !noSup ? "Last confirmed: " + mode.label + ", " + confirmedS + " s ago" : "";
+  $("gesture-caption").textContent = LIVE_FEED ? NO_PREDICTION : WRIST_CAPTION;
   $("run-line").textContent =
     pending ? "WAITING: reset not yet confirmed" : failed ? "FAILED: " + reason : run.label;
   $("fail-reason").textContent = reason;
   $("trial").textContent = view.trial === null ? "" : "Trial " + view.trial;
-  $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending && !noSup);
+  $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending && !noSup && !supStale);
   for (const b of faultButtons) b.disabled = pending;
   if (LIVE_FEED) renderSim(f ? f.sim : null, source, noSup);
   renderEvents();
@@ -803,15 +823,24 @@ function renderSim(sim, source, noSup) {
   const f = view.frame;
   const rows = [["Feed", FEED_WORDS[view.feed] + (source === "stale" ? " · silent" : "")]];
   if (noSup) rows.push(["Supervisor status", "not received"]);
+  if (f && f.sup) {
+    const target = Number.isInteger(f.sup.target) && f.sup.target >= 0 && f.sup.target < WRIST
+      ? GESTURES[f.sup.target] : String(f.sup.target);
+    rows.push(["Supervisor target", target]);
+    if (f.sup.refused > 0) rows.push(["refused by the supervisor", String(f.sup.refused)]);
+    if (f.sup.held > 0) rows.push(["event reads held back", String(f.sup.held)]);
+  }
   if (f && f.skipped > 0) rows.push(["snapshots skipped by the simulator", String(f.skipped)]);
-  if (f && f.bad > 0) rows.push(["telemetry lines dropped as bad", String(f.bad)]);
+  if (f && f.bad > 0) rows.push(["lines dropped as bad", String(f.bad)]);
   const key = JSON.stringify(rows);
   if (key === diagShown) return;
   diagShown = key;
   $("diag-rows").replaceChildren(...rows.map(diagRow));
 }
 
-// Later target: the launcher's restart action through the existing control route (T5d).
+// Later target: the launcher's restart action through the existing control route (T5d). Until
+// then a press on the live feed sends nothing: the page waits for a run the owner must start by
+// hand (SIGUSR1 to the launcher).
 function sendControl(action) {}
 
 function requestRestart() {
@@ -862,6 +891,14 @@ if (query.has("frame")) {
     try { frame = JSON.parse(message.data); } catch (error) { return; }
     if (frame && frame.v === 1) take(frame);
   };
+  stream.addEventListener("events", (message) => {
+    let batch = null;
+    try { batch = JSON.parse(message.data); } catch (error) { return; }
+    if (!batch || typeof batch !== "object") return;
+    const now = clock();
+    applyEvents(batch, now);
+    render(now);
+  });
   render(clock());
   setInterval(() => render(clock()), TICK_MS);
 } else {

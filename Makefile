@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -82,6 +82,14 @@ build/launcher_test: tests/launcher_test.cpp launcher/lifecycle.cpp launcher/lif
 launcher: build/launcher_test               ## host tests for the launcher's policy
 	./build/launcher_test
 
+build/status_lines_test: tests/status_lines_test.cpp launcher/status_lines.cpp launcher/status_lines.h \
+                         common/messages.h common/params.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -pthread -o $@ tests/status_lines_test.cpp launcher/status_lines.cpp
+
+status-lines: build/status_lines_test       ## host tests for the launcher's status and event lines
+	./build/status_lines_test
+
 # The classifier's model. `make model` needs the arrays of a training run
 # (modal run ml/modal_train.py::export, asked every time); the header is committed.
 MODEL_WEIGHTS ?= build/ml/model_p18.npz
@@ -146,9 +154,10 @@ build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/windo
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ classifier/main.cpp classifier/window.cpp
 
-build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.h common/messages.h
+build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/status_lines.cpp \
+                    launcher/status_lines.h common/messages.h common/params.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp
 
 build/qnx/emg_reader: common/emg_stream.h
 
@@ -169,7 +178,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring plant telemetry emg-replay classifier launcher model-parity   ## everything that runs without QNX
+test-host: proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.
