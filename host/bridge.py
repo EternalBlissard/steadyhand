@@ -22,15 +22,18 @@ Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
     {"v":1,"connected":true,"replay":false,"source":"RecordedEmg",
      "sim":{"seq":N,"runId":N,"run":"WaitingForForce|Running|Failed","joints":[5],
             "targets":[5],"force":N,"limit":N,"driven":bool,"object":N|null},
-     "sup":null,"gaps":N,"bad":N}
+     "sup":null,"skipped":N,"bad":N}
 
   sim    the simulator's own values from the newest line; "run" spelled as in
          common/messages.h
   sup    the place for the supervisor's status. The bridge has none yet, so it is null. Mode,
          prediction and fail reason are never derived from telemetry.
-  gaps   lines missing beyond the alternate "seq" that hand-sim leaves out by design (a jump
-         of more than 2), counted since the bridge started
-  bad    lines dropped since the bridge started
+  skipped  hand-sim's own count from the newest line: snapshots its force loop could not
+           hand to its telemetry thread. Since that hand-sim started.
+  bad      lines the bridge dropped since the bridge started
+
+No loss is inferred from jumps in "seq": hand-sim sends about every second sample, and the two
+periods drift against each other, so a jump says nothing by itself.
 
 A frame goes out at most once per 50 ms per page client, and only when a line came since that
 client's last frame: the newest line wins and nothing queues. With no new line the stream
@@ -97,20 +100,13 @@ def parse_line(text, last_seq):
     return line
 
 
-def missing_lines(last_seq, seq):
-    """Lines not seen between two accepted ones, beyond the alternate seq left out by design."""
-    if last_seq is None or seq - last_seq <= 2:
-        return 0
-    return (seq - last_seq - 1) // 2
-
-
-def make_frame(line, source, gaps, bad):
+def make_frame(line, source, bad):
     return {
         "v": 1, "connected": True, "replay": False, "source": source,
         "sim": {"seq": line["seq"], "runId": line["runId"], "run": RUN_NAMES[line["run"]],
                 "joints": line["joints"], "targets": line["targets"], "force": line["force"],
                 "limit": line["limit"], "driven": line["driven"], "object": line["object"]},
-        "sup": None, "gaps": gaps, "bad": bad,
+        "sup": None, "skipped": line["skipped"], "bad": bad,
     }
 
 
@@ -136,7 +132,6 @@ class Feed:
         self.version = 0        # accepted lines so far
         self.fresh_from = 0     # `version` when the current connection opened
         self.last_seq = None
-        self.gaps = 0
         self.bad = 0
 
     def opened(self):
@@ -164,7 +159,6 @@ class Feed:
             if line is None:
                 self.bad += 1
                 return False
-            self.gaps += missing_lines(self.last_seq, line["seq"])
             self.last_seq = line["seq"]
             self.line = line
             self.version += 1
@@ -173,7 +167,7 @@ class Feed:
 
     def frame(self):
         with self.changed:
-            return None if self.line is None else make_frame(self.line, self.source, self.gaps, self.bad)
+            return None if self.line is None else make_frame(self.line, self.source, self.bad)
 
     def client(self):
         with self.changed:
@@ -193,7 +187,7 @@ class Feed:
                     if now >= client.next_ok:
                         client.version = self.version
                         client.next_ok = now + FRAME_MIN_S
-                        frame = make_frame(self.line, self.source, self.gaps, self.bad)
+                        frame = make_frame(self.line, self.source, self.bad)
                         return b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
                     until = min(until, client.next_ok)
                 if now >= idle_at:

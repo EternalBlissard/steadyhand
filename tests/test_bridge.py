@@ -31,16 +31,16 @@ def line(seq, **over):
 
 def test_good_line_becomes_a_frame_with_run_respelled():
     parsed = bridge.parse_line(line(7, run="Waiting", runId=0, joints=[1, 2, 3, 4, 5], force=42,
-                                    driven=True, object=None), None)
+                                    driven=True, object=None, skipped=2), None)
     assert parsed is not None
-    frame = bridge.make_frame(parsed, "RecordedEmg", 2, 1)
+    frame = bridge.make_frame(parsed, "RecordedEmg", 1)
     assert frame == {
         "v": 1, "connected": True, "replay": False, "source": "RecordedEmg",
         "sim": {"seq": 7, "runId": 0, "run": "WaitingForForce", "joints": [1, 2, 3, 4, 5],
                 "targets": [0, 0, 0, 0, 0], "force": 42, "limit": 300, "driven": True, "object": None},
-        "sup": None, "gaps": 2, "bad": 1,
+        "sup": None, "skipped": 2, "bad": 1,
     }
-    assert bridge.make_frame(bridge.parse_line(line(8, run="Failed"), 7), "Fixture", 0, 0)["sim"]["run"] == "Failed"
+    assert bridge.make_frame(bridge.parse_line(line(8, run="Failed"), 7), "Fixture", 0)["sim"]["run"] == "Failed"
 
 
 @pytest.mark.parametrize("text", [
@@ -72,15 +72,14 @@ def test_repeated_or_lower_seq_is_dropped():
     assert feed.frame()["bad"] == 2
 
 
-def test_alternate_seq_is_no_gap_and_a_larger_jump_is():
+def test_a_jump_in_seq_is_not_counted_as_loss_and_skipped_is_hand_sims_own():
     feed = bridge.Feed("RecordedEmg")
-    for seq in (1, 3, 5):
+    for seq in (1, 3, 5, 11, 12):
         assert feed.take(line(seq))
-    assert feed.gaps == 0
-    assert feed.take(line(11))      # 7 and 9 never came
-    assert feed.gaps == 2
-    assert feed.take(line(12))
-    assert feed.gaps == 2
+    assert feed.frame()["skipped"] == 0 and feed.frame()["bad"] == 0
+    assert "gaps" not in feed.frame()
+    assert feed.take(line(14, skipped=3))
+    assert feed.frame()["skipped"] == 3
 
 
 def test_seq_starts_again_with_a_new_connection():
@@ -90,7 +89,7 @@ def test_seq_starts_again_with_a_new_connection():
     feed.closed()
     feed.opened()
     assert feed.take(line(1))
-    assert (feed.bad, feed.gaps) == (0, 0)
+    assert feed.bad == 0
 
 
 # The bridge as a process.
@@ -254,7 +253,7 @@ def test_sender_close_then_a_second_sender(running):
     assert page.wait_for(lambda: len(page.frames()) == 4)
     last = page.frames()[3]
     assert last["connected"] and last["sim"]["seq"] == 1 and last["sim"]["force"] == 5
-    assert (last["bad"], last["gaps"]) == (0, 0)
+    assert (last["bad"], last["skipped"]) == (0, 0)
 
     late = running.page()           # connects while telemetry is up: first frame with the next line
     assert late.wait_for(lambda: late.head is not None)

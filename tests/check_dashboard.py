@@ -553,13 +553,16 @@ def live_problems(chrome):
                 if any(abs(got - exp) > EPS for got, exp in zip(p["bones"], want_bones)):
                     bad.append(f"{step}: bones {p['bones']!r}, expected {want_bones!r}")
                 same(step, "hand dimmed", p["handOpacity"] < 1, False)
-                same(step, "lines-missing row", [r for r in p["diagnostics"] if "missing" in r[0]], [])
+                same(step, "count rows", [r for r in p["diagnostics"] if "skipped" in r[0] or "bad" in r[0]], [])
                 running_bones = p["bones"]
                 shot("state-live.png")
 
                 step = "failed"
-                sender.pose = dict(sender.pose, run="Failed", force=310)
+                sender.pose = dict(sender.pose, run="Failed", force=310, skipped=7)
+                sender.sock.sendall(b"not a telemetry line\n")
                 p = wait(step, lambda p: p["status"]["run-line"]["text"].startswith("FAILED"))
+                same(step, "skipped row", ["snapshots skipped by the simulator", "7"] in p["diagnostics"], True)
+                same(step, "bad row", ["telemetry lines dropped as bad", "1"] in p["diagnostics"], True)
                 common(step, p, RECORDED)
                 same(step, "run line", p["status"]["run-line"]["text"], "FAILED: reason not received")
                 same(step, "fail reason", (p["status"]["fail-reason"]["text"], p["status"]["fail-reason"]["rendered"]),

@@ -431,8 +431,9 @@ const TEXTS = {
 // Live feed (?live=1, page served by host/bridge.py): frames arrive on /stream as server-sent
 // events. Their shape is v1 of the bridge-to-page contract, written down in host/bridge.py:
 //   { v: 1, connected: true, replay, source, sim: { seq, runId, run, joints[5], targets[5],
-//     force, limit, driven, object }, sup: null, gaps, bad }     or     { v: 1, connected: false }
-// sim holds the simulator's own values. sup is reserved for the supervisor's status (a later
+//     force, limit, driven, object }, sup: null, skipped, bad }  or     { v: 1, connected: false }
+// sim holds the simulator's own values; skipped is its own count of snapshots it could not send,
+// bad the bridge's count of lines it dropped. sup is reserved for the supervisor's status (a later
 // task); while it is null the page shows mode, prediction and fail reason as missing and
 // derives none of them from sim.
 //
@@ -728,7 +729,7 @@ function applyFrame(frame, nowMs) {
   }
   if (frame.v === 1) {   // bridge frame: run and run id are the simulator's; the rest waits for sup
     frame = { connected: true, replay: frame.replay, source: frame.source, sim: frame.sim, sup: frame.sup,
-              gaps: frame.gaps, bad: frame.bad, run: frame.sim.run, runId: frame.sim.runId,
+              skipped: frame.skipped, bad: frame.bad, run: frame.sim.run, runId: frame.sim.runId,
               mode: null, failReason: null, gesture: null };
   }
   view.connected = true;
@@ -802,7 +803,8 @@ function renderSim(sim, source, noSup) {
   const f = view.frame;
   const rows = [["Feed", FEED_WORDS[view.feed] + (source === "stale" ? " · silent" : "")]];
   if (noSup) rows.push(["Supervisor status", "not received"]);
-  if (f && f.gaps + f.bad > 0) rows.push(["telemetry lines missing", String(f.gaps + f.bad)]);
+  if (f && f.skipped > 0) rows.push(["snapshots skipped by the simulator", String(f.skipped)]);
+  if (f && f.bad > 0) rows.push(["telemetry lines dropped as bad", String(f.bad)]);
   const key = JSON.stringify(rows);
   if (key === diagShown) return;
   diagShown = key;
