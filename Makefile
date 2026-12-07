@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down
+.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -193,6 +193,10 @@ dashboard-check:                            ## dashboard layout in headless Chro
 
 status:                                     ## branch, working tree, guest, last check
 	@qnx/check.sh status
+
+# The demo: guest, launcher and bridge from one command (qnx/run.sh). This machine only.
+run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address
+	@qnx/run.sh start
 
 guest-up:                                   ## start the guest if needed and wait for it
 	@qnx/check.sh guest-up

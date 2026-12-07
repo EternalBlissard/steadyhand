@@ -1,6 +1,7 @@
 // launcher: the trusted process that starts the pipeline and owns the sender sessions.
 //
-//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>] [-s]
+//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>]
+//            [-s [-l <file>]]
 //
 // It starts the supervisor (and so is the parent the supervisor takes its launcher requests
 // from), then hand-sim, emg-resmgr and the classifier, and authorizes hand-sim as the force
@@ -22,8 +23,16 @@
 // status as always and, at most once per loop, for one batch of events from its cursor; it
 // formats the lines and hands them to a writer thread, which is the only code that writes
 // them. The loop never waits for that thread or for the reader. Without -s nothing of this
-// runs and the output is as before. The launcher's ordinary lines (say) and the children's
-// own lines still go to stdout directly and still wait for a reader that has stopped reading.
+// runs and the output is as before. Without -l the launcher's ordinary lines (say) and the
+// children's own lines still go to stdout directly and still wait for a reader that has
+// stopped reading.
+//
+// With -l <file> (only with -s): before anything is printed or started, the stdout the
+// launcher was given is kept on a descriptor of its own, closed in every child, and <file>
+// (created, emptied) takes the place of stdout and stderr. From then on the writer thread
+// alone writes to the kept stdout, "@" lines only; the launcher's ordinary lines and
+// everything the children print go to <file>. So a reader of the "@" lines that has stopped
+// reading holds up the writer thread and nobody else, the supervisor's output included.
 //
 // Requests, until the control interface exists: SIGUSR1 sends one restart to the supervisor;
 // SIGTERM or SIGINT stops the classifier, emg-resmgr and hand-sim, asks the supervisor to quit
@@ -43,6 +52,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <fcntl.h>
 #include <string>
 #include <vector>
 
@@ -71,6 +81,8 @@ constexpr std::uint64_t kQuitLimitMs = 2000;  // the supervisor to write its log
 constexpr std::uint64_t kStatusLineMs = 250;  // -s: a status line at least this often
 constexpr useconds_t kWriterPeriodUs = 5000;  // -s: the writer looks at the hand-over this often
 const char* const kEmgPath = "/dev/emg";
+
+int linesFd = STDOUT_FILENO;   // where the writer thread writes; with -l the kept stdout
 
 const char* const kModeNames[] = {"ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING"};
 const char* const kRunNames[] = {"WaitingForForce", "Running", "Failed"};
@@ -372,13 +384,14 @@ void pollEvents(Launcher& l) {
     l.hand.putEvents(line, n);
 }
 
-// All of `text` to stdout. This is where a reader that has stopped reading is waited for.
+// All of `text` to the "@" lines' descriptor. This is where a reader that has stopped reading
+// is waited for.
 void writeAll(const char* text, std::size_t n) {
     while (n > 0) {
-        const ssize_t wrote = write(STDOUT_FILENO, text, n);
+        const ssize_t wrote = write(linesFd, text, n);
         if (wrote == -1) {
             if (errno == EINTR) continue;
-            return;   // stdout is gone; the loop finds out on its own
+            return;   // the reader is gone; the loop finds out on its own
         }
         text += wrote;
         n -= static_cast<std::size_t>(wrote);
@@ -423,8 +436,32 @@ void checkAwait(Launcher& l) {
 }
 
 int usage() {
-    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>] [-s]\n");
+    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>] "
+                    "[-s [-l <file>]]\n");
     return 2;
+}
+
+// -l: keeps the given stdout for the "@" lines and puts `path` in the place of stdout and
+// stderr, for this process and every child. False, with a line on the old stderr, on failure.
+bool moveOutput(const char* path) {
+    const int kept = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (kept == -1) {
+        fprintf(stderr, "launcher: -l: cannot keep stdout: %s\n", strerror(errno));
+        return false;
+    }
+    const int file = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    if (file == -1) {
+        fprintf(stderr, "launcher: -l %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    if (dup2(file, STDOUT_FILENO) == -1 || dup2(file, STDERR_FILENO) == -1) {
+        const int error = errno;   // stderr may already be the file; the kept stdout is not
+        dprintf(kept, "launcher: -l %s: %s\n", path, strerror(error));
+        return false;
+    }
+    if (file != STDOUT_FILENO && file != STDERR_FILENO) close(file);
+    linesFd = kept;
+    return true;
 }
 
 }  // namespace
@@ -432,7 +469,8 @@ int usage() {
 int main(int argc, char** argv) {
     static Launcher l;   // static: the writer thread keeps using its hand-over
     bool haveBin = false;
-    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:s")) != -1;) {
+    std::string outputFile;
+    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:sl:")) != -1;) {
         if (opt == 'b') {
             l.bin = optarg;
             haveBin = true;
@@ -446,6 +484,8 @@ int main(int argc, char** argv) {
             l.cfg.telemetry = optarg;
         } else if (opt == 's') {
             l.lines = true;
+        } else if (opt == 'l') {
+            outputFile = optarg;
         } else if (opt == 'c') {
             char* end = nullptr;
             const long ms = strtol(optarg, &end, 10);
@@ -459,6 +499,11 @@ int main(int argc, char** argv) {
         }
     }
     if (!haveBin || l.cfg.emgFile.empty() || optind != argc) return usage();
+    if (!outputFile.empty() && !l.lines) {
+        fprintf(stderr, "launcher: -l is only for a run with -s\n");
+        return usage();
+    }
+    if (!outputFile.empty() && !moveOutput(outputFile.c_str())) return 1;
     setvbuf(stdout, nullptr, _IOLBF, 0);
     l.startMs = monotonicMs();
 

@@ -472,8 +472,15 @@ def live_problems(chrome):
         if got != exp:
             bad.append(f"{step}: {name} {got!r}, expected {exp!r}")
 
+    # The restart command of this row appends a line to a file, so the row can count restarts.
+    work = tempfile.TemporaryDirectory(prefix="dashboard-restart-")
+    sent_file = Path(work.name) / "sent"
+    script = Path(work.name) / "restart.py"
+    script.write_text("import sys\nopen(sys.argv[1], 'a').write('restart\\n')\n")
+    sent = lambda: sent_file.read_text().count("\n") if sent_file.exists() else 0
     bridge = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
-                               "--http-port", "0", "--launcher-lines", "-"], stdin=subprocess.PIPE,
+                               "--http-port", "0", "--launcher-lines", "-", "--restart-command",
+                               f"'{sys.executable}' '{script}' '{sent_file}'"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     browser = sender = launcher = None
     try:
@@ -677,6 +684,66 @@ def live_problems(chrome):
                     bad.append(f"{step}: smallest text {small}")
                 shot("state-live-sup.png")
 
+                # The restart button on the live feed: one POST to the bridge for the run it was
+                # pressed on, none when the stream opens again, a refusal shown in words.
+                press = "document.getElementById('restart').click()"
+                rows = lambda p: [r["text"] for r in p["events"]]
+                refusals = lambda p: [r for r in p["diagnostics"] if r[0] == "restart not sent"]
+
+                step = "restart pressed"
+                cdp.call("Runtime.evaluate", expression=press)
+                p = wait(step, lambda p: p["status"]["run-line"]["text"].startswith("WAITING") and sent() == 1)
+                same(step, "run line", p["status"]["run-line"]["text"], "WAITING: reset not yet confirmed")
+                same(step, "restart disabled", p["restartDisabled"], True)
+                same(step, "restart-pending class", "restart-pending" in p["classes"], True)
+                same(step, "restarts sent", sent(), 1)
+                same(step, "refusal rows", refusals(p), [])
+                shot("state-live-restart.png")
+
+                step = "stream closed and open again"
+                cdp.call("Runtime.evaluate", expression="window.probeReopenStream()")
+                p = probe()
+                same(step, "source bar when closed", p["status"]["source-status"]["text"], "DISCONNECTED")
+                p = wait(step, lambda p: p["status"]["source-status"]["text"] == RECORDED)
+                time.sleep(0.5)
+                p = probe()
+                same(step, "run line", p["status"]["run-line"]["text"], "WAITING: reset not yet confirmed")
+                same(step, "restarts sent", sent(), 1)
+
+                step = "next run"
+                launcher.status.update(runId=5, run="Running", failReason="None", mode="ACTIVE")
+                sender.pose = dict(sender.pose, runId=5, run="Running", force=120)
+                p = wait(step, lambda p: p["status"]["run-line"]["text"] == "RUNNING")
+                same(step, "restart-pending class", "restart-pending" in p["classes"], False)
+                same(step, "trial", p["status"]["trial"]["text"], "Trial 5")
+                same(step, "divider row", "Trial 5 started" in rows(p), True)
+                same(step, "restarts sent", sent(), 1)
+
+                # The page still shows run 5 failed while the bridge already has it Running: the
+                # page's thread is kept busy for 400 ms, the status changes after 100 ms, and the
+                # press comes before the page takes the new frame.
+                step = "press refused"
+                launcher.status.update(run="Failed", failReason="ForceStale", mode="HOLD_SAFE")
+                p = wait(step + " (failed again)", lambda p: p["restartDisabled"] is False)
+
+                def now_running():
+                    launcher.status.update(run="Running", failReason="None", mode="ACTIVE")
+                    launcher.write(launcher_line("@status", **launcher.status))
+
+                timer = threading.Timer(0.1, now_running)
+                timer.start()
+                cdp.call("Runtime.evaluate", expression="{ const t = performance.now(); "
+                         "while (performance.now() - t < 400); " + press + "; }")
+                timer.join()
+                p = wait(step, lambda p: refusals(p) != [])
+                same(step, "refusal row", refusals(p), [["restart not sent", "run 5 is not failed"]])
+                same(step, "restart-pending class", "restart-pending" in p["classes"], False)
+                same(step, "restarts sent", sent(), 1)
+                shot("state-live-restart-refused.png")
+                launcher.status.update(run="Failed", failReason="ForceStale", mode="HOLD_SAFE")
+                p = wait(step + " (failed, row kept)", lambda p: p["restartDisabled"] is False)
+                same(step, "refusal row kept on the same run", len(refusals(p)), 1)
+
                 step = "supervisor status stale"
                 launcher.stop()         # no more status lines; telemetry goes on
                 launcher = None
@@ -706,9 +773,11 @@ def live_problems(chrome):
             launcher.done.set()
         bridge.kill()
         bridge.wait()
+        work.cleanup()
     shown = (f"{RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
              f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
-             f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | then status stale, last confirmed")
+             f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | restart pressed: 1 sent, WAITING, none "
+             f"on reopen | Trial 5 started | refused: run 5 is not failed | then status stale, last confirmed")
     return bad, shown
 
 

@@ -2,7 +2,7 @@
 """Bridge: hand-sim's telemetry lines and the launcher's status lines in, dashboard frames out.
 
     bridge.py [--telemetry-port 9200] [--http-port 8600] [--source RecordedEmg|Fixture]
-              [--launcher-lines -]
+              [--launcher-lines -] [--restart-command "<program> [argument ...]"]
 
 Listens on 127.0.0.1 for the telemetry connection of hand-sim (hand-sim/telemetry.h), serves
 host/dashboard.html and pushes frames to it as server-sent events. Port 0 picks a free port.
@@ -21,8 +21,32 @@ are taken; a line starting "@" that is not acceptable is counted ("bad") and dro
 other line goes to the bridge's stderr unchanged. Nothing is ever written to the launcher. At
 the end of the input the last status stays and ages.
 
-HTTP side. GET / and /dashboard.html give the page, GET /stream the event stream. Nothing
-else is served and no request changes the bridge's state.
+HTTP side. GET / and /dashboard.html give the page, GET /stream the event stream, POST /restart
+asks for a restart (below). Nothing else is served and no other request changes the bridge's
+state.
+
+Restart. POST /restart with the body {"runId":N} (at most 64 bytes, N a count) is the page's
+"Restart simulated trial" for the run the button was pressed on. An Origin header, when there
+is one, must be the bridge's own http://127.0.0.1:<http port>. The answer is JSON,
+{"sent":bool,"reason":"..."}:
+
+  202  the restart command was run once and exited 0. Only when --restart-command was given,
+       the launcher's output has not ended, the newest status line is at most 1000 ms old
+       (PROVISIONAL), its run id is N, its run is Failed, and no restart was sent for N before.
+  409  one of these does not hold; "reason" names the first that fails: "no control route",
+       "launcher output ended", "no fresh supervisor status", "run N is not the current run",
+       "run N is not failed", "restart already sent for run N". Nothing is run.
+  400  the body is not as above; 403 a foreign Origin. Nothing is run.
+  502  the command could not be started, exited non-zero or took longer than 5 s ("restart
+       command failed"); N may be asked for again.
+
+N is only ever compared as a number. The command is the text of --restart-command split into
+words once, at the start, and run as it is, without a shell and with nothing of the request
+added; qnx/run.sh gives "<path>/qnx/run.sh restart", which signals the launcher over an ssh
+session of its own. The bridge still writes nothing to the telemetry socket or to the
+launcher's stream. The run ids a restart was sent for are kept as long as the bridge lives, so
+a page that connects again, or a second page, cannot send a second restart for the same run.
+The rule lives here, in code that is not trusted: the launcher itself restarts on any SIGUSR1.
 
 Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
 
@@ -87,7 +111,9 @@ import argparse
 import collections
 import json
 import select
+import shlex
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -127,6 +153,10 @@ EVENTS_PER_WAIT = 256        # items one page client is sent at a time
 LATE_BASE_WINDOW_MS = 60_000
 LATE_AFTER_MS = 500          # PROVISIONAL
 LAUNCHER_LINE_LIMIT = 65536  # a launcher line is read in pieces of at most this (kLineMax is 2048)
+
+RESTART_STATUS_MAX_AGE_MS = 1000   # PROVISIONAL: a status older than this allows no restart
+RESTART_COMMAND_LIMIT_S = 5.0
+RESTART_BODY_MAX = 64
 
 DOWN = b'data: {"v":1,"connected":false}\n\n'
 IDLE = b": idle\n\n"
@@ -239,6 +269,34 @@ def make_sup(status, age_ms):
             "held": status["held"], "ageMs": age_ms}
 
 
+def restart_verdict(sup, age_ms, launcher_open, asked, sent_ids):
+    """Why no restart may be sent for run id `asked`, in words, or None when one may.
+    `sup`: the newest status line or None; `age_ms`: its age; `launcher_open`: the launcher's
+    output has not ended; `sent_ids`: run ids a restart was already sent for."""
+    if not launcher_open:
+        return "launcher output ended"
+    if sup is None or age_ms > RESTART_STATUS_MAX_AGE_MS:
+        return "no fresh supervisor status"
+    if sup["runId"] != asked:
+        return f"run {asked} is not the current run"
+    if sup["run"] != "Failed":
+        return f"run {asked} is not failed"
+    if asked in sent_ids:
+        return f"restart already sent for run {asked}"
+    return None
+
+
+def run_command(words):
+    """Runs the restart command. True when it exited 0 within the limit. It gets none of the
+    bridge's stdin (the launcher's lines) and its stdout goes nowhere."""
+    try:
+        done = subprocess.run(words, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              timeout=RESTART_COMMAND_LIMIT_S)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def item_span(item):
     """First and last cursor an item of the event store stands for."""
     if "lost" in item:
@@ -276,9 +334,12 @@ class Feed:
     """The newest accepted lines, the event store and the counters, shared by the telemetry
     reader, the launcher-line reader and the page clients. Everything is guarded by `changed`."""
 
-    def __init__(self, source):
+    def __init__(self, source, restart_command=None):
         self.changed = threading.Condition()
         self.source = source
+        self.restart_command = restart_command   # words of the command, or None: no control route
+        self.launcher_open = False   # the launcher's output is being read and has not ended
+        self.restarted = set()       # run ids a restart was sent for, or is being sent for
         self.connected = False
         self.drops = 0          # telemetry connections that ended
         self.line = None
@@ -365,6 +426,27 @@ class Feed:
                         client.pos = index + 1
             self.store.append(item)
             self.total += 1
+
+    def launcher(self, is_open):
+        with self.changed:
+            self.launcher_open = is_open
+
+    def restart(self, asked, run=run_command, clock=time.monotonic):
+        """The page's restart for run id `asked`: (HTTP status, reason). Runs the command at
+        most once per run id that it succeeded for."""
+        with self.changed:
+            if self.restart_command is None:
+                return 409, "no control route"
+            age_ms = (clock() - self.status_at) * 1000
+            reason = restart_verdict(self.status, age_ms, self.launcher_open, asked, self.restarted)
+            if reason is not None:
+                return 409, reason
+            self.restarted.add(asked)    # before the command runs: a second request cannot pass
+        if run(self.restart_command):
+            return 202, ""
+        with self.changed:
+            self.restarted.discard(asked)
+        return 502, "restart command failed"
 
     def _sup(self, now):
         return None if self.status is None else make_sup(self.status, max(0, round((now - self.status_at) * 1000)))
@@ -463,12 +545,16 @@ def telemetry_loop(server, feed):
 def launcher_loop(stream, feed, other):
     """Reads the launcher's stdout to its end. Never writes to it. Lines that do not start
     with "@" go to `other` as they are."""
-    for raw in iter(lambda: stream.readline(LAUNCHER_LINE_LIMIT), b""):
-        if raw.startswith(b"@"):
-            feed.take_launcher(raw.decode("utf-8", "replace").rstrip("\r\n"))
-        else:
-            other.write(raw)
-            other.flush()
+    feed.launcher(True)
+    try:
+        for raw in iter(lambda: stream.readline(LAUNCHER_LINE_LIMIT), b""):
+            if raw.startswith(b"@"):
+                feed.take_launcher(raw.decode("utf-8", "replace").rstrip("\r\n"))
+            else:
+                other.write(raw)
+                other.flush()
+    finally:
+        feed.launcher(False)
 
 
 def make_handler(feed):
@@ -483,6 +569,39 @@ def make_handler(feed):
                 self.stream()
             else:
                 self.send_error(404)
+
+        def do_POST(self):
+            self.close_connection = True    # whatever was sent as a body is not read further
+            if self.path != "/restart":
+                self.send_error(404)
+                return
+            origin = self.headers.get("Origin")
+            if origin is not None and origin != f"http://127.0.0.1:{self.server.server_address[1]}":
+                self.answer(403, "foreign origin")
+                return
+            asked = None
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+                if 0 < length <= RESTART_BODY_MAX:
+                    body = json.loads(self.rfile.read(length))
+                    if isinstance(body, dict) and set(body) == {"runId"} and is_count(body["runId"]):
+                        asked = body["runId"]
+            except (ValueError, OSError):
+                pass
+            if asked is None:
+                self.answer(400, "body is not {\"runId\":N}")
+                return
+            self.answer(*feed.restart(asked))
+
+        def answer(self, code, reason):
+            body = json.dumps({"sent": code == 202, "reason": reason}, separators=(",", ":")).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
 
         def page(self):
             try:
@@ -534,14 +653,25 @@ def main(argv=None):
                         help="what feeds the pipeline in the guest; shown in the page's source bar")
     parser.add_argument("--launcher-lines", choices=("-",), default=None,
                         help="'-': read the stdout of `launcher -s` from stdin")
+    parser.add_argument("--restart-command", default=None, metavar="COMMAND",
+                        help="program and arguments run, without a shell, for an accepted POST /restart")
     args = parser.parse_args(argv)
+    restart_command = None
+    if args.restart_command is not None:
+        try:
+            restart_command = shlex.split(args.restart_command)
+        except ValueError:
+            restart_command = []
+        if not restart_command:
+            print("bridge: --restart-command wants a program and its arguments", file=sys.stderr)
+            return 2
 
     telemetry = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     telemetry.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         telemetry.bind(("127.0.0.1", args.telemetry_port))
         telemetry.listen(4)
-        feed = Feed(args.source)
+        feed = Feed(args.source, restart_command)
         http = HttpServer(("127.0.0.1", args.http_port), make_handler(feed))
     except OSError as error:
         print(f"bridge: cannot listen: {error}", file=sys.stderr)
