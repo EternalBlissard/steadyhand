@@ -15,6 +15,10 @@ any telemetry, rest pose, closed pose in a running trial, a failed run, sender c
 plays the launcher's part on the bridge's stdin (status and event lines of launcher -s): mode,
 fail reason and event list from the supervisor's data, a lost range, a late batch, and the
 status going stale while telemetry stays fresh.
+Fonts: every run waits until the page's font faces have ended loading (a virtual-time budget
+for the file:// runs, a wait on the probe for the live row), then checks that each face of
+FONT_FACES is loaded and that both families are drawn from the files in host/fonts/ (a text
+sample measures differently than in the fallback list alone).
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
@@ -43,6 +47,13 @@ SHOT = OUT_DIR / "frame.png"
 W, H = 1920, 1080
 REGIONS = ["region-source", "region-hand", "region-incident", "region-diagnostics", "region-faults"]
 EPS = 0.01
+# The page's @font-face rules: (family, weight), one file in host/fonts/ each.
+FONT_FACES = [("IBM Plex Sans", "400"), ("IBM Plex Sans", "500"), ("IBM Plex Sans", "600"),
+              ("IBM Plex Sans", "700"), ("IBM Plex Mono", "400"), ("IBM Plex Mono", "600")]
+# Virtual time a --dump-dom or --screenshot run is given after load. Chromium holds virtual
+# time while a font file is being read, so the probe and the picture come after the fonts;
+# shorter than one tick of the page (250 ms), so no script step passes in it.
+FONT_WAIT_MS = 100
 
 
 def find_chrome():
@@ -63,7 +74,7 @@ def find_chrome():
 def run_chrome(chrome, profile, *args):
     cmd = [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
            f"--user-data-dir={profile}", f"--window-size={W},{H}",
-           "--force-device-scale-factor=1", *args]
+           "--force-device-scale-factor=1", f"--virtual-time-budget={FONT_WAIT_MS}", *args]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
 
@@ -78,6 +89,25 @@ def png_size(path):
 def overlap(a, b):
     return (min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"]) > EPS and
             min(a["y"] + a["h"], b["y"] + b["h"]) - max(a["y"], b["y"]) > EPS)
+
+
+def font_problems(p):
+    """What is wrong with the fonts of a probe, as a list of short texts."""
+    fonts = p.get("fonts")
+    if not fonts or not fonts.get("settled"):
+        return ["fonts: the probe was written before the fonts ended loading"]
+    bad = []
+    got = sorted((f["family"], f["weight"]) for f in fonts["faces"])
+    if got != sorted(FONT_FACES):
+        bad.append(f"fonts: faces {got}, expected {sorted(FONT_FACES)}")
+    bad += [f'font {f["family"]} {f["weight"]}: {f["status"]}' for f in fonts["faces"] if f["status"] != "loaded"]
+    for family in sorted({family for family, _ in FONT_FACES}):
+        m = fonts["drawn"].get(family)
+        if m is None:
+            bad.append(f"font {family}: not the first name of a font token")
+        elif m["width"] <= 0 or abs(m["width"] - m["fallbackWidth"]) < 1:
+            bad.append(f'font {family}: not drawn (sample {m["width"]:g} px, fallback {m["fallbackWidth"]:g} px)')
+    return bad
 
 
 def read_probe(dom):
@@ -569,6 +599,12 @@ def live_problems(chrome):
 
                 feed_row = lambda p: dict(map(tuple, p["diagnostics"])).get("Feed")
 
+                step = "fonts"
+                p = wait(step, lambda p: p["fonts"]["settled"])
+                if p is None:
+                    return bad, ""
+                bad += [f"{step}: {text}" for text in font_problems(p)]
+
                 step = "no telemetry"
                 p = wait(step, lambda p: feed_row(p) == NO_TELEMETRY)
                 if p is None:
@@ -774,7 +810,7 @@ def live_problems(chrome):
         bridge.kill()
         bridge.wait()
         work.cleanup()
-    shown = (f"{RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
+    shown = (f"{len(FONT_FACES)} faces loaded through the bridge, both families drawn | {RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
              f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
              f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | restart pressed: 1 sent, WAITING, none "
              f"on reopen | Trial 5 started | refused: run 5 is not failed | then status stale, last confirmed")
@@ -854,6 +890,13 @@ def main():
     check("mode badge", probe["modeBadgePx"] == 44, f'{probe["modeBadgePx"]:g} px (44)')
     check("force value", probe["forceValuePx"] == 40, f'{probe["forceValuePx"]:g} px (40)')
 
+    font_bad = font_problems(probe)
+    drawn = probe["fonts"]["drawn"]
+    check("fonts", not font_bad,
+          f'{len(probe["fonts"]["faces"])} faces loaded from host/fonts/; ' + "; ".join(
+              f'{family} drawn (sample {m["width"]:g} px, fallback {m["fallbackWidth"]:g} px)'
+              for family, m in drawn.items()) if not font_bad else "; ".join(font_bad))
+
     size = png_size(SHOT) if SHOT.exists() else None
     check("screenshot", size == (W, H),
           f"{size[0]}x{size[1]} at {SHOT.relative_to(ROOT)}" if size
@@ -863,7 +906,7 @@ def main():
         if row_probe is None:
             check(f"row {row} {name}", False, f"no probe output for ?{switches}")
             continue
-        bad = (row_problems(row_probe, want) + identity_problems(row_probe, want) +
+        bad = (font_problems(row_probe) + row_problems(row_probe, want) + identity_problems(row_probe, want) +
                event_problems(row_probe, want))
         if not row_shot.exists() or png_size(row_shot) != (W, H):
             bad.append(f"screenshot {row_shot.name} not written")
@@ -889,8 +932,8 @@ def main():
         check("reduced motion", False, f"no probe output for ?{REDUCED_MOTION}")
     else:
         got = (calm["badgeTransition"], calm["handRegionTransition"], "mode-cue" in calm["classes"])
-        check("reduced motion", got == ("0s", "0s", True),
-              f"badge transition {got[0]}, hand region {got[1]}, outline {'kept' if got[2] else 'missing'}")
+        check("reduced motion", got == ("0s", "0s", True) and not font_problems(calm),
+              "; ".join(font_problems(calm)) or f"badge transition {got[0]}, hand region {got[1]}, outline {'kept' if got[2] else 'missing'}")
 
     live_bad, live_shown = live_problems(chrome)
     check("row live bridge feed", not live_bad, live_shown if not live_bad else "; ".join(live_bad))

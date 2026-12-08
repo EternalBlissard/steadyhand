@@ -2,8 +2,10 @@
 store and lateness as plain functions and on a Feed with a test clock; then the bridge as a
 process on free ports with a telemetry sender, launcher lines on its stdin and page clients
 over real sockets."""
+import http.client
 import io
 import json
+import re
 import socket
 import subprocess
 import sys
@@ -747,7 +749,7 @@ def test_bridge_sends_nothing_to_the_telemetry_socket(running):
         sender.recv(16)
 
 
-def test_only_the_page_and_the_stream_are_served(running):
+def test_nothing_but_the_page_the_stream_and_the_fonts_is_served(running):
     base = f"http://127.0.0.1:{running.http_port}"
     want = (ROOT / "host" / "dashboard.html").read_bytes()
     for path in ("/", "/dashboard.html", "/?live=1"):
@@ -760,6 +762,72 @@ def test_only_the_page_and_the_stream_are_served(running):
     with pytest.raises(urllib.error.HTTPError) as error:
         urllib.request.urlopen(urllib.request.Request(base + "/", data=b"x", method="POST"), timeout=5)
     assert error.value.code == 404
+
+
+FONT_NAMES = ["IBMPlexSans-Regular.woff2", "IBMPlexSans-Medium.woff2", "IBMPlexSans-SemiBold.woff2",
+              "IBMPlexSans-Bold.woff2", "IBMPlexMono-Regular.woff2", "IBMPlexMono-SemiBold.woff2"]
+
+
+def test_the_font_table_is_the_files_the_page_names_and_the_files_in_the_directory():
+    page = (ROOT / "host" / "dashboard.html").read_text()
+    named = re.findall(r'url\("fonts/([^"]+)"\)', page)
+    assert sorted(named) == sorted(FONT_NAMES) and len(set(named)) == len(named)
+    rules = re.findall(r"@font-face\s*\{[^}]*\}", page)
+    assert len(rules) == len(FONT_NAMES) and not any("local(" in rule for rule in rules)
+    assert sorted(bridge.FONTS) == sorted(FONT_NAMES)
+    for name, path in bridge.FONTS.items():
+        assert path == ROOT / "host" / "fonts" / name
+    held = sorted(p.name for p in (ROOT / "host" / "fonts").iterdir())
+    assert held == sorted(FONT_NAMES + ["OFL.txt"])
+    licence = (ROOT / "host" / "fonts" / "OFL.txt").read_text(encoding="utf-8")
+    assert "SIL OPEN FONT LICENSE Version 1.1" in licence
+    assert 'IBM Corp. with Reserved Font Name "Plex"' in licence
+
+
+@pytest.mark.parametrize("name", FONT_NAMES)
+def test_a_listed_font_is_served_as_its_bytes(running, name):
+    want = (ROOT / "host" / "fonts" / name).read_bytes()
+    assert want[:4] == b"wOF2"
+    for suffix in ("", "?v=1"):
+        with urllib.request.urlopen(f"http://127.0.0.1:{running.http_port}/fonts/{name}{suffix}",
+                                    timeout=5) as reply:
+            assert reply.status == 200
+            assert reply.headers["Content-Type"] == "font/woff2"
+            assert reply.headers["Content-Length"] == str(len(want))
+            assert reply.read() == want
+
+
+@pytest.mark.parametrize("path", [
+    "/fonts", "/fonts/", "/fonts/x.woff2", "/fonts/OFL.txt", "/fonts/../bridge.py",
+    "/fonts/%2e%2e/bridge.py", "/fonts/..%2fbridge.py", "/fonts/../fonts/IBMPlexSans-Regular.woff2",
+    "/fonts/./IBMPlexSans-Regular.woff2", "/fonts//IBMPlexSans-Regular.woff2",
+    "/fonts/IBMPlexSans-Regular.woff2/", "/fonts/ibmplexsans-regular.woff2",
+    "/fonts/IBMPlexSans-Regular.woff2%00", "/fonts//etc/passwd", "/fonts/%2fetc%2fpasswd",
+    "//etc/passwd", "/host/fonts/IBMPlexSans-Regular.woff2", "/IBMPlexSans-Regular.woff2",
+    "/fonts/" + str(ROOT / "host" / "fonts" / "IBMPlexSans-Regular.woff2"),
+])
+def test_no_other_name_under_fonts_is_served(running, path):
+    # http.client sends the path as written (urllib would not normalise it either).
+    conn = http.client.HTTPConnection("127.0.0.1", running.http_port, timeout=5)
+    try:
+        conn.request("GET", path)
+        reply = conn.getresponse()
+        reply.read()
+        assert reply.status == 404
+    finally:
+        conn.close()
+
+
+def test_a_font_is_served_to_get_only(running):
+    for method in ("POST", "PUT", "DELETE", "HEAD"):
+        conn = http.client.HTTPConnection("127.0.0.1", running.http_port, timeout=5)
+        try:
+            conn.request(method, "/fonts/IBMPlexSans-Regular.woff2", body=b"x" if method != "HEAD" else None)
+            reply = conn.getresponse()
+            body = reply.read()
+            assert reply.status in (404, 501) and not body.startswith(b"wOF2")
+        finally:
+            conn.close()
 
 
 def say(running, *lines):

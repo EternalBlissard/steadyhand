@@ -14,3 +14,15 @@ Creative Commons Attribution 4.0 International licence (CC BY 4.0):
 The samples were converted to the project's .emg format (channel subset,
 int16 scaling). The full dataset is not redistributed here;
 ml/fetch_grabmyo.sh downloads it from PhysioNet.
+
+Third-party fonts
+-----------------
+The files under host/fonts/ are IBM Plex Sans (Regular, Medium, SemiBold, Bold)
+and IBM Plex Mono (Regular, SemiBold), unmodified:
+
+  Copyright © 2017 IBM Corp. with Reserved Font Name "Plex"
+
+Licensed under the SIL Open Font License, Version 1.1 (see host/fonts/OFL.txt).
+Source: the npm packages @ibm/plex-sans 2.0.0 and @ibm/plex-mono 2.5.0
+(fonts/complete/woff2/), https://github.com/IBM/plex. They are not covered by
+the Apache licence above.

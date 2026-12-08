@@ -4,6 +4,15 @@
 <meta charset="utf-8">
 <title>steadyhand dashboard</title>
 <style>
+/* Fonts: the files in fonts/ (IBM Plex, SIL OFL 1.1, fonts/OFL.txt), one per weight the page uses.
+   No local() source: the repository's file is drawn on every machine. */
+@font-face { font-family: "IBM Plex Sans"; font-weight: 400; font-style: normal; src: url("fonts/IBMPlexSans-Regular.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 500; font-style: normal; src: url("fonts/IBMPlexSans-Medium.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 600; font-style: normal; src: url("fonts/IBMPlexSans-SemiBold.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Sans"; font-weight: 700; font-style: normal; src: url("fonts/IBMPlexSans-Bold.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-style: normal; src: url("fonts/IBMPlexMono-Regular.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 600; font-style: normal; src: url("fonts/IBMPlexMono-SemiBold.woff2") format("woff2"); }
+
 /* Tokens. Every colour literal of the page lives in this block. */
 :root {
   --ground: #0E1116;
@@ -956,8 +965,34 @@ if (query.has("frame")) {
   setInterval(tick, TICK_MS);
 }
 
-// Probe: layout and status facts for tests/check_dashboard.py. Written into #probe once at
-// load; window.probeNow() gives them again later (the live feed changes after load).
+// Probe: layout and status facts for tests/check_dashboard.py. Written into #probe once, when
+// every font face has loaded or failed (before that the widths are those of the fallback
+// face); window.probeNow() gives them again later (the live feed changes after load).
+let fontsSettled = false;
+// Per family: is the sample as wide in the token's list as in the same list without its first
+// name? A different width shows that the file's face is the one drawn, not only loaded.
+function fontProbe() {
+  const span = document.createElement("span");
+  span.textContent = "Supervisor 0123456789 mmmm iiii WWWW";
+  span.style.cssText = "position:absolute;left:0;top:0;visibility:hidden;white-space:pre;font-size:200px";
+  $("frame").append(span);
+  const width = (list) => {
+    span.style.fontFamily = list;
+    return span.getBoundingClientRect().width;
+  };
+  const drawn = {};
+  for (const token of ["--font-ui", "--font-mono"]) {
+    const list = getComputedStyle(document.documentElement).getPropertyValue(token).trim();
+    const family = list.split(",")[0].trim().replace(/"/g, "");
+    drawn[family] = { width: width(list), fallbackWidth: width(list.slice(list.indexOf(",") + 1)) };
+  }
+  span.remove();
+  return {
+    settled: fontsSettled,
+    faces: [...document.fonts].map((f) => ({ family: f.family.replace(/"/g, ""), weight: f.weight, status: f.status })),
+    drawn,
+  };
+}
 function probeNow() {
   const box = (e) => {
     const r = e.getBoundingClientRect();
@@ -1030,13 +1065,21 @@ function probeNow() {
     forceUnit: $("force-unit").textContent,
     modeBadge: { text: $("mode-badge").textContent, rendered: rendered($("mode-badge")) },
     bones: fingerBones.map((bone) => parseFloat(bone.rect.getAttribute("height"))),
+    fonts: fontProbe(),
     diagnostics: [...document.querySelectorAll("#diag-rows .row")].map((row) =>
       [row.querySelector("dt").textContent, row.querySelector("dd").textContent]),
   };
 }
 if (query.get("probe") === "1") {
   window.probeNow = probeNow;
-  $("probe").textContent = JSON.stringify(probeNow());
+  // Every face is asked for (a face no rendered text needs yet would stay unloaded), and the
+  // probe is written when all have ended, loaded or not.
+  Promise.allSettled([...document.fonts].map((f) => f.load()))
+    .then(() => document.fonts.ready)
+    .then(() => {
+      fontsSettled = true;
+      $("probe").textContent = JSON.stringify(probeNow());
+    });
 }
 </script>
 </body>

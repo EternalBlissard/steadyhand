@@ -135,6 +135,13 @@ from pathlib import Path
 
 PAGE = Path(__file__).resolve().parent / "dashboard.html"
 
+# The font files the page names (IBM Plex, SIL OFL 1.1, see host/fonts/OFL.txt). A request is
+# only compared with these names; no part of a request path is ever joined into a file path.
+FONT_DIR = Path(__file__).resolve().parent / "fonts"
+FONTS = {name: FONT_DIR / name for name in (
+    "IBMPlexSans-Regular.woff2", "IBMPlexSans-Medium.woff2", "IBMPlexSans-SemiBold.woff2",
+    "IBMPlexSans-Bold.woff2", "IBMPlexMono-Regular.woff2", "IBMPlexMono-SemiBold.woff2")}
+
 KEYS = ("v", "seq", "tNs", "runId", "run", "gen", "echo", "joints", "targets", "force", "limit",
         "driven", "object", "skipped", "refused")
 COUNTERS = ("seq", "tNs", "runId", "gen", "echo", "force", "limit", "skipped", "refused")
@@ -690,6 +697,8 @@ def make_handler(feed):
                 self.page()
             elif path == "/stream":
                 self.stream()
+            elif path.startswith("/fonts/") and path[len("/fonts/"):] in FONTS:
+                self.font(FONTS[path[len("/fonts/"):]])
             else:
                 self.send_error(404)
 
@@ -733,6 +742,19 @@ def make_handler(feed):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def font(self, file):
+            try:
+                body = file.read_bytes()
+            except OSError:
+                self.send_error(500)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "font/woff2")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
