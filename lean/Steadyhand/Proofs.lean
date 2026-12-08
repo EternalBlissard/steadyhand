@@ -34,8 +34,9 @@ What these do not state:
 - The command age is counted with `satSucc`, which stops at `counterMax` instead of
   wrapping. Reading the age as "ticks since the last valid command" relies on
   `deadlineTicks < counterMax`, so that an age stuck at `counterMax` is still above the
-  deadline. In `Params.lean` the values are 8 and 65535. That relation is not a theorem in
-  this file.
+  deadline. In `Params.lean` the values are 8 and 65535. That relation is the theorem
+  `deadlineTicks_lt_counterMax` in `Bounds.lean`, checked on the generated values; the
+  build fails if it stops holding.
 - Nothing is said about which commands count as valid beyond `validCommand` in `Step.lean`.
 
 ## 3. No premature recovery: proved, over traces, as a count of commands
@@ -133,11 +134,12 @@ These are statements about `step` only. They say nothing about the QNX wrapper,
 timers, the compiler, the simulator or the classifier.
 
 `make proofs` (`tests/check_proofs.py`) fails if any Lean source uses `sorry`, or if one of
-the ten audited theorems (`force_cap`, `crossing_tick`, `reachable_fresh`,
+the thirteen audited theorems depends on an axiom other than `propext`, `Classical.choice`
+and `Quot.sound`. Ten are in this file (`force_cap`, `crossing_tick`, `reachable_fresh`,
 `active_only_by_streak`, `held_target_change`, `streak_counts_valid`, `attempt_broken`,
-`active_after_streak`, `pending_count_sound`, `held_target_change_trace`) depends on an
-axiom other than `propext`, `Classical.choice` and `Quot.sound`. The audited list is
-`lean/Audit.lean`.
+`active_after_streak`, `pending_count_sound`, `held_target_change_trace`) and three are in
+`Bounds.lean` (`limits_below_counterMax`, `reachable_bounded`, `step_fits`). The audited
+list is `lean/Audit.lean`.
 -/
 
 namespace Steadyhand

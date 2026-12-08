@@ -3,7 +3,9 @@
 //
 //   trace_replay < trace.txt
 //
-// Exits 1 at the first mismatch, printing the line number and both values. On success
+// Exits 1 at the first mismatch, printing the line number and both values. Exits 1 with
+// the line number as well when a line holds a number no 32-bit field can represent (above
+// 2^32 - 1, below -1, or -1 where the format has no "none"). On success
 // prints the number of steps and which events and mode changes the traces exercised.
 // A missing event or mode change is reported and also fails the run, so a trace file
 // that stops covering a transition cannot pass silently.
@@ -20,6 +22,10 @@ using namespace steadyhand;
 namespace {
 
 constexpr int kFields = 28;
+constexpr int kPendingField = 8;   // positions in a line, counted from 0
+constexpr int kLastSeqField = 11;
+constexpr int kEventField = 27;
+constexpr long long kU32Max = 4294967295LL;
 constexpr int kEvents = 9;
 constexpr int kModes = 4;
 const char* const kModeNames[kModes] = {"ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING"};
@@ -73,17 +79,41 @@ int main() {
             continue;
         }
         std::istringstream in(line);
-        long v[kFields];
+        long long v[kFields];
         for (int i = 0; i < kFields; ++i) {
             if (!(in >> v[i])) {
                 std::fprintf(stderr, "line %ld: expected %d numbers\n", lineNo, kFields);
                 return 1;
             }
         }
-        long extra;
+        long long extra;
         if (in >> extra) {
             std::fprintf(stderr, "line %ld: more than %d numbers\n", lineNo, kFields);
             return 1;
+        }
+
+        // Every number must be one a std::uint32_t field can hold. The casts below would
+        // cut a larger model value down without a word. -1 means "none" and is allowed
+        // only where the format has a "none": pending target, last sequence number, event.
+        for (int i = 0; i < kFields; ++i) {
+            const bool mayBeNone = i == kPendingField || i == kLastSeqField || i == kEventField;
+            if (v[i] > kU32Max || v[i] < (mayBeNone ? -1 : 0)) {
+                std::fprintf(stderr,
+                             "line %ld: number %d (%lld) is out of range for a 32-bit field\n",
+                             lineNo, i + 1, v[i]);
+                return 1;
+            }
+        }
+        // The one-byte fields: an input kind, mode, origin, flag, reply or event number
+        // outside its list would be cut down by the casts in the same silent way.
+        const struct { int field; long long max; } kSmall[] = {
+            {0, 4}, {4, kModes - 1}, {5, 1}, {19, 1}, {26, 3}, {kEventField, kEvents - 1}};
+        for (const auto& f : kSmall) {
+            if (v[f.field] > f.max) {
+                std::fprintf(stderr, "line %ld: number %d (%lld) is out of range, largest is %lld\n",
+                             lineNo, f.field + 1, v[f.field], f.max);
+                return 1;
+            }
         }
 
         Input input{};

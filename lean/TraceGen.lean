@@ -32,6 +32,9 @@ def trace (out : IO.FS.Stream) (inputs : List Input) : IO Unit := do
 
 def good : Nat := 32767
 
+/-- Largest value of a 32-bit unsigned field. -/
+def seqMax : Nat := 2 ^ 32 - 1
+
 def cmds (start n gesture : Nat) (conf : Nat := good) : List Input :=
   (List.range n).map fun k => .command (start + k) gesture conf
 
@@ -95,7 +98,20 @@ def directed : List (List Input) := [
   cmds 1 2 1 ++ [.replaceSession] ++ cmds 0 startupN 1,
   -- counters saturate instead of wrapping
   ticks (counterMax + 10) ++ cmds 1 startupN 1,
-  gripping ++ [.command 20 1 good] ++ ticks 3
+  gripping ++ [.command 20 1 good] ++ ticks 3,
+  -- largest numbers a 32-bit field can carry (representation bounds, `Bounds.lean`).
+  -- Sequence numbers run out: after `seqMax`, 0 and `seqMax` again are rejected, the
+  -- deadline passes; a session replacement restarts the numbers and 0 is valid
+  cmds 1 (startupN - 1) 1 ++ [.command seqMax 1 good, .command 0 1 good,
+    .command seqMax 1 good] ++ ticks (deadlineTicks + 1) ++
+    [.replaceSession, .command 0 1 good] ++ cmds 1 (recoverN - 1) 1,
+  -- confidence at the largest value is valid; gesture at the largest value is rejected
+  [.command 1 2 seqMax, .command 2 seqMax good, .command 3 2 seqMax, .command 4 2 seqMax],
+  -- force at the sensor maximum and at the largest value while `active`, then a pending
+  -- change, a fallback that holds, and a force reading in each of the other modes
+  cmds 1 startupN 2 ++ [.force forceSensorMax, .force seqMax] ++ cmds 10 1 1 ++
+    ticks (deadlineTicks + 1) ++ [.force seqMax] ++ cmds 20 1 2 ++ [.force seqMax],
+  [.force seqMax] ++ cmds 1 startupN 1
 ]
 
 /-! ## Random traces -/

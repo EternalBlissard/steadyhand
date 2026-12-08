@@ -1,11 +1,14 @@
 // Host tests for the supervisor's run control (supervisor/run_control.cpp): force
-// validation at each boundary, session accept/refuse/replace, and the run lifecycle.
+// validation at each boundary, session accept/refuse/replace, the run lifecycle, and the
+// number ranges of the step inputs (field widths as static_asserts, commands at the edges).
 //
 //   run_control_test
 //
 // Prints one line per failed expectation and exits 1; on success prints the count.
 #include <cstdio>
+#include <limits>
 #include <string>
+#include <type_traits>
 
 #include "../common/messages.h"
 #include "../common/params.h"
@@ -26,6 +29,66 @@ constexpr std::int32_t kForceSrc = 300;
 constexpr std::int32_t kStranger = 999;
 constexpr std::uint64_t kMaxAgeNs = static_cast<std::uint64_t>(p::forceMaxAgeMs) * 1000000ull;
 constexpr std::uint64_t kNow = 5000000000ull;
+
+constexpr std::uint32_t kU32Max = std::numeric_limits<std::uint32_t>::max();
+
+// ---- representation: the field types against the bounds of lean/Steadyhand/Bounds.lean ----
+//
+// `Bounded` and `State.Fits` there give an upper bound for every number of a state the
+// model can reach; `Input.Fits` is what the model assumes of an input. Each C++ field
+// must be an unsigned type that holds its bound. kJointMax is `jointMax` of Bounds.lean.
+
+constexpr std::uint64_t kJointMax = 900;
+
+template <class T>
+constexpr bool holds(std::uint64_t bound) {
+    return std::is_integral_v<T> && std::is_unsigned_v<T> && !std::is_same_v<T, bool> &&
+           std::numeric_limits<T>::max() >= bound;
+}
+// A message field copied into a step input: unsigned and no wider than its destination.
+template <class From, class To>
+constexpr bool copiesInto() {
+    return std::is_integral_v<From> && std::is_unsigned_v<From> && std::is_unsigned_v<To> &&
+           std::numeric_limits<From>::digits <= std::numeric_limits<To>::digits;
+}
+
+// State: counters stop at counterMax (satSucc).
+static_assert(holds<decltype(State::ticksSinceValid)>(p::counterMax));
+static_assert(holds<decltype(State::holdTicks)>(p::counterMax));
+static_assert(holds<decltype(State::validStreak)>(p::counterMax));
+static_assert(holds<decltype(State::releaseStreak)>(p::counterMax));
+// State: the target and a pending candidate are gesture numbers below nGestures.
+static_assert(holds<decltype(State::target)>(p::nGestures - 1));
+static_assert(holds<decltype(State::pendingTarget)>(p::nGestures - 1));
+// Joints: at most kJointMax, and the unguarded `cur + rate` in step.cpp must fit as well.
+static_assert(holds<decltype(Joints::thumb)>(kJointMax + p::maxJointRate));
+static_assert(holds<decltype(Joints::index)>(kJointMax + p::maxJointRate));
+static_assert(holds<decltype(Joints::middle)>(kJointMax + p::maxJointRate));
+static_assert(holds<decltype(Joints::ring)>(kJointMax + p::maxJointRate));
+static_assert(holds<decltype(Joints::little)>(kJointMax + p::maxJointRate));
+static_assert(kJointMax + p::relaxJointRate <= kJointMax + p::maxJointRate);
+// State: copied from inputs, so anything below 2^32.
+static_assert(holds<decltype(State::lastSeq)>(kU32Max));
+static_assert(holds<decltype(State::lastForce)>(kU32Max));
+// Input: anything below 2^32.
+static_assert(holds<decltype(Input::seq)>(kU32Max));
+static_assert(holds<decltype(Input::gesture)>(kU32Max));
+static_assert(holds<decltype(Input::confidence)>(kU32Max));
+static_assert(holds<decltype(Input::force)>(kU32Max));
+// Output: the force limit is at most forceCap (force_cap in Proofs.lean).
+static_assert(holds<decltype(Output::forceLimit)>(p::forceCap));
+static_assert(std::is_same_v<decltype(Output::joints), Joints>);
+static_assert(std::is_same_v<decltype(State::joints), Joints>);
+// Wrapper rule 1: message fields are no wider than the input fields they are copied into.
+static_assert(copiesInto<decltype(msg::Command::seq), decltype(Input::seq)>());
+static_assert(copiesInto<decltype(msg::Command::gesture), decltype(Input::gesture)>());
+static_assert(copiesInto<decltype(msg::Command::confidence), decltype(Input::confidence)>());
+static_assert(copiesInto<decltype(msg::Force::value), decltype(Input::force)>());
+// The parameters themselves (params_fit in Bounds.lean, on the C++ constants).
+static_assert(p::counterMax < kU32Max && p::forceSensorMax < kU32Max);
+static_assert(p::deadlineTicks < p::counterMax && p::holdTimeout < p::counterMax &&
+              p::recoverN < p::counterMax && p::startupN < p::counterMax &&
+              p::releaseStreak < p::counterMax);
 
 int checks = 0;
 int failures = 0;
@@ -109,6 +172,42 @@ Lifecycle running() {
     return lc;
 }
 
+// ---- input ranges: the largest numbers a message can carry reach step() unchanged ----
+
+void inputRanges() {
+    struct Case {
+        const char* name;
+        std::uint32_t seq, gesture, confidence;
+    };
+    const Case cases[] = {
+        {"seq at the largest 32-bit number", kU32Max, 2, 30000},
+        {"gesture at the largest 32-bit number", 1, kU32Max, 30000},
+        {"confidence at the largest 32-bit number", 1, 2, kU32Max},
+        {"all three at the largest 32-bit number", kU32Max, kU32Max, kU32Max},
+        {"all three zero", 0, 0, 0},
+    };
+    for (const Case& c : cases) {
+        const std::string name = std::string("range: ") + c.name;
+        Lifecycle lc = running();
+        RunEvent e = command(c.seq);
+        e.command.gesture = c.gesture;
+        e.command.confidence = c.confidence;
+        const rc::Effects fx = rc::handle(lc, e, kNow);
+        expect(fx.reply == ReplyKind::Ok && fx.input && fx.input->kind == InputKind::Command,
+               name + ": handed to step() as a command");
+        expect(fx.input && fx.input->seq == c.seq && fx.input->gesture == c.gesture &&
+                   fx.input->confidence == c.confidence,
+               name + ": the input carries the same three values");
+        expect(lc.run == msg::Run::Running && !fx.runFailed, name + ": the run goes on");
+    }
+    {   // a force value above the sensor maximum never becomes a step input, up to the top
+        Lifecycle lc = running();
+        const rc::Effects fx = rc::handle(lc, force(11, kNow, kU32Max), kNow);
+        expect(!fx.input && fx.runFailed && lc.failReason == msg::FailReason::ForceRange,
+               "range: force at the largest 32-bit number fails the run, no step input");
+    }
+}
+
 // ---- force validation: each rejection reason at its boundary and one step inside ----
 
 struct ForceCase {
@@ -146,6 +245,7 @@ void forceValidation() {
         {"value one under the sensor maximum", 11, now, p::forceSensorMax - 1, size, F::None},
         {"value at the sensor maximum", 11, now, p::forceSensorMax, size, F::None},
         {"value one over the sensor maximum", 11, now, p::forceSensorMax + 1, size, F::ForceRange},
+        {"value at the largest 32-bit number", 11, now, kU32Max, size, F::ForceRange},
         // order of the checks when several fail at once
         {"malformed wins over everything", 10, now + 1, p::forceSensorMax + 1, size - 1, F::ForceMalformed},
         {"order wins over timestamp", 10, now + 1, p::forceSensorMax + 1, size, F::ForceOrder},
@@ -519,6 +619,7 @@ int main() {
     tickStaleness();
     sessions();
     lifecycle();
+    inputRanges();
     if (failures != 0) {
         printf("run_control_test: %d of %d expectation(s) FAILED\n", failures, checks);
         return 1;
