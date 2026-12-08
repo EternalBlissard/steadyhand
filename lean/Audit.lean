@@ -13,3 +13,6 @@ anything but `propext`, `Classical.choice` and `Quot.sound`.
 #print axioms Steadyhand.reachable_fresh
 #print axioms Steadyhand.active_only_by_streak
 #print axioms Steadyhand.held_target_change
+#print axioms Steadyhand.streak_counts_valid
+#print axioms Steadyhand.attempt_broken
+#print axioms Steadyhand.active_after_streak

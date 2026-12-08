@@ -38,10 +38,43 @@ What these do not state:
   this file.
 - Nothing is said about which commands count as valid beyond `validCommand` in `Step.lean`.
 
-## 3. No premature recovery: step level only
+## 3. No premature recovery: proved, over traces, as a count of commands
 
-`active_only_by_streak` is a statement about one step. The trace-level statement (the
-streak counts consecutive valid commands since the last reset) is not done.
+The count. `Counted s n` says that `s` is reached from `State.init` by some sequence of
+inputs, and that `n` is the count kept along that sequence by `countAfter`: it starts at 0;
+after each input it is 0 if the state after the step is not in `recovering`; otherwise it
+grows by one if the input was a command with `validCommand = true`, and stays as it was
+for any other input. `reachable_counted`: every reachable state has such a count.
+
+`streak_counts_valid`: if `Counted s n` and `s` is in `recovering`, then `validStreak = n`,
+`1 ≤ n` and `n < recoverThreshold`; in every other mode `validStreak = 0` and `n = 0`.
+
+`attempt_broken`: for every state in `recovering` (reachable or not), a rejected command, a
+session replacement, or a command with `validCommand = false` leaves the supervisor in a
+safe mode. The attempt is over and its count is 0, so none of these inputs can lie between
+two counted commands of one attempt.
+
+`active_after_streak`: if `Counted s n`, `s` is not in `active` and one step ends in
+`active`, then the input was a command with `validCommand = true` and
+`recoverThreshold ≤ n + 1`. `recoverThreshold` is `startupN` before the first activation
+and `recoverN` afterwards. The step-level theorem `active_only_by_streak` is used for this
+and stays as it was.
+
+What these do not state:
+
+- The reset is read from the model's mode: the count is 0 whenever the state after a step
+  is not in `recovering`. It is not defined from the inputs alone. Which ticks end an
+  attempt is therefore part of the model: a tick whose command age crosses the deadline
+  does (`crossing_tick`); the tick that crosses the hold timeout also does in `tickModes`,
+  but no theorem here is named for it.
+- "In a row" means no rejected command, invalid command or session replacement in between.
+  Ticks and force readings that leave the mode `recovering` may lie between the counted
+  commands.
+- The count is a number of commands, not a time.
+- "Valid" means `validCommand` in `Step.lean` only. Wrapper admission is outside.
+- `validStreak` is counted with `satSucc`. The equality relies on `startupN` and `recoverN`
+  being below `counterMax` (`startupN_lt_counterMax`, `recoverN_lt_counterMax`, checked on
+  the generated values 3, 5 and 65535; the build fails if they stop holding).
 
 ## 4. Held-target change gating: step level only
 
@@ -54,7 +87,9 @@ These are statements about `step` only. They say nothing about the QNX wrapper,
 timers, the compiler, the simulator or the classifier.
 
 `make proofs` (`tests/check_proofs.py`) fails if any Lean source uses `sorry`, or if one of
-the five theorems named above depends on an axiom other than `propext`,
+the eight audited theorems (`force_cap`, `crossing_tick`, `reachable_fresh`,
+`active_only_by_streak`, `held_target_change`, `streak_counts_valid`, `attempt_broken`,
+`active_after_streak`) depends on an axiom other than `propext`,
 `Classical.choice` and `Quot.sound`. The audited list is `lean/Audit.lean`.
 -/
 
@@ -330,6 +365,292 @@ theorem active_only_by_streak (s : State) (i : Input) (h0 : s.mode ≠ .active)
     · have h' := stepRejected_active _ h
       rw [noteSeq_mode] at h'
       exact absurd h' h0
+
+/-! ## Property 3 over traces: the streak counts the valid commands of the attempt -/
+
+/-- The count of valid commands in the current recovery attempt after input `i`, met in
+    state `s` with count `n`. If the state after the step is not `recovering`, no attempt
+    is in progress and the count is 0 (the reset). Otherwise a command with
+    `validCommand = true` adds one, and any other input leaves the count alone. Defined
+    from the inputs and the mode only; it never reads `validStreak`. -/
+def countAfter (s : State) (i : Input) (n : Nat) : Nat :=
+  if (step s i).1.mode = .recovering then
+    match i with
+    | .command seq g c => if s.validCommand seq g c = true then n + 1 else n
+    | _ => n
+  else 0
+
+/-- `Counted s n`: `s` is reachable from `State.init` by a sequence of inputs along which
+    the count of `countAfter`, started at 0, ends at `n`. -/
+inductive Counted : State → Nat → Prop where
+  | init : Counted State.init 0
+  | step (s : State) (n : Nat) (i : Input) :
+      Counted s n → Counted (step s i).1 (countAfter s i n)
+
+/-- Every reachable state carries a count. -/
+theorem reachable_counted (s : State) (h : Reachable s) : ∃ n, Counted s n := by
+  induction h with
+  | init => exact ⟨0, .init⟩
+  | step s i _ ih =>
+    obtain ⟨n, hn⟩ := ih
+    exact ⟨_, .step s n i hn⟩
+
+/-- The recovery thresholds are below the counter's saturation point, so a streak below
+    the threshold is counted without saturating. Checked on the generated values: the
+    build fails if `Params.lean` stops satisfying it. -/
+theorem startupN_lt_counterMax : startupN < counterMax := by decide
+
+theorem recoverN_lt_counterMax : recoverN < counterMax := by decide
+
+theorem recoverThreshold_lt_counterMax (s : State) : s.recoverThreshold < counterMax := by
+  unfold State.recoverThreshold
+  split
+  · exact startupN_lt_counterMax
+  · exact recoverN_lt_counterMax
+
+/-- The invariant carried along a counted trace. -/
+def StreakInv (s : State) (n : Nat) : Prop :=
+  (s.mode = .recovering → s.validStreak = n ∧ 1 ≤ n ∧ n < s.recoverThreshold) ∧
+  (s.mode ≠ .recovering → s.validStreak = 0 ∧ n = 0)
+
+/-- `t` has the mode, streak and startup flag of `s`. -/
+def Keeps (s t : State) : Prop :=
+  t.mode = s.mode ∧ t.validStreak = s.validStreak ∧ t.startup = s.startup
+
+/-- `t` is outside `recovering` with a cleared streak. -/
+def Cleared (t : State) : Prop := t.mode ≠ .recovering ∧ t.validStreak = 0
+
+/-- A step that counts nothing: it keeps mode, streak and startup flag, or it ends
+    outside `recovering` with the streak cleared. -/
+def Uncounted (s t : State) : Prop := Keeps s t ∨ Cleared t
+
+theorem Uncounted.of_keeps {s t u : State} (h1 : Keeps s t) (h2 : Uncounted t u) :
+    Uncounted s u := by
+  rcases h2 with ⟨a, b, c⟩ | h
+  · exact Or.inl ⟨a.trans h1.1, b.trans h1.2.1, c.trans h1.2.2⟩
+  · exact Or.inr h
+
+theorem inv_of_uncounted {s t : State} {n : Nat} (hi : StreakInv s n)
+    (hu : Uncounted s t) : StreakInv t (if t.mode = .recovering then n else 0) := by
+  rcases hu with ⟨hm, hv, hs⟩ | ⟨hm, hv⟩
+  · by_cases hr : s.mode = .recovering
+    · have hr' : t.mode = .recovering := hm.trans hr
+      obtain ⟨h1, h2, h3⟩ := hi.1 hr
+      rw [if_pos hr']
+      refine ⟨fun _ => ⟨hv.trans h1, h2, ?_⟩, fun h => absurd hr' h⟩
+      have e : t.recoverThreshold = s.recoverThreshold := by
+        unfold State.recoverThreshold
+        rw [hs]
+      rw [e]
+      exact h3
+    · have hr' : t.mode ≠ .recovering := by rw [hm]; exact hr
+      rw [if_neg hr']
+      exact ⟨fun h => absurd h hr', fun _ => ⟨hv.trans (hi.2 hr).1, rfl⟩⟩
+  · rw [if_neg hm]
+    exact ⟨fun h => absurd h hm, fun _ => ⟨hv, rfl⟩⟩
+
+theorem backToOrigin_cleared (s : State) : Cleared s.backToOrigin := by
+  unfold State.backToOrigin
+  split <;> exact ⟨(by intro h; cases h), rfl⟩
+
+theorem toFallback_cleared (s : State) : Cleared s.toFallback.1 := by
+  unfold State.toFallback
+  split <;> exact ⟨(by intro h; cases h), rfl⟩
+
+theorem tickModes_uncounted (s : State) : Uncounted s (tickModes s).1 := by
+  unfold tickModes
+  split <;> rename_i hm
+  · split
+    · exact Or.inr (toFallback_cleared s)
+    · exact Or.inl ⟨rfl, rfl, rfl⟩
+  · split
+    · exact Or.inr ⟨(by intro h; cases h), rfl⟩
+    · exact Or.inl ⟨rfl, rfl, rfl⟩
+  · exact Or.inl ⟨rfl, rfl, rfl⟩
+  · split
+    · split
+      · exact Or.inr ⟨(by intro h; cases h), rfl⟩
+      · split
+        · exact Or.inr (backToOrigin_cleared _)
+        · exact Or.inl ⟨rfl, rfl, rfl⟩
+    · split
+      · exact Or.inr (backToOrigin_cleared _)
+      · exact Or.inl ⟨rfl, rfl, rfl⟩
+
+theorem stepTick_uncounted (s : State) : Uncounted s (step s .tick).1 :=
+  tickModes_uncounted s.aged
+
+theorem stepRejected_uncounted (s : State) : Uncounted s (stepRejected s).1 := by
+  unfold stepRejected
+  split
+  · exact Or.inl ⟨rfl, rfl, rfl⟩
+  · exact Or.inr (backToOrigin_cleared s)
+  · exact Or.inl ⟨rfl, rfl, rfl⟩
+  · exact Or.inl ⟨rfl, rfl, rfl⟩
+
+theorem noteSeq_keeps (s : State) (seq : Nat) : Keeps s (s.noteSeq seq) := by
+  unfold State.noteSeq
+  split
+  · exact ⟨rfl, rfl, rfl⟩
+  · split <;> exact ⟨rfl, rfl, rfl⟩
+
+theorem stepForce_uncounted (s : State) (v : Nat) : Uncounted s (stepForce s v) := by
+  unfold stepForce
+  split
+  · split <;> exact Or.inl ⟨rfl, rfl, rfl⟩
+  all_goals exact Or.inl ⟨rfl, rfl, rfl⟩
+
+theorem stepReplace_uncounted (s : State) : Uncounted s (stepReplace s) := by
+  unfold stepReplace
+  split <;> rename_i hm
+  · exact Or.inr (toFallback_cleared _)
+  · exact Or.inr (backToOrigin_cleared _)
+  · exact Or.inr ⟨(by show s.mode ≠ .recovering; rw [hm]; intro h; cases h), rfl⟩
+  · exact Or.inr ⟨(by show s.mode ≠ .recovering; rw [hm]; intro h; cases h), rfl⟩
+
+theorem stepActiveCommand_keeps (s : State) (g : Nat) : Keeps s (stepActiveCommand s g).1 := by
+  unfold stepActiveCommand
+  split
+  · exact ⟨rfl, rfl, rfl⟩
+  · split
+    · split <;> exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl⟩
+
+/-- A counted command either completes the threshold and enters `active` with the streak
+    cleared, or stays in `recovering` with the streak it was given. -/
+theorem stepRecoveryCommand_cases (s : State) (o : Origin) (k : Nat) :
+    (s.recoverThreshold ≤ k ∧ (stepRecoveryCommand s o k).1.mode = .active ∧
+      (stepRecoveryCommand s o k).1.validStreak = 0) ∨
+    (¬ s.recoverThreshold ≤ k ∧ (stepRecoveryCommand s o k).1.mode = .recovering ∧
+      (stepRecoveryCommand s o k).1.validStreak = k ∧
+      (stepRecoveryCommand s o k).1.startup = s.startup) := by
+  by_cases h : s.recoverThreshold ≤ k
+  · refine Or.inl ⟨h, ?_, ?_⟩ <;> (unfold stepRecoveryCommand; rw [if_pos h])
+  · refine Or.inr ⟨h, ?_, ?_, ?_⟩ <;> (unfold stepRecoveryCommand; rw [if_neg h])
+
+theorem stepRecoveryCommand_inv (s : State) (o : Origin) (n : Nat) :
+    StreakInv (stepRecoveryCommand s o (n + 1)).1
+      (if (stepRecoveryCommand s o (n + 1)).1.mode = .recovering then n + 1 else 0) := by
+  rcases stepRecoveryCommand_cases s o (n + 1) with ⟨_, ha, hv⟩ | ⟨hk, hr, hv, hs⟩
+  · have hne : (stepRecoveryCommand s o (n + 1)).1.mode ≠ .recovering := by
+      rw [ha]; intro h; cases h
+    rw [if_neg hne]
+    exact ⟨fun h => absurd h hne, fun _ => ⟨hv, rfl⟩⟩
+  · rw [if_pos hr]
+    refine ⟨fun _ => ⟨hv, Nat.succ_le_succ (Nat.zero_le n), ?_⟩, fun h => absurd hr h⟩
+    have e : (stepRecoveryCommand s o (n + 1)).1.recoverThreshold = s.recoverThreshold := by
+      unfold State.recoverThreshold
+      rw [hs]
+    rw [e]
+    exact Nat.lt_of_not_le hk
+
+theorem stepValid_inv (s : State) (g n : Nat) (hi : StreakInv s n) :
+    StreakInv (stepValid s g).1
+      (if (stepValid s g).1.mode = .recovering then n + 1 else 0) := by
+  unfold stepValid
+  split <;> rename_i hm
+  · have hk := stepActiveCommand_keeps s g
+    have hne : (stepActiveCommand s g).1.mode ≠ .recovering := by
+      rw [hk.1, hm]; intro h; cases h
+    have hs : s.mode ≠ .recovering := by rw [hm]; intro h; cases h
+    rw [if_neg hne]
+    exact ⟨fun h => absurd h hne, fun _ => ⟨hk.2.1.trans (hi.2 hs).1, rfl⟩⟩
+  · have hs : s.mode ≠ .recovering := by rw [hm]; intro h; cases h
+    have h0 : n = 0 := (hi.2 hs).2
+    subst h0
+    exact stepRecoveryCommand_inv s .hold 0
+  · have hs : s.mode ≠ .recovering := by rw [hm]; intro h; cases h
+    have h0 : n = 0 := (hi.2 hs).2
+    subst h0
+    exact stepRecoveryCommand_inv s .relax 0
+  · obtain ⟨h1, _, h3⟩ := hi.1 hm
+    have e : satSucc s.validStreak = n + 1 := by
+      rw [h1]
+      unfold satSucc
+      rw [if_pos (Nat.lt_trans h3 (recoverThreshold_lt_counterMax s))]
+    rw [e]
+    exact stepRecoveryCommand_inv s s.origin n
+
+theorem stepCommand_inv (s : State) (seq g c n : Nat) (hi : StreakInv s n) :
+    StreakInv (stepCommand s seq g c).1
+      (if (stepCommand s seq g c).1.mode = .recovering then
+        (if s.validCommand seq g c = true then n + 1 else n) else 0) := by
+  by_cases hv : s.validCommand seq g c = true
+  · have e : stepCommand s seq g c =
+        stepValid { s with lastSeq := some seq, ticksSinceValid := 0 } g := by
+      unfold stepCommand
+      rw [if_pos hv]
+    rw [e, if_pos hv]
+    exact stepValid_inv _ g n hi
+  · have e : stepCommand s seq g c = stepRejected (s.noteSeq seq) := by
+      unfold stepCommand
+      rw [if_neg hv]
+    rw [e, if_neg hv]
+    exact inv_of_uncounted hi
+      (Uncounted.of_keeps (noteSeq_keeps s seq) (stepRejected_uncounted _))
+
+theorem counted_inv (s : State) (n : Nat) (h : Counted s n) : StreakInv s n := by
+  induction h with
+  | init => exact ⟨fun h => (by cases h), fun _ => ⟨rfl, rfl⟩⟩
+  | step s n i _ ih =>
+    cases i with
+    | tick => exact inv_of_uncounted ih (stepTick_uncounted s)
+    | command seq g c => exact stepCommand_inv s seq g c n ih
+    | rejected => exact inv_of_uncounted ih (stepRejected_uncounted s)
+    | force v => exact inv_of_uncounted ih (stepForce_uncounted s v)
+    | replaceSession => exact inv_of_uncounted ih (stepReplace_uncounted s)
+
+/-- Along any trace from `State.init`: in `recovering`, `validStreak` equals the count of
+    valid commands of the current attempt, which is at least 1 and below the threshold;
+    in every other mode both `validStreak` and the count are 0. -/
+theorem streak_counts_valid (s : State) (n : Nat) (h : Counted s n) :
+    (s.mode = .recovering → s.validStreak = n ∧ 1 ≤ n ∧ n < s.recoverThreshold) ∧
+    (s.mode ≠ .recovering → s.validStreak = 0 ∧ n = 0) :=
+  counted_inv s n h
+
+theorem stepRejected_recovering_safe (s : State) (hr : s.mode = .recovering) :
+    (stepRejected s).1.mode.safe = true := by
+  unfold stepRejected
+  split <;> rename_i hm
+  · exact absurd (hr.symm.trans hm) (by decide)
+  · exact backToOrigin_safe _
+  · exact absurd (hr.symm.trans hm) (by decide)
+  · exact absurd (hr.symm.trans hm) (by decide)
+
+/-- From `recovering`, a rejected command, a session replacement or a command that is not
+    valid ends in a safe mode: the attempt is over, and by `countAfter` the count is 0.
+    So no such input lies between two counted commands of one attempt. -/
+theorem attempt_broken (s : State) (i : Input) (hr : s.mode = .recovering)
+    (hi : i = .rejected ∨ i = .replaceSession ∨
+      ∃ seq g c, i = .command seq g c ∧ s.validCommand seq g c = false) :
+    (step s i).1.mode.safe = true := by
+  rcases hi with rfl | rfl | ⟨seq, g, c, rfl, hv⟩
+  · exact stepRejected_recovering_safe s hr
+  · exact stepReplace_safe s
+  · show (stepCommand s seq g c).1.mode.safe = true
+    unfold stepCommand
+    rw [if_neg (fun h => by rw [hv] at h; cases h)]
+    exact stepRejected_recovering_safe _ (by rw [noteSeq_mode]; exact hr)
+
+theorem streakAfter_le (s : State) (n : Nat) (hi : StreakInv s n) :
+    s.streakAfter ≤ n + 1 := by
+  unfold State.streakAfter
+  split <;> rename_i hm
+  · rw [(hi.1 hm).1]
+    unfold satSucc
+    split <;> omega
+  · exact Nat.succ_le_succ (Nat.zero_le n)
+
+/-- Property 3 over traces. On a state reached with count `n`, the only way into `active`
+    from another mode is a valid command that brings the count of valid commands of the
+    current attempt to at least `recoverThreshold`: `startupN` before the first
+    activation, `recoverN` afterwards. -/
+theorem active_after_streak (s : State) (n : Nat) (i : Input) (hc : Counted s n)
+    (h0 : s.mode ≠ .active) (h1 : (step s i).1.mode = .active) :
+    ∃ seq g c, i = .command seq g c ∧ s.validCommand seq g c = true ∧
+      s.recoverThreshold ≤ n + 1 := by
+  obtain ⟨seq, g, c, hi, hv, ht⟩ := active_only_by_streak s i h0 h1
+  exact ⟨seq, g, c, hi, hv, Nat.le_trans ht (streakAfter_le s n (counted_inv s n hc))⟩
 
 /-! ## Property 4: held-target change gating (step level) -/
 
