@@ -131,7 +131,8 @@ What these do not state:
 ## Exclusions and audit
 
 These are statements about `step` only. They say nothing about the QNX wrapper,
-timers, the compiler, the simulator or the classifier.
+timers, the compiler, the simulator or the classifier. What is outside for each of these,
+and how much of `step.cpp` the trace replay runs, is written down in `docs/correspondence.md`.
 
 `make proofs` (`tests/check_proofs.py`) fails if any Lean source uses `sorry`, or if one of
 the thirteen audited theorems depends on an axiom other than `propext`, `Classical.choice`

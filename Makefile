@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -118,6 +118,16 @@ model-parity-qnx: build/model_parity_test build/qnx/model_parity_test   ## featu
 trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C++ twin
 	./build/trace_replay < build/trace.txt
 
+# The same replay on a host build with coverage counters (-O0, so that a source branch is a
+# branch of the binary). Fails when a line or branch of supervisor/step.cpp is not run by
+# the traces and is not in tests/step_coverage_allowed.txt. See docs/correspondence.md.
+build/coverage/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h common/params.h
+	mkdir -p build/coverage
+	$(CXX) -std=c++20 -O0 --coverage -Wall -Wextra -Werror -o $@ tests/trace_replay.cpp supervisor/step.cpp
+
+coverage: build/trace.txt build/coverage/trace_replay   ## every line and branch of step.cpp is run by the traces
+	python3 tests/check_step_coverage.py
+
 build/qnx/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h common/params.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
@@ -178,7 +188,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
+test-host: proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.

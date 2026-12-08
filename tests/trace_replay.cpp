@@ -6,15 +6,22 @@
 // Exits 1 at the first mismatch, printing the line number and both values. Exits 1 with
 // the line number as well when a line holds a number no 32-bit field can represent (above
 // 2^32 - 1, below -1, or -1 where the format has no "none"). On success
-// prints the number of steps and which events and mode changes the traces exercised.
-// A missing event or mode change is reported and also fails the run, so a trace file
-// that stops covering a transition cannot pass silently.
+// prints the number of steps and which events, mode changes and inputs the traces
+// exercised: every event, every expected mode change, each of the five input kinds, and
+// each input kind in each of the four modes (the mode before the step, 20 pairs).
+// A missing event, mode change, input kind or pair is reported and also fails the run, so
+// a trace file that stops covering one cannot pass silently. Which lines and branches of
+// step.cpp the traces run is measured separately (`make coverage`). One branch outcome is
+// counted here because that measurement cannot see it: a tick that finds the command age
+// already at counterMax, where the saturating successor of step.cpp keeps the number as it
+// is (g++ compiles that conditional without a branch, so gcov has no record of it).
 #include <array>
 #include <cstdio>
 #include <iostream>
 #include <sstream>
 #include <string>
 
+#include "../common/params.h"
 #include "../supervisor/step.h"
 
 using namespace steadyhand;
@@ -28,6 +35,9 @@ constexpr int kEventField = 27;
 constexpr long long kU32Max = 4294967295LL;
 constexpr int kEvents = 9;
 constexpr int kModes = 4;
+constexpr int kKinds = 5;
+const char* const kKindNames[kKinds] = {"tick", "command", "rejected", "force",
+                                        "replaceSession"};
 const char* const kModeNames[kModes] = {"ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING"};
 const char* const kEventNames[kEvents] = {
     "enteredHold", "enteredRelax", "holdTimeout", "recoveryStarted", "recoveryFailed",
@@ -68,6 +78,9 @@ int main() {
     State state = initialState();
     std::array<long, kEvents> events{};
     long changes[kModes][kModes] = {};
+    long kinds[kKinds] = {};
+    long kindInMode[kKinds][kModes] = {};
+    long saturatedTicks = 0;
     long steps = 0, traces = 0, lineNo = 0;
     std::string line;
 
@@ -153,6 +166,9 @@ int main() {
         wantOut.event = static_cast<Event>(v[27]);
 
         const Mode before = state.mode;
+        if (input.kind == InputKind::Tick && state.ticksSinceValid == params::counterMax) {
+            ++saturatedTicks;
+        }
         const StepResult got = step(state, input);
         if (!(got.state == want) || !(got.output == wantOut)) {
             std::fprintf(stderr,
@@ -165,6 +181,8 @@ int main() {
         }
         state = got.state;
         ++steps;
+        ++kinds[static_cast<int>(input.kind)];
+        ++kindInMode[static_cast<int>(input.kind)][static_cast<int>(before)];
         if (got.output.event != Event::None) ++events[static_cast<int>(got.output.event)];
         if (before != state.mode) ++changes[static_cast<int>(before)][static_cast<int>(state.mode)];
     }
@@ -186,6 +204,19 @@ int main() {
             if (!kExpectedChange[a][b] && changes[a][b] != 0) complete = false;
         }
     }
+    for (int k = 0; k < kKinds; ++k) {
+        std::printf("  input %-14s %ld\n", kKindNames[k], kinds[k]);
+        if (kinds[k] == 0) complete = false;
+    }
+    for (int k = 0; k < kKinds; ++k) {
+        for (int m = 0; m < kModes; ++m) {
+            std::printf("  input %-14s in %-10s %ld\n", kKindNames[k], kModeNames[m],
+                        kindInMode[k][m]);
+            if (kindInMode[k][m] == 0) complete = false;
+        }
+    }
+    std::printf("  tick with the command age at counterMax %ld\n", saturatedTicks);
+    if (saturatedTicks == 0) complete = false;
     if (steps == 0) complete = false;
     if (!complete) {
         std::fprintf(stderr, "coverage incomplete or unexpected mode change\n");

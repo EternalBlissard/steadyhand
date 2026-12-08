@@ -1,0 +1,188 @@
+# Model and code: what the replay covers, and what it does not
+
+`lean/Steadyhand/Step.lean` is the model the proofs are about. `supervisor/step.cpp` is the
+code that runs. Nothing proves that the two compute the same values. They are compared by
+replaying traces: `lean/TraceGen.lean` runs the model and prints, for every step, the input
+and the state and output the model gives; `tests/trace_replay.cpp` feeds the same inputs to
+`step()` and compares the whole state and output after every step.
+
+This file says how much of `step.cpp` that replay runs, how that is checked, and what lies
+outside both the replay and the proofs. Every guest run mentioned here is a run in a QEMU
+guest (QNX 8.0) on a laptop, never on hardware.
+
+## The traces (8 December 2026)
+
+- 35 directed traces and 40 random ones (fixed seeds), 75 in all, 294247 steps.
+- `make trace`: host `g++`, `-O2`. 0 mismatches.
+- `make trace-qnx`: the same file through the QNX build (`q++`, `-O2`) in the guest. The
+  guest's report must equal the host's line for line. Not part of `make check`.
+
+## What is checked about coverage
+
+`make coverage` is part of `make test-host`, and so of `make check`. It fails on a gap.
+
+1. Counts kept by the replay itself (`tests/trace_replay.cpp`, so also in the guest). The
+   replay ends with status 1 when one of these is 0:
+   - each of the 9 events;
+   - each of the 8 mode changes the state machine can make; any other mode change fails too;
+   - each of the 5 input kinds (tick, command, rejected, force, replaceSession);
+   - each input kind in each of the 4 modes, the mode being the one before the step: 20
+     pairs;
+   - a tick that finds the command age already at `counterMax` (see "Limits", point 1).
+2. Lines: every line of `supervisor/step.cpp` that `gcov` reports as executable ran at least
+   once in a replay of the whole trace file. 193 lines.
+3. Branches: every branch outcome `gcov -b` reports for `step.cpp` was taken at least once.
+   104 outcomes.
+4. Gaps under 2 and 3 are accepted only from `tests/step_coverage_allowed.txt` (below).
+
+The checker is `tests/check_step_coverage.py`; its own tests are
+`tests/test_check_step_coverage.py`. Result of the day:
+`coverage: 193 lines, 104 branches, 14 allowed, 0 gaps`.
+
+### What the coverage report says about itself
+
+- Lines and branches are measured on a host `g++` 13 build at `-O0 --coverage`
+  (`build/coverage/trace_replay`). That build also replays with 0 mismatches.
+- The binary whose results are compared with the model is the `-O2` one. The QNX binary
+  replays the same traces in the guest. No coverage is measured for either of them.
+- "Branch" means a branch record of `gcov` at `-O0`. It is not MC/DC, and it is not a
+  statement about the machine code of the `-O2` or QNX binaries.
+
+### Limits of the measurement
+
+1. `satSucc` (`n < counterMax ? n + 1 : counterMax`) has no branch record: `g++` compiles
+   that conditional without a branch even at `-O0`, so `gcov` cannot tell whether a counter
+   ever stayed at `counterMax`. It is the only condition in `step.cpp` without a record
+   (checked by hand against the report of the day, not by the checker). The replay therefore
+   counts that outcome itself, for the command age; the other three counters that use
+   `satSucc` go through the same function. One directed trace reaches it (`counterMax + 10`
+   ticks); no random trace does.
+2. `case Mode::HoldSafe:` and `case Mode::RelaxSafe:` share one statement in `stepRejected`
+   and in `stepReplace`, and `gcov` has one record for the pair. The 20 input-and-mode
+   pairs show that both modes were seen for every input kind.
+3. `approach` calls `std::min` and `std::max`. Their two outcomes each (step reaches the
+   goal, or does not) are branches of the library header, not of `step.cpp`, and the checker
+   does not look at them. In the report of the day all four were taken.
+4. No single trace other than the saturation trace is needed for coverage: with any other
+   one of the 75 removed, the check still passes, because the random traces run the same
+   code. The directed traces alone leave six gaps (poses 3 and 4 as a target, and a
+   recovery from `relaxSafe` that misses the command deadline); the random traces close
+   them. Random traces alone leave only the saturation count at 0.
+
+### The allowed gaps
+
+`tests/step_coverage_allowed.txt`, 14 entries. An entry is matched by function name and
+source text, never by line number, and must name exactly one gap; an entry that names
+nothing, or two gaps, fails the check. A gap that some input can reach is closed with a
+directed trace, never with an entry.
+
+- 6 lines: the `return` after a `switch` that names every enumerator, in `limitFor`,
+  `tickModes`, `stepValid`, `stepRejected`, `stepReplace` and `step`. Every `case` returns,
+  so no input reaches the line.
+- 6 branches: the outcome "no `case` matched" of those same six `switch` statements. There
+  is no fifth `Mode` and no sixth `InputKind`; the replay refuses a trace line that names
+  one.
+- 2 branches: exception edges `g++` records for calls in `advanceJoints` and `step`. They
+  belong to no condition in the source. `step.cpp` has no `throw` and allocates nothing.
+
+No line or branch of `step.cpp` was found that an input could reach and the traces do not
+run, and none whose result differs from the model's.
+
+## What is outside the replay and the proofs
+
+The replay and the proofs are about `step()`: one input, one state, one result. Everything
+that decides which inputs `step()` gets, and when, is outside. So is everything that
+happens to its output.
+
+### 1. Wrapper
+
+Files: `supervisor/wrapper.cpp`, `supervisor/run_control.cpp`, `supervisor/event_ring.cpp`.
+
+Outside the replay and the proofs:
+
+- Sender and session authentication: who may send a command or a force reading. Identity
+  comes from the kernel's message information.
+- The run-level FAILED latch and the run lifecycle (waiting, running, failed, restart).
+  The latch is not a mode of the model: a failed run stops calling `step()`, and the mode
+  stays what it was.
+- Force freshness (`forceMaxAgeMs`), order, timestamp and range (`forceSensorMax`). A
+  reading that fails one of them fails the run and never becomes an input.
+- The order in which messages become inputs: one receive loop, inputs in the order
+  `MsgReceive` returns them.
+- Which message becomes which input kind, for example an authorized command of the wrong
+  length becoming `rejected`.
+- The event ring and the launcher's read-only requests.
+- Source receipts are not built yet (task T5g). When they are, the admission of a command
+  on a receipt will sit here, and this section and `make coverage` must be redone.
+- Sequence numbers run out, as the header of `lean/Steadyhand/Bounds.lean` states: after a
+  command with number 2^32 - 1 no later command of that session is valid, the supervisor
+  falls back at the deadline, and only a session replacement restarts the numbers. No
+  wrapper rule prevents or repairs this.
+
+Why: the wrapper has state the model does not have (identities, run id, clock readings),
+and it is not modelled.
+
+Checks that exist: `make run-control` (`tests/run_control_test.cpp`) and `make event-ring`
+(`tests/event_ring_test.cpp`) on the host. In the guest, `make scenarios`: the step log of
+each audit run is replayed through the model (`lake exe tracecheck`), compared with what
+the senders recorded (`tests/check_senders.py`), and for the scenario `trace-order` with the
+kernel's own order of receives (`tests/check_order.py`, `docs/trace.md`). These are tests on
+chosen scenarios, not proofs. No coverage is measured for the wrapper.
+
+### 2. Timer
+
+Outside: a tick is an input of the model. Nothing in the model or the proofs says that a
+tick arrives every 10 ms, on time, or at all. Property 2 is a bound in ticks, not in
+milliseconds.
+
+Why: the model has no clock.
+
+Checks that exist: `tests/check_ticks.py`, run by `make scenarios`, measures the spacing of
+ticks in the step log of two scenarios in the QEMU guest. That is a measurement of those
+runs. A general bound on tick lateness: not checked.
+
+### 3. Plant
+
+Files: `hand-sim/` (the simulated hand and its force source).
+
+Outside: the model sees a force number in a `force` input and gives joint targets and a
+force limit. It does not see the simulated hand, how the force reading comes about, or
+whether the hand obeys the limit. Property 1 bounds the limit the supervisor commands, not
+a force that is applied. The pose table in `step.cpp` (`pose`) is marked PROVISIONAL; the
+model has the same table, so the two agree, but the table itself is not a claim about a
+hand.
+
+Why: the plant is a separate process and is not modelled.
+
+Checks that exist: `make plant` (`tests/plant_test.cpp`) and `make telemetry` on the host,
+for the simulator's own rules. That a real hand behaves like the simulator: not checked.
+
+### 4. Compiler
+
+Outside: agreement between model and code is tested on 75 traces per binary (host `g++`,
+QNX `q++`), not proved for all inputs. No claim is made about the compilers, the C++
+library or the Lean toolchain. Coverage is measured on the host `-O0` build only.
+
+Why: testing shows agreement on the inputs that were run.
+
+Checks that exist: `make trace`, `make trace-qnx`, `make coverage`, and `lake exe
+tracecheck` on the step logs of the guest scenarios. Equivalence of the compiled code and
+the model: not checked.
+
+### 5. Classifier
+
+Files: `classifier/`.
+
+Outside: the classifier is untrusted. The model takes a gesture number, a sequence number
+and a confidence as given; whether the gesture is what the person intended is not a
+question the model can ask. Two behaviours live in the classifier and nowhere in the model:
+while it predicts wrist extension it keeps sending the last finger gesture
+(`classifier/hold.h`); and a respawned classifier starts by sending rest, so a grip may be
+released after `releaseStreak` such commands.
+
+Why: the supervisor exists so that the classifier need not be trusted. The properties hold
+for any sequence of commands.
+
+Checks that exist: `make classifier` (`tests/classifier_test.cpp`), `make model-parity` and
+`make model-parity-qnx` for the classifier's own arithmetic. The respawn during wrist
+extension as a scenario in the guest: not checked.

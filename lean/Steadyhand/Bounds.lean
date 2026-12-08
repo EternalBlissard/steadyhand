@@ -83,7 +83,8 @@ rule that prevents or repairs the exhaustion. A directed trace in `TraceGen.lean
 
 - These are statements about the Lean model. That `step.cpp` computes the same values is
   checked by replaying traces (`tests/trace_replay.cpp`), not proved. How much of
-  `step.cpp` the traces reach is a separate question and is not answered here.
+  `step.cpp` the traces reach is a separate question and is not answered here. It is
+  answered in `docs/correspondence.md` (`make coverage`).
 - Nothing is modelled or proved about `uint32_t` arithmetic itself, about the wrapper's own
   counters (run id, sample numbers, generation, statistics), timers or the event ring.
 - `Bounded` gives upper bounds only. It does not say that a counter equals anything.
