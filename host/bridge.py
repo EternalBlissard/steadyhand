@@ -13,13 +13,23 @@ The first two lines on stdout are
 
 Telemetry side. One connection at a time; a new one replaces the old. Nothing is ever written
 to it. A line that is not a v1 object with the keys of telemetry.h, or whose "seq" is not above
-the last one of the same connection, is counted ("bad") and dropped.
+the last one of the same connection, is counted ("bad") and dropped. So is an unfinished line
+longer than 4096 bytes.
 
 Launcher side, with --launcher-lines -: the stdout of `launcher -s` on the bridge's stdin, read
 by a thread that only reads. Lines starting "@status " or "@events " (launcher/status_lines.h)
 are taken; a line starting "@" that is not acceptable is counted ("bad") and dropped; every
 other line goes to the bridge's stderr unchanged. Nothing is ever written to the launcher. At
 the end of the input the last status stays and ages.
+
+Dropped lines. The first 8 lines dropped since the bridge started, telemetry and "@" lines
+together, are each reported as one line on the bridge's stderr:
+
+    bridge: dropped telemetry line (bad 3): seq 41 not above 41: '{"v":1,"seq":41,...' (cut, 212 chars)
+
+with the value of "bad" after the drop, the reason, and at most the first 200 characters of the
+line, escaped, with its whole length when it was cut. The ninth drop gives one line saying that
+further drops are only counted; after that nothing more is written about drops.
 
 HTTP side. GET / and /dashboard.html give the page, GET /stream the event stream, POST /restart
 asks for a restart (below). Nothing else is served and no other request changes the bridge's
@@ -68,7 +78,8 @@ Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
   source the launcher's, once it sent a status line; --source before that
   skipped  hand-sim's own count from the newest line: snapshots its force loop could not
            hand to its telemetry thread. Since that hand-sim started.
-  bad      telemetry lines and "@" lines the bridge dropped since the bridge started
+  bad      telemetry lines and "@" lines the bridge dropped since the bridge started; the
+           first 8 of them are reported on the bridge's stderr (above)
 
 No loss is inferred from jumps in "seq": hand-sim sends about every second sample, and the two
 periods drift against each other, so a jump says nothing by itself.
@@ -134,6 +145,8 @@ FRAME_MIN_S = 0.050      # at most one frame per this time and client
 IDLE_S = 1.0             # a comment goes out after this long without anything else
 CLIENT_SEND_TIMEOUT_S = 5.0
 LINE_LIMIT = 4096        # an unfinished line longer than this is dropped (kLineMax is 400)
+REPORT_LIMIT = 8         # dropped lines reported on stderr per bridge process; later ones are only counted
+REPORT_CHARS = 200       # at most this much of a dropped line in its report
 
 STATUS_KEYS = ("v", "ms", "tickMs", "source", "runId", "run", "failReason", "mode", "target", "refused", "held")
 STATUS_COUNTERS = ("ms", "tickMs", "runId", "target", "refused", "held")
@@ -168,43 +181,77 @@ def is_count(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def parse_line(text, last_seq):
-    """The telemetry line as a dict, or None when it is not acceptable."""
+def shown(value):
+    """A value of a dropped line for its report: as JSON, ASCII only, cut short."""
+    text = json.dumps(value, separators=(",", ":"))
+    return text if len(text) <= 40 else text[:40] + "..."
+
+
+def check_object(text, keys):
+    """(the JSON object of `text`, None) when it has exactly `keys` and "v" is 1, else
+    (None, why not)."""
     try:
         line = json.loads(text)
     except ValueError:
-        return None
-    if not isinstance(line, dict) or set(line) != set(KEYS) or line["v"] != 1:
-        return None
-    if not all(is_count(line[key]) for key in COUNTERS) or line["run"] not in RUN_NAMES:
-        return None
+        return None, "not JSON"
+    if not isinstance(line, dict):
+        return None, "not a JSON object"
+    if set(line) != set(keys):
+        parts = [word + " " + ", ".join(ascii(key) for key in sorted(names))
+                 for word, names in (("missing", set(keys) - set(line)), ("extra", set(line) - set(keys))) if names]
+        return None, ("keys differ: " + "; ".join(parts))[:REPORT_CHARS]
+    if line["v"] != 1:
+        return None, f'"v" is {shown(line["v"])}, not 1'
+    return line, None
+
+
+def check_line(text, last_seq):
+    """(the telemetry line as a dict, None), or (None, why it is not acceptable)."""
+    line, reason = check_object(text, KEYS)
+    if line is None:
+        return None, reason
+    for key in COUNTERS:
+        if not is_count(line[key]):
+            return None, f'"{key}" is not a count: {shown(line[key])}'
+    if line["run"] not in RUN_NAMES:
+        return None, f'"run" is not one of {", ".join(RUN_NAMES)}: {shown(line["run"])}'
     for key in ("joints", "targets"):
         value = line[key]
         if not (isinstance(value, list) and len(value) == 5 and all(is_count(v) for v in value)):
-            return None
+            return None, f'"{key}" is not five counts: {shown(value)}'
     if not isinstance(line["driven"], bool):
-        return None
+        return None, f'"driven" is not true or false: {shown(line["driven"])}'
     if line["object"] is not None and not is_count(line["object"]):
-        return None
+        return None, f'"object" is not a count or null: {shown(line["object"])}'
     if last_seq is not None and line["seq"] <= last_seq:
-        return None
-    return line
+        return None, f'seq {line["seq"]} not above {last_seq}'
+    return line, None
+
+
+def parse_line(text, last_seq):
+    """The telemetry line as a dict, or None when it is not acceptable."""
+    return check_line(text, last_seq)[0]
+
+
+def check_status(text):
+    """(the JSON of an "@status" line as a dict, None), or (None, why it is not acceptable)."""
+    line, reason = check_object(text, STATUS_KEYS)
+    if line is None:
+        return None, reason
+    for key in STATUS_COUNTERS:
+        if not is_count(line[key]):
+            return None, f'"{key}" is not a count: {shown(line[key])}'
+    if line["tickMs"] == 0:
+        return None, '"tickMs" is 0'
+    for key, names in (("source", SOURCES), ("run", RUNS), ("failReason", FAIL_REASONS), ("mode", SUP_MODES)):
+        if line[key] not in names:
+            return None, f'"{key}" is not one of {", ".join(names)}: {shown(line[key])}'
+    return line, None
 
 
 def parse_status(text):
     """The JSON of an "@status" line as a dict, or None when it is not acceptable."""
-    try:
-        line = json.loads(text)
-    except ValueError:
-        return None
-    if not isinstance(line, dict) or set(line) != set(STATUS_KEYS) or line["v"] != 1:
-        return None
-    if not all(is_count(line[key]) for key in STATUS_COUNTERS) or line["tickMs"] == 0:
-        return None
-    if (line["source"] not in SOURCES or line["run"] not in RUNS or line["failReason"] not in FAIL_REASONS or
-            line["mode"] not in SUP_MODES):
-        return None
-    return line
+    return check_status(text)[0]
 
 
 def named(names, number):
@@ -218,24 +265,32 @@ def is_cursor(value, length=2):
     return isinstance(value, list) and len(value) == length and all(is_count(v) for v in value)
 
 
-def parse_events(text):
-    """The JSON of an "@events" line as {"lost": None or a range, "events": [entries as the
-    page takes them]}, or None when it is not acceptable."""
-    try:
-        line = json.loads(text)
-    except ValueError:
-        return None
-    if not isinstance(line, dict) or set(line) != set(EVENTS_KEYS) or line["v"] != 1:
-        return None
-    if not (is_count(line["ms"]) and is_count(line["runId"]) and line["run"] in RUNS and
-            isinstance(line["more"], bool) and is_cursor(line["next"])):
-        return None
+def check_events(text):
+    """({"lost": None or a range, "events": [entries as the page takes them]}, None) for the
+    JSON of an "@events" line, or (None, why it is not acceptable)."""
+    line, reason = check_object(text, EVENTS_KEYS)
+    if line is None:
+        return None, reason
+    for key in ("ms", "runId"):
+        if not is_count(line[key]):
+            return None, f'"{key}" is not a count: {shown(line[key])}'
+    if line["run"] not in RUNS:
+        return None, f'"run" is not one of {", ".join(RUNS)}: {shown(line["run"])}'
+    if not isinstance(line["more"], bool):
+        return None, f'"more" is not true or false: {shown(line["more"])}'
+    if not is_cursor(line["next"]):
+        return None, f'"next" is not two counts: {shown(line["next"])}'
     lost = line["lost"]
     if lost is not None and not is_cursor(lost, 4):
-        return None
+        return None, f'"lost" is not four counts or null: {shown(lost)}'
     rows = line["e"]
-    if not (isinstance(rows, list) and len(rows) <= EVENT_BATCH_MAX and all(is_cursor(r, 7) for r in rows)):
-        return None
+    if not isinstance(rows, list):
+        return None, f'"e" is not a list: {shown(rows)}'
+    if len(rows) > EVENT_BATCH_MAX:
+        return None, f'"e" has {len(rows)} entries, more than {EVENT_BATCH_MAX}'
+    for index, row in enumerate(rows):
+        if not is_cursor(row, 7):
+            return None, f'"e" entry {index} is not seven counts: {shown(row)}'
     events = []
     for run_id, seq, tick, kind, code, a, b in rows:
         if kind == 1:
@@ -251,7 +306,21 @@ def parse_events(text):
                        "code": code, "a": a, "b": b})
     if lost is not None:
         lost = {"first": {"runId": lost[0], "seq": lost[1]}, "last": {"runId": lost[2], "seq": lost[3]}}
-    return {"lost": lost, "events": events}
+    return {"lost": lost, "events": events}, None
+
+
+def parse_events(text):
+    """The JSON of an "@events" line as {"lost": None or a range, "events": [entries as the
+    page takes them]}, or None when it is not acceptable."""
+    return check_events(text)[0]
+
+
+def drop_report(what, bad, reason, text, length, unit="chars"):
+    """The one line that reports a dropped line. `bad`: the count after this drop; `text`: the
+    line or its start; `length`: of the whole line, in `unit`. The line's text is escaped, so
+    nothing in it can act on a terminal or end the report early."""
+    cut = f" (cut, {length} {unit})" if len(text) > REPORT_CHARS or length > len(text) else ""
+    return f"bridge: dropped {what} (bad {bad}): {reason}: {ascii(text[:REPORT_CHARS])}{cut}"
 
 
 def late_ms(history, now_ms, delay_ms):
@@ -351,8 +420,10 @@ class Feed:
     """The newest accepted lines, the event store and the counters, shared by the telemetry
     reader, the launcher-line reader and the page clients. Everything is guarded by `changed`."""
 
-    def __init__(self, source, restart_command=None):
+    def __init__(self, source, restart_command=None, report_to=None):
         self.changed = threading.Condition()
+        self.report_to = sys.stderr if report_to is None else report_to   # reports of dropped lines
+        self.report_lock = threading.Lock()   # one report is one whole write
         self.source = source
         self.restart_command = restart_command   # words of the command, or None: no control route
         self.launcher_open = False   # the launcher's output is being read and has not ended
@@ -386,30 +457,61 @@ class Feed:
             self.drops += 1
             self.changed.notify_all()
 
-    def reject(self):
+    def _drop(self, what, reason, text, length, unit="chars"):
+        """Counts one dropped line. Gives what to write about it, or None: a report for each of
+        the first REPORT_LIMIT, one closing line for the next, then nothing. Called with
+        `changed` held."""
+        self.bad += 1
+        if self.bad <= REPORT_LIMIT:
+            return drop_report(what, self.bad, reason, text, length, unit)
+        if self.bad == REPORT_LIMIT + 1:
+            return (f"bridge: more lines dropped (bad {self.bad}); the first {REPORT_LIMIT} are reported above, "
+                    f"further drops are only counted")
+        return None
+
+    def _say(self, report):
+        """Writes a report as one line in one write. Called without `changed`, so a terminal
+        that does not take it holds up no page client. A stream that cannot be written to
+        stops no reader."""
+        if report is None:
+            return
+        with self.report_lock:
+            try:
+                self.report_to.write(report + "\n")
+                self.report_to.flush()
+            except (OSError, ValueError):
+                pass
+
+    def reject(self, length, start):
+        """An unfinished telemetry line of `length` bytes, beginning with the text `start`, was
+        thrown away."""
         with self.changed:
-            self.bad += 1
+            report = self._drop("unfinished telemetry line",
+                                f"{length} bytes without a line end, limit {LINE_LIMIT}", start, length, "bytes")
+        self._say(report)
 
     def take(self, text):
         """One complete line. True when it was accepted."""
         with self.changed:
-            line = parse_line(text, self.last_seq)
-            if line is None:
-                self.bad += 1
-                return False
-            self.last_seq = line["seq"]
-            self.line = line
-            self.fresh = True
-            self.version += 1
-            self.changed.notify_all()
-            return True
+            line, reason = check_line(text, self.last_seq)
+            if line is not None:
+                self.last_seq = line["seq"]
+                self.line = line
+                self.fresh = True
+                self.version += 1
+                self.changed.notify_all()
+                return True
+            report = self._drop("telemetry line", reason, text, len(text))
+        self._say(report)
+        return False
 
     def take_launcher(self, text, clock=time.monotonic):
         """One complete line of the launcher that starts with "@". True when it was accepted."""
         now = clock()
         with self.changed:
             if text.startswith("@status "):
-                status = parse_status(text[8:])
+                status, reason = check_status(text[8:])
+                reason = f"@status: {reason}"
                 if status is not None:
                     self.status, self.status_at = status, now
                     self.tick_ms = status["tickMs"]
@@ -418,13 +520,17 @@ class Feed:
                     self.changed.notify_all()
                     return True
             elif text.startswith("@events "):
-                batch = parse_events(text[8:])
+                batch, reason = check_events(text[8:])
+                reason = f"@events: {reason}"
                 if batch is not None:
                     self._store(batch, now * 1000.0)
                     self.changed.notify_all()
                     return True
-            self.bad += 1
-            return False
+            else:
+                reason = 'starts with neither "@status " nor "@events "'
+            report = self._drop("launcher line", reason, text, len(text))
+        self._say(report)
+        return False
 
     def _store(self, batch, now_ms):
         late = None
@@ -555,8 +661,8 @@ def telemetry_loop(server, feed):
         for raw in whole:
             feed.take(raw.decode("utf-8", "replace"))
         if len(pending) > LINE_LIMIT:
+            feed.reject(len(pending), pending[:REPORT_CHARS].decode("utf-8", "replace"))
             pending = b""
-            feed.reject()
 
 
 def launcher_loop(stream, feed, other):

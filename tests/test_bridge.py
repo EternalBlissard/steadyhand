@@ -2,6 +2,7 @@
 store and lateness as plain functions and on a Feed with a test clock; then the bridge as a
 process on free ports with a telemetry sender, launcher lines on its stdin and page clients
 over real sockets."""
+import io
 import json
 import socket
 import subprocess
@@ -367,6 +368,153 @@ def test_a_long_backlog_goes_out_in_pieces_and_stays_in_order(monkeypatch):
 
 # The bridge as a process.
 
+# What is dropped is reported, the first few times.
+
+def reporting():
+    out = io.StringIO()
+    return bridge.Feed("RecordedEmg", report_to=out), out
+
+
+def quoted(text):
+    """A dropped line as its report shows it."""
+    cut = f" (cut, {len(text)} chars)" if len(text) > bridge.REPORT_CHARS else ""
+    return ascii(text[:bridge.REPORT_CHARS]) + cut
+
+
+def without(text, key):
+    return json.dumps({k: v for k, v in json.loads(text).items() if k != key}, separators=(",", ":"))
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("{not json", "not JSON"),
+    ("", "not JSON"),
+    ("[1,2,3]", "not a JSON object"),
+    (without(line(1), "limit"), "keys differ: missing 'limit'"),
+    (line(1, extra=0, more=1), "keys differ: extra 'extra', 'more'"),
+    (without(line(1, extra=0), "gen"), "keys differ: missing 'gen'; extra 'extra'"),
+    (line(1, v=2), '"v" is 2, not 1'),
+    (line(1, force=-1), '"force" is not a count: -1'),
+    (line(1, tNs=1.5), '"tNs" is not a count: 1.5'),
+    (line(1, run="Stopped"), '"run" is not one of Waiting, Running, Failed: "Stopped"'),
+    (line(1, joints=[0, 0, 0, 0]), '"joints" is not five counts: [0,0,0,0]'),
+    (line(1, targets="x"), '"targets" is not five counts: "x"'),
+    (line(1, driven=1), '"driven" is not true or false: 1'),
+    (line(1, object="x"), '"object" is not a count or null: "x"'),
+])
+def test_a_dropped_telemetry_line_is_reported_once_with_what_failed(text, reason):
+    feed, out = reporting()
+    assert feed.take(text) is False
+    assert out.getvalue() == f"bridge: dropped telemetry line (bad 1): {reason}: {quoted(text)}\n"
+    assert bridge.check_line(text, None) == (None, reason)
+
+
+def test_a_seq_drop_is_reported_with_both_numbers_and_an_accepted_line_with_nothing():
+    feed, out = reporting()
+    assert feed.take(line(41)) and feed.take_launcher(status()) and feed.take_launcher(events([step(1, 5)]))
+    assert out.getvalue() == ""
+    assert not feed.take(line(41, force=2))
+    assert not feed.take(line(7))
+    assert feed.take(line(42))
+    assert out.getvalue().splitlines() == [
+        f"bridge: dropped telemetry line (bad 1): seq 41 not above 41: {quoted(line(41, force=2))}",
+        f"bridge: dropped telemetry line (bad 2): seq 7 not above 41: {quoted(line(7))}",
+    ]
+    assert feed.frame()["bad"] == 2
+    assert bridge.check_line(line(42), 41) == (json.loads(line(42)), None)
+
+
+@pytest.mark.parametrize("text, reason", [
+    ("@status {not json", "@status: not JSON"),
+    ("@status [1]", "@status: not a JSON object"),
+    (status(v=2), '@status: "v" is 2, not 1'),
+    (status(target=-1), '@status: "target" is not a count: -1'),
+    (status(tickMs=0), '@status: "tickMs" is 0'),
+    (status(mode="?"), '@status: "mode" is not one of ACTIVE, HOLD_SAFE, RELAX_SAFE, RECOVERING: "?"'),
+    (status(source="Camera"), '@status: "source" is not one of RecordedEmg, Fixture: "Camera"'),
+    ("@status " + without(status(hold=1)[8:], "held"), "@status: keys differ: missing 'held'; extra 'hold'"),
+    ("@events {", "@events: not JSON"),
+    ('@events {"v":1}', "@events: keys differ: missing 'e', 'lost', 'more', 'ms', 'next', 'run', 'runId'"),
+    (events([], run="?"), '@events: "run" is not one of WaitingForForce, Running, Failed: "?"'),
+    (events([], more=1), '@events: "more" is not true or false: 1'),
+    (events([], next=[7]), '@events: "next" is not two counts: [7]'),
+    (events([], lost=[1, 2, 3]), '@events: "lost" is not four counts or null: [1,2,3]'),
+    (events(7), '@events: "e" is not a list: 7'),
+    (events([step(1, 5), [1, 2, 3]]), '@events: "e" entry 1 is not seven counts: [1,2,3]'),
+    (events([step(i, i) for i in range(1, 18)]), '@events: "e" has 17 entries, more than 16'),
+    ("@other {}", 'starts with neither "@status " nor "@events "'),
+    ("@", 'starts with neither "@status " nor "@events "'),
+    (status().replace("@status ", "@status"), 'starts with neither "@status " nor "@events "'),
+])
+def test_a_dropped_launcher_line_is_reported_with_its_kind_and_what_failed(text, reason):
+    feed, out = reporting()
+    assert feed.take_launcher(text) is False
+    assert out.getvalue() == f"bridge: dropped launcher line (bad 1): {reason}: {quoted(text)}\n"
+
+
+def test_a_long_unfinished_line_is_reported_with_its_length_and_its_start():
+    feed, out = reporting()
+    feed.reject(5000, "abc" * 50)
+    assert out.getvalue() == ("bridge: dropped unfinished telemetry line (bad 1): 5000 bytes without a line end, "
+                              f"limit 4096: {ascii('abc' * 50)} (cut, 5000 bytes)\n")
+    assert feed.bad == 1
+
+
+def test_a_flood_gives_eight_reports_and_one_closing_line_and_is_still_counted():
+    feed, out = reporting()
+    assert (bridge.REPORT_LIMIT, bridge.REPORT_CHARS) == (8, 200)   # the values the owner was asked about
+    for i in range(20):
+        assert not feed.take(f"x{i}")
+    for i in range(20):
+        assert not feed.take_launcher(f"@x{i}")
+    for i in range(10):
+        feed.reject(5000, "y")
+    reports = out.getvalue().splitlines()
+    assert len(reports) == 9 and out.getvalue().endswith("\n")
+    assert reports[:8] == [f"bridge: dropped telemetry line (bad {i + 1}): not JSON: 'x{i}'" for i in range(8)]
+    assert reports[8] == ("bridge: more lines dropped (bad 9); the first 8 are reported above, "
+                          "further drops are only counted")
+    assert feed.bad == 50
+    assert feed.take(line(1)) and feed.frame()["bad"] == 50
+
+
+def test_exactly_eight_drops_give_no_closing_line():
+    feed, out = reporting()
+    for i in range(8):
+        assert not feed.take_launcher("@nothing")
+    assert len(out.getvalue().splitlines()) == 8 and "more lines" not in out.getvalue()
+
+
+def test_a_long_dropped_line_is_cut_and_its_length_stated():
+    feed, out = reporting()
+    assert not feed.take("z" * 5000)
+    assert out.getvalue() == f"bridge: dropped telemetry line (bad 1): not JSON: '{'z' * 200}' (cut, 5000 chars)\n"
+    assert not feed.take("z" * 200)                                 # at the limit: whole, no length
+    assert out.getvalue().splitlines()[1] == f"bridge: dropped telemetry line (bad 2): not JSON: '{'z' * 200}'"
+    wide = line(1, **{"k" * 3000: 0, "j\x1b" * 500: 0})             # the reason is bounded too
+    assert not feed.take(wide)
+    report = out.getvalue().splitlines()[2]
+    assert len(report) < 700 and "\x1b" not in report and report.endswith(f"(cut, {len(wide)} chars)")
+
+
+def test_control_bytes_of_a_dropped_line_do_not_reach_the_terminal():
+    feed, out = reporting()
+    assert not feed.take("\x1b[2Jone\ntwo\r\x07\x00 caf\u00e9 \ufffd")
+    assert not feed.take_launcher("@\x1b[2J\nthree")
+    feed.reject(4097, "\x1b[2J\nfour")
+    text = out.getvalue()
+    assert text.count("\n") == 3 and text.endswith("\n") and text.isascii()
+    assert all(char == "\n" or char.isprintable() for char in text)
+    assert "'\\x1b[2Jone\\ntwo\\r\\x07\\x00 caf\\xe9 \\ufffd'" in text.splitlines()[0]
+
+
+def test_a_stream_that_cannot_be_written_to_stops_no_reader():
+    out = io.StringIO()
+    out.close()
+    feed = bridge.Feed("RecordedEmg", report_to=out)
+    assert not feed.take("x") and not feed.take_launcher("@x")
+    assert feed.take(line(1)) and feed.frame()["bad"] == 2
+
+
 class Page:
     """A page client: GET /stream on a raw socket, items collected by a thread."""
 
@@ -670,7 +818,34 @@ def test_launcher_lines_on_stdin_fill_sup_and_reach_the_page_as_events(running):
     assert page.frames()[-1]["sup"]["mode"] == "HOLD_SAFE" and page.frames()[-1]["sup"]["ageMs"] >= 1500
     running.proc.kill()
     other = running.proc.stderr.read()
-    assert other == "launcher       12 ms  supervisor name open\nhand-sim: a line of its own\n"
+    assert other == ("launcher       12 ms  supervisor name open\n"
+                     "bridge: dropped launcher line (bad 1): @status: not JSON: '@status {broken'\n"
+                     "hand-sim: a line of its own\n")
+
+
+@lines_only
+def test_dropped_lines_of_both_inputs_are_reported_on_the_bridges_stderr(running):
+    page = running.page()
+    sender = running.sender()
+    time.sleep(0.1)
+    send(sender, "garbage", line(1))
+    assert page.wait_for(lambda: any(f.get("bad") == 1 for f in page.frames()))
+    say(running, "@other {}", status())
+    assert page.wait_for(lambda: page.frames()[-1].get("sup") is not None)
+    assert page.frames()[-1]["bad"] == 2                            # the count on the page is the same count
+    sender.sendall(b"x" * (bridge.LINE_LIMIT + 1))                  # no line end: thrown away as it stands
+    time.sleep(0.3)
+    send(sender, "", line(2))                                       # its line end comes late: an empty line
+    assert page.wait_for(lambda: page.frames()[-1]["sim"]["seq"] == 2)
+    assert page.frames()[-1]["bad"] == 4
+    running.proc.kill()
+    assert running.proc.stderr.read().splitlines() == [
+        "bridge: dropped telemetry line (bad 1): not JSON: 'garbage'",
+        "bridge: dropped launcher line (bad 2): starts with neither \"@status \" nor \"@events \": '@other {}'",
+        "bridge: dropped unfinished telemetry line (bad 3): 4097 bytes without a line end, limit 4096: "
+        + ascii("x" * 200) + " (cut, 4097 bytes)",
+        "bridge: dropped telemetry line (bad 4): not JSON: ''",
+    ]
 
 
 @lines_only
