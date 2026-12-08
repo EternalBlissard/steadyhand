@@ -27,7 +27,9 @@ state.
 
 Restart. POST /restart with the body {"runId":N} (at most 64 bytes, N a count) is the page's
 "Restart simulated trial" for the run the button was pressed on. An Origin header, when there
-is one, must be the bridge's own http://127.0.0.1:<http port>. The answer is JSON,
+is one, must be the address the request itself was sent to (its Host header), and that address
+must be 127.0.0.1 or localhost with a port: the page as this bridge served it, also when the
+browser reached it through a forwarded port of this machine. The answer is JSON,
 {"sent":bool,"reason":"..."}:
 
   202  the restart command was run once and exited 0. Only when --restart-command was given,
@@ -267,6 +269,21 @@ def make_sup(status, age_ms):
     return {"runId": status["runId"], "run": status["run"], "failReason": status["failReason"],
             "mode": status["mode"], "target": status["target"], "refused": status["refused"],
             "held": status["held"], "ageMs": age_ms}
+
+
+def own_origin(origin, host):
+    """True when a request with this Origin header may ask for a restart. `host`: the request's
+    Host header or None. No Origin (not a browser's cross-site request): True. Otherwise the
+    Origin must be http://<host>, and <host> must be 127.0.0.1 or localhost with a port. A page
+    of another site has another Origin; a page of another local server has its own port in the
+    Origin and this bridge's port in Host; a foreign name pointed at this machine is neither
+    127.0.0.1 nor localhost."""
+    if origin is None:
+        return True
+    if host is None or origin != "http://" + host:
+        return False
+    name, colon, port = host.rpartition(":")
+    return colon == ":" and name in ("127.0.0.1", "localhost") and port.isascii() and port.isdigit()
 
 
 def restart_verdict(sup, age_ms, launcher_open, asked, sent_ids):
@@ -575,8 +592,7 @@ def make_handler(feed):
             if self.path != "/restart":
                 self.send_error(404)
                 return
-            origin = self.headers.get("Origin")
-            if origin is not None and origin != f"http://127.0.0.1:{self.server.server_address[1]}":
+            if not own_origin(self.headers.get("Origin"), self.headers.get("Host")):
                 self.answer(403, "foreign origin")
                 return
             asked = None

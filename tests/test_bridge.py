@@ -690,6 +690,23 @@ def test_events_reach_the_page_without_a_telemetry_connection(running):
 FAILED = dict(runId=7, run="Failed", failReason="ForceStale", mode="HOLD_SAFE")
 
 
+def test_own_origin_is_the_address_the_request_was_sent_to_on_this_machine():
+    own = bridge.own_origin
+    assert own(None, "127.0.0.1:8600") and own(None, None)             # no Origin: not a cross-site request
+    assert own("http://127.0.0.1:8600", "127.0.0.1:8600")
+    assert own("http://127.0.0.1:8601", "127.0.0.1:8601")              # reached through a forwarded port
+    assert own("http://localhost:8601", "localhost:8601")
+    assert not own("http://127.0.0.1:8601", "127.0.0.1:8600")          # a page of another local server
+    assert not own("http://localhost:8600", "127.0.0.1:8600")
+    assert not own("http://evil.example", "127.0.0.1:8600")
+    assert not own("http://evil.example:8600", "evil.example:8600")    # a foreign name pointed at this machine
+    assert not own("https://127.0.0.1:8600", "127.0.0.1:8600")
+    assert not own("http://127.0.0.1", "127.0.0.1")                    # no port
+    assert not own("http://127.0.0.1:x", "127.0.0.1:x")
+    assert not own("http://127.0.0.1:8600", None)
+    assert not own("null", "127.0.0.1:8600")
+
+
 def test_restart_verdict_names_the_first_rule_that_fails():
     sup = bridge.parse_status(status(**FAILED)[8:])
     verdict = bridge.restart_verdict
@@ -843,9 +860,21 @@ def test_post_restart_with_a_bad_body_or_a_foreign_origin_runs_nothing(restartin
     time.sleep(0.2)
     code, answer = post(restarting, body)
     assert code == 400 and answer["sent"] is False
-    for origin in ("http://evil.example", f"http://localhost:{restarting.http_port}", "null"):
+    for origin in ("http://evil.example", f"http://localhost:{restarting.http_port}", "null",
+                   f"http://127.0.0.1:{restarting.http_port + 1}"):
         assert post(restarting, b'{"runId":7}', Origin=origin) == (403, {"sent": False, "reason": "foreign origin"})
+    assert post(restarting, b'{"runId":7}', Origin="http://evil.example:8601",
+                Host="evil.example:8601") == (403, {"sent": False, "reason": "foreign origin"})
     assert runs(restarting) == 0
+
+
+def test_post_restart_through_a_forwarded_port_of_this_machine_is_sent(restarting):
+    say(restarting, status(**FAILED))
+    time.sleep(0.2)
+    forwarded = f"127.0.0.1:{restarting.http_port + 1}"                # what the browser used; Host says so
+    assert post(restarting, b'{"runId":7}', Origin="http://" + forwarded,
+                Host=forwarded) == (202, {"sent": True, "reason": ""})
+    assert runs(restarting) == 1
 
 
 @lines_only
