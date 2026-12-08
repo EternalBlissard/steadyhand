@@ -13,6 +13,15 @@
 // MsgSend written before the send (running number, message type, and role and pid for an
 // authorize); <out-dir>/<name>.pids names the processes of the scenario. Both are read by
 // tests/check_order.py, which compares the kernel trace of scenario trace-order with the log.
+// The emg-* scenarios run emg-resmgr alone, without a supervisor: each reader's record goes to
+// <out-dir>/<name>.reader.<n>.hops (tests/check_emg_hops.py).
+// The clf-* scenarios run the real pipeline: supervisor, hand-sim, emg-resmgr and the classifier.
+// The classifier's send record is <name>.producer.<n>.sent, its windows record
+// <name>.producer.<n>.windows (tests/check_classifier.py).
+// The launch-* scenarios start `launcher`, which starts and owns that pipeline; the scenario is
+// then not the supervisor's parent. The launcher's log is <name>.launcher.
+// The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
+// the guest's own loopback address, and the one that reads, floods, closes or ignores it.
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -22,10 +31,16 @@
 #include <string>
 #include <vector>
 
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
+#include <sys/ioctl.h>
 #include <sys/neutrino.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -284,6 +299,15 @@ pid_t startSupervisor(const std::string& name, const std::vector<std::string>& e
 
 pid_t startFixture(const std::vector<std::string>& extra = {}) {
     std::vector<std::string> args = {"force_fixture", "-r", reportFile("force", gFixtures)};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
+    authorize(msg::Role::ForceSource, pid);
+    return pid;
+}
+
+// The simulated hand in place of the fixture: same role, same record naming.
+pid_t startHandSim(const std::vector<std::string>& extra = {}) {
+    std::vector<std::string> args = {"hand-sim", "-r", reportFile("force", gFixtures)};
     args.insert(args.end(), extra.begin(), extra.end());
     const pid_t pid = spawn(args);
     authorize(msg::Role::ForceSource, pid);
@@ -946,6 +970,1465 @@ void traceOrder() {
           WIFEXITED(st) ? "exit " + num(WEXITSTATUS(st)) : std::string("killed by a signal"));
 }
 
+// ---- the same flows with hand-sim as the force source --------------------------------
+
+std::string joints(const msg::StatusReply& s) {
+    return num(s.thumb) + " " + num(s.fingers[0]) + " " + num(s.fingers[1]) + " " + num(s.fingers[2]) + " " +
+           num(s.fingers[3]);
+}
+
+// Grip an object and let it go; then an empty hand closes fully and reads no force.
+void simGrip() {
+    const pid_t sup = startSupervisor("sim-grip");
+    const pid_t sim = startHandSim();
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    const pid_t p1 = startProducer("1:0:20", 60, {"2:100:20"});  // grip for 2 s, then open
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+    check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+          num(took) + " ms, force " + num(s.lastForce));
+    took = waitFor(4000, [](const msg::StatusReply& r) { return r.target == 1 && r.lastForce == 0; }, &s);
+    check(took >= 0 && s.run == msg::Run::Running && s.mode == kActive, "hand opens and the force goes back to 0",
+          num(took) + " ms, target " + num(s.target) + ", force " + num(s.lastForce));
+
+    printf("scenario   -- replace hand-sim with one that has no object; restart\n");
+    stopChild(p1);
+    stopChild(sim);
+    expectRun("run 1 ends FAILED when its force source is gone", msg::Run::Failed, 400);
+    startHandSim({"-o", "none"});
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; });
+    check(took >= 0, "run 2 starts on the empty hand", num(took) + " ms");
+    startProducer("2:0:20");
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    std::uint32_t largest = 0;
+    long polls = 0;
+    took = waitFor(
+        3000,
+        [&](const msg::StatusReply& r) {
+            ++polls;
+            if (r.lastForce > largest) largest = r.lastForce;
+            return r.thumb == 900 && r.fingers[0] == 900 && r.fingers[1] == 900 && r.fingers[2] == 900 &&
+                   r.fingers[3] == 900;
+        },
+        &s);
+    check(took >= 0, "the gripping gesture closes the commanded joints fully", num(took) + " ms, joints " + joints(s));
+    sleepMs(300);  // time for the plant to follow
+    s = status();
+    if (s.lastForce > largest) largest = s.lastForce;
+    check(largest == 0 && s.run == msg::Run::Running && s.mode == kActive,
+          "the empty hand reads force 0 at every pose on the way and when closed",
+          "largest force " + num(largest) + " over " + num(polls + 1) + " polls");
+    finish(sup);
+}
+
+// forceLoss() with hand-sim. Empty: no object and the hand open.
+void simForceLoss(bool gripping) {
+    const pid_t sup = startSupervisor(gripping ? "sim-force-loss-gripping" : "sim-force-loss-empty");
+    const pid_t sim = gripping ? startHandSim() : startHandSim({"-o", "none"});
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    startProducer(gripping ? "2:0:20" : "1:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    if (gripping) {
+        const long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+        check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+              num(took) + " ms, force " + num(s.lastForce));
+    } else {
+        const long took = waitFor(1000, [](const msg::StatusReply& r) { return r.target == 1; }, &s);
+        check(took >= 0 && s.lastForce == 0, "hand open and empty, force 0", "force " + num(s.lastForce));
+    }
+
+    printf("scenario   -- stop hand-sim with SIGSTOP\n");
+    kill(sim, SIGSTOP);
+    expectRun("stale force latches FAILED", msg::Run::Failed, 400);
+    s = status();
+    check(s.failReason == msg::FailReason::ForceStale, "reason recorded as stale force",
+          "reason " + num(static_cast<int>(s.failReason)));
+
+    printf("scenario   -- force feedback returns\n");
+    kill(sim, SIGCONT);
+    sleepMs(300);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && s.pendingRunId == 0,
+          "returning feedback does not resume the run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+    const std::uint32_t noRunBefore = s.commandsNoRun;
+    sleepMs(100);
+    check(status().commandsNoRun > noRunBefore, "commands are disabled while FAILED",
+          num(status().commandsNoRun - noRunBefore) + " answered as no-run");
+
+    printf("scenario   -- explicit restart\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    const long took =
+        waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
+    check(took >= 0, "restart plus a fresh force reading after the reset starts run 2", num(took) + " ms");
+    check(s.lastForce == 0, "run 2 starts on the reset force reading", "lastForce " + num(s.lastForce));
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    finish(sup);
+}
+
+// The force source dies while the hand grips. A new process alone resumes nothing; after an
+// explicit restart, run 2 starts only once the new process has echoed the pending id.
+void simConsumerLoss() {
+    const pid_t sup = startSupervisor("sim-consumer-loss");
+    const pid_t sim = startHandSim();
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    startProducer("2:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+    check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+          num(took) + " ms, force " + num(s.lastForce));
+
+    printf("scenario   -- kill hand-sim (hand gripping)\n");
+    stopChild(sim);
+    expectRun("loss of the force source latches FAILED", msg::Run::Failed, 400);
+    s = status();
+    check(s.failReason == msg::FailReason::ForceStale, "reason recorded as stale force",
+          "reason " + num(static_cast<int>(s.failReason)));
+
+    printf("scenario   -- a new hand-sim is started and authorized\n");
+    startHandSim();
+    sleepMs(300);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && s.pendingRunId == 0,
+          "a new force source does not resume the run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+
+    printf("scenario   -- explicit restart\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    s = status();  // same thread as the restart: no force sample can have been handled between
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+          "restart announces pending run 2 and waits",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
+    took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
+    check(took >= 0, "run 2 starts after the new hand-sim echoes", num(took) + " ms");
+    check(s.forceWaiting >= 1 && s.lastWaitingEcho != 2,
+          "its sample without the echo was answered waiting and did not start run 2",
+          num(s.forceWaiting) + " waiting, echo " + num(s.lastWaitingEcho));
+    check(s.lastForce == 0, "run 2 starts on the reset force reading", "lastForce " + num(s.lastForce));
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    finish(sup);
+}
+
+// restartGripping() with hand-sim: a restart while the simulated hand still grips starts a
+// new trial from rest. The gripping sample with the old echo starts nothing; hand-sim resets
+// its plant on the pending id, and run 2 starts on the first sample taken after that. The
+// plant's own pose is on hand-sim's stdout ("first sample with echo 2").
+void simRestartGripping() {
+    const pid_t sup = startSupervisor("sim-restart-gripping");
+    const pid_t sim = startHandSim();
+    expectRun("run 1 starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    msg::StatusReply s = status();
+    check(s.runId == 1 && s.forceWaiting >= 1 && s.lastWaitingEcho == 0,
+          "power-on: a sample without the echo was answered waiting first",
+          "run id " + num(s.runId) + ", " + num(s.forceWaiting) + " waiting, echo " + num(s.lastWaitingEcho));
+    const pid_t p1 = startProducer("2:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    long took = waitFor(2000, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+    check(took >= 0, "hand closes on the object and force rises above the hold threshold",
+          num(took) + " ms, force " + num(s.lastForce));
+
+    printf("scenario   -- stop hand-sim with SIGSTOP, then the producer\n");
+    kill(sim, SIGSTOP);
+    expectRun("stale force latches FAILED", msg::Run::Failed, 400);
+    stopChild(p1);  // nothing moves the hand at the start of run 2
+
+    printf("scenario   -- force feedback returns, still gripping\n");
+    kill(sim, SIGCONT);
+    sleepMs(200);
+    s = status();
+    check(s.run == msg::Run::Failed && s.runId == 1 && s.pendingRunId == 0,
+          "returning feedback does not resume the run; no run pending while FAILED",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId) + ", pending " +
+              num(s.pendingRunId));
+
+    printf("scenario   -- explicit restart\n");
+    msg::Simple restart{msg::kRestart, 0};
+    request(restart);
+    s = status();  // same thread as the restart: no force sample can have been handled between
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+          "restart announces pending run 2 and waits",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
+    took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
+    check(took >= 0, "run 2 starts after hand-sim resets and echoes", num(took) + " ms");
+    check(s.forceWaiting >= 1 && s.lastWaitingForce > p::holdThreshold && s.lastWaitingEcho == 1,
+          "the gripping sample with the old echo was answered waiting and did not start run 2",
+          num(s.forceWaiting) + " waiting, last value " + num(s.lastWaitingForce) + ", echo " +
+              num(s.lastWaitingEcho));
+    check(s.lastForce == 0, "run 2 starts on the reset force reading", "lastForce " + num(s.lastForce));
+    check(s.target == 0 && s.thumb == 0 && s.fingers[0] == 0 && s.fingers[1] == 0 && s.fingers[2] == 0 &&
+              s.fingers[3] == 0 && s.startup == 1,
+          "run 2 starts with all targets at rest", "target " + num(s.target) + ", joints " + joints(s));
+
+    // No producer yet: the targets of run 1 must not move the plant in run 2.
+    std::uint32_t largest = 0;
+    const std::uint64_t start = nowMs();
+    while (nowMs() - start < 200) {
+        s = status();
+        if (s.lastForce > largest) largest = s.lastForce;
+        sleepMs(2);
+    }
+    check(largest == 0 && s.run == msg::Run::Running && s.runId == 2,
+          "with no producer the force stays 0: old targets do not move the plant",
+          "largest force " + num(largest) + " over 200 ms");
+
+    printf("scenario   -- a producer sends a full streak\n");
+    startProducer("1:0:20");
+    expectMode("run 2 reaches ACTIVE through the power-on streak", kActive, 1000);
+    finish(sup);
+}
+
+// ---- /dev/emg: the resource manager alone, no supervisor -------------------------------
+
+// The file the emg scenarios replay: 8 channels, 2048 Hz, 3 segments of 2560 samples, sample
+// value (sourceIndex * 8 + channel) & 0x7fff, so a reader can tell from the data alone which
+// part of the file it was given. Written to <out-dir>/synthetic.emg with its joins file;
+// qnx/run-scenarios.sh hands both to tests/check_emg_hops.py.
+const std::uint16_t kEmgChannels = 8;
+const std::uint32_t kEmgRate = 2048;
+const std::uint64_t kEmgSegment = 2560;
+const std::uint64_t kEmgSegments = 3;
+const char* const kEmgPath = "/dev/emg";
+int gReaders = 0;
+
+std::string emgFile() { return gOut + "/synthetic.emg"; }
+std::string joinsFile() { return gOut + "/synthetic.joins"; }
+
+void writeFileOrDie(const std::string& path, const void* data, std::size_t size) {
+    FILE* f = fopen(path.c_str(), "wb");
+    if (f == nullptr || fwrite(data, 1, size, f) != size || fclose(f) != 0) {
+        fprintf(stderr, "scenario: cannot write %s\n", path.c_str());
+        exit(2);
+    }
+}
+
+void writeSyntheticEmg() {
+    const std::uint64_t frames = kEmgSegment * kEmgSegments;
+    std::vector<unsigned char> bytes(32 + frames * kEmgChannels * 2, 0);
+    const std::uint16_t version = 1;
+    const double scaleMv = 5e-4;
+    std::memcpy(&bytes[0], "SEMG", 4);
+    std::memcpy(&bytes[4], &version, 2);
+    std::memcpy(&bytes[6], &kEmgChannels, 2);
+    std::memcpy(&bytes[8], &kEmgRate, 4);
+    std::memcpy(&bytes[16], &scaleMv, 8);
+    std::memcpy(&bytes[24], &frames, 8);
+    for (std::uint64_t i = 0; i < frames; ++i) {
+        for (std::uint16_t ch = 0; ch < kEmgChannels; ++ch) {
+            const std::int16_t v = static_cast<std::int16_t>((i * 8 + ch) & 0x7fff);
+            std::memcpy(&bytes[32 + (i * kEmgChannels + ch) * 2], &v, 2);
+        }
+    }
+    writeFileOrDie(emgFile(), bytes.data(), bytes.size());
+    std::string joins;
+    for (std::uint64_t s = 1; s < kEmgSegments; ++s) joins += num(static_cast<long>(s * kEmgSegment)) + "\n";
+    writeFileOrDie(joinsFile(), joins.data(), joins.size());
+}
+
+// Wait for a child to exit. Returns its exit status, 128 + signal, or -1 after the timeout
+// (the child is then killed).
+int waitExit(pid_t pid, long timeoutMs) {
+    const std::uint64_t start = nowMs();
+    int st = 0;
+    for (;;) {
+        const pid_t got = waitpid(pid, &st, WNOHANG);
+        if (got == pid) break;
+        if (nowMs() - start > static_cast<std::uint64_t>(timeoutMs)) {
+            kill(pid, SIGKILL);
+            waitpid(pid, nullptr, 0);
+            st = -1;
+            break;
+        }
+        sleepMs(5);
+    }
+    for (pid_t& c : gChildren)
+        if (c == pid) c = -1;
+    if (st == -1) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+bool emgPathExists() { return access(kEmgPath, F_OK) == 0; }
+
+// Without `file`: the synthetic file and its joins. With `file`: that file, and `joins` if given.
+pid_t startResmgr(const std::string& name, const std::vector<std::string>& extra = {}, const std::string& file = "",
+                  const std::string& joins = "") {
+    gScenario = name;
+    gReaders = 0;
+    std::vector<std::string> args = {"emg-resmgr", "-f", file.empty() ? emgFile() : file};
+    if (file.empty()) {
+        writeSyntheticEmg();
+        args.insert(args.end(), {"-j", joinsFile()});
+    } else if (!joins.empty()) {
+        args.insert(args.end(), {"-j", joins});
+    }
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
+    for (int i = 0; i < 400 && !emgPathExists(); ++i) sleepMs(5);
+    if (!emgPathExists()) {
+        fprintf(stderr, "scenario: emg-resmgr did not attach %s\n", kEmgPath);
+        exit(2);
+    }
+    return pid;
+}
+
+// Stop everything the scenario started and wait until the path is gone, so that the next
+// scenario's readers cannot open a resource manager that is on its way out.
+void finishEmg() {
+    for (pid_t& c : gChildren) {
+        if (c != -1) {
+            kill(c, SIGKILL);
+            waitpid(c, nullptr, 0);
+        }
+    }
+    gChildren.clear();
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "the path is gone once the resource manager is stopped",
+          emgPathExists() ? "still there" : "gone");
+}
+
+pid_t startReader(const std::vector<std::string>& extra, std::string* file = nullptr) {
+    const std::string path = gOut + "/" + gScenario + ".reader." + num(++gReaders) + ".hops";
+    if (file != nullptr) *file = path;
+    std::vector<std::string> args = {"emg_reader", "-r", path};
+    args.insert(args.end(), extra.begin(), extra.end());
+    return spawn(args);
+}
+
+// What a reader wrote (fixtures/emg_reader.cpp). The rules on the numbers themselves are
+// checked on the host by tests/check_emg_hops.py; the scenarios look at counts and order.
+struct HopLine {
+    unsigned long long hop, firstSample, sourceIndex, completedNs;
+    unsigned nSamples, flags, overruns;
+    int dataOk;
+    bool afterRewind;  // a W line came somewhere before this hop
+};
+
+struct Hops {
+    bool opened = false, info = false;
+    unsigned long long openHead = 0, openNs = 0, overrunsTotal = 0;
+    int rewinds = 0;
+    std::vector<HopLine> hops;
+};
+
+Hops readHops(const std::string& path) {
+    Hops h;
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == nullptr) return h;
+    char line[256];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        HopLine l{};
+        unsigned long long a = 0, b = 0, c = 0;
+        if (sscanf(line, "O %llu %llu", &a, &b) == 2) {
+            h.opened = true;
+            h.openHead = a;
+            h.openNs = b;
+        } else if (sscanf(line, "H %llu %llu %u %llu %u %u %llu %d", &l.hop, &l.firstSample, &l.nSamples,
+                          &l.sourceIndex, &l.flags, &l.overruns, &l.completedNs, &l.dataOk) == 8) {
+            l.afterRewind = h.rewinds > 0;
+            h.hops.push_back(l);
+        } else if (line[0] == 'W') {
+            ++h.rewinds;
+        } else if (sscanf(line, "I %llu %llu %llu", &a, &b, &c) == 3) {
+            h.info = true;
+            h.overrunsTotal = c;
+        }
+    }
+    fclose(f);
+    return h;
+}
+
+std::string hopRange(const Hops& h) {
+    if (h.hops.empty()) return "no hops";
+    return num(static_cast<long>(h.hops.size())) + " hops " + num(static_cast<long>(h.hops.front().hop)) + ".." +
+           num(static_cast<long>(h.hops.back().hop));
+}
+
+bool allDataOk(const Hops& h) {
+    for (const HopLine& l : h.hops)
+        if (l.dataOk != 1) return false;
+    return !h.hops.empty();
+}
+
+// A reader that opens 300 ms after the stream started gets none of the hops made before.
+// First: a joins file that would put a join inside a hop is refused and nothing is attached.
+void emgLiveHead() {
+    gScenario = "emg-live-head";
+    writeSyntheticEmg();
+    const std::string badJoins = gOut + "/unaligned.joins";
+    writeFileOrDie(badJoins, "2600\n", 5);
+    printf("scenario   -- a joins file with an offset inside a hop\n");
+    const pid_t refused = spawn({"emg-resmgr", "-f", emgFile(), "-j", badJoins});
+    const int status = waitExit(refused, 2000);
+    check(status > 0 && status < 128 && !emgPathExists(), "refused: exit status not 0, nothing attached at /dev/emg",
+          "exit " + num(status) + ", path " + (emgPathExists() ? "present" : "absent"));
+
+    printf("scenario   -- the stream runs for 300 ms, then a reader opens and takes 12 hops\n");
+    startResmgr("emg-live-head");
+    sleepMs(300);
+    std::string file;
+    const pid_t reader = startReader({"-c", "12"}, &file);
+    const int rc = waitExit(reader, 3000);
+    const Hops h = readHops(file);
+    check(rc == 0 && h.info && h.hops.size() == 12, "the reader got 12 hops and the info reply",
+          "exit " + num(rc) + ", " + hopRange(h));
+    if (!h.hops.empty()) {
+        const HopLine& first = h.hops.front();
+        check(h.openHead >= kEmgRate * 3 / 10 && first.hop > 5,
+              "the open was made at least 300 ms of samples into the stream; earlier hops are not returned",
+              "head at open " + num(static_cast<long>(h.openHead)) + ", first hop " + num(static_cast<long>(first.hop)));
+        check(first.firstSample >= h.openHead && first.firstSample - h.openHead < 103,
+              "the first hop starts at the next hop boundary at or after the head",
+              "first sample " + num(static_cast<long>(first.firstSample)) + ", head " +
+                  num(static_cast<long>(h.openHead)));
+        check(h.hops.back().overruns == 0 && h.hops.back().hop == first.hop + 11 && allDataOk(h),
+              "12 hops in a row, none lost, every sample as in the file", "overruns " + num(h.hops.back().overruns));
+    }
+    finishEmg();
+}
+
+// A reader that stops for 1000 ms with a ring of 8 hops loses the oldest and is told how many.
+void emgOverrun() {
+    startResmgr("emg-overrun", {"-n", "8"});
+    printf("scenario   -- a reader takes 6 hops, sleeps 1000 ms, takes 12 more (ring of 8 hops)\n");
+    std::string file;
+    const pid_t reader = startReader({"-c", "18", "-s", "6:1000"}, &file);
+    const int rc = waitExit(reader, 4000);
+    const Hops h = readHops(file);
+    check(rc == 0 && h.info && h.hops.size() == 18, "the reader got 18 hops and the info reply",
+          "exit " + num(rc) + ", " + hopRange(h));
+    if (h.hops.size() == 18) {
+        const HopLine &before = h.hops[5], &after = h.hops[6];
+        const long gap = static_cast<long>(after.hop - before.hop) - 1;
+        check(gap >= 1 && before.overruns == 0 && after.overruns == static_cast<unsigned>(gap),
+              "hops were dropped during the sleep, and the count on the next hop is exactly the gap",
+              "hop " + num(static_cast<long>(before.hop)) + " then " + num(static_cast<long>(after.hop)) + ", overruns " +
+                  num(after.overruns));
+        // About 20 hops pass in the sleep and 8 are held: the reader resumes at the oldest held,
+        // not at the head, so the 8 hops after the gap were all complete before it woke up.
+        check(gap >= 8 && gap <= 16 && h.hops[13].completedNs <= h.hops[6].completedNs + 1000000000ull,
+              "the oldest hops went and the 8 held were kept: the reader was not moved to the head",
+              num(gap) + " dropped");
+        bool contiguous = true;
+        for (std::size_t i = 7; i < 18; ++i)
+            if (h.hops[i].hop != h.hops[i - 1].hop + 1 || h.hops[i].overruns != after.overruns) contiguous = false;
+        check(contiguous && allDataOk(h) && h.overrunsTotal == after.overruns,
+              "after the overrun the hops are in a row again, the count stays, the data is the file's",
+              "last hop " + num(static_cast<long>(h.hops.back().hop)) + ", total overruns " +
+                  num(static_cast<long>(h.overrunsTotal)));
+    }
+    finishEmg();
+}
+
+// Reader A is killed while blocked in read(). The resource manager stays up and a new open
+// continues the global count from the live head.
+void emgReopen() {
+    const pid_t resmgr = startResmgr("emg-reopen");
+    std::string fileA, fileB;
+    const pid_t a = startReader({}, &fileA);
+    sleepMs(480);
+    // A read returns within microseconds of a hop completing and the next hop is 50 ms away:
+    // 5 ms after a new line appeared in A's file, A is blocked in read() again.
+    const std::size_t seen = readHops(fileA).hops.size();
+    for (int i = 0; i < 100 && readHops(fileA).hops.size() == seen; ++i) sleepMs(2);
+    sleepMs(5);
+    printf("scenario   -- kill reader A while it is blocked in read\n");
+    stopChild(a);
+    if (FILE* f = fopen(fileA.c_str(), "a")) {  // so the checker knows why there is no info line
+        fputs("K\n", f);
+        fclose(f);
+    }
+    const Hops ha = readHops(fileA);
+    check(ha.hops.size() >= 5 && !ha.info, "reader A read hops until it was killed", hopRange(ha));
+    sleepMs(120);
+    check(waitpid(resmgr, nullptr, WNOHANG) == 0 && emgPathExists(), "the resource manager is still running",
+          emgPathExists() ? "path present" : "path gone");
+
+    printf("scenario   -- reader B opens and takes 8 hops\n");
+    const pid_t b = startReader({"-c", "8"}, &fileB);
+    const int rc = waitExit(b, 3000);
+    const Hops hb = readHops(fileB);
+    check(rc == 0 && hb.info && hb.hops.size() == 8, "reader B got 8 hops and the info reply",
+          "exit " + num(rc) + ", " + hopRange(hb));
+    if (!ha.hops.empty() && !hb.hops.empty()) {
+        const HopLine& first = hb.hops.front();
+        check(first.hop > ha.hops.back().hop + 1 && first.firstSample >= hb.openHead &&
+                  first.firstSample - hb.openHead < 103,
+              "B's hop numbers continue the global count, from the head at its own open",
+              "A's last hop " + num(static_cast<long>(ha.hops.back().hop)) + ", B's first " +
+                  num(static_cast<long>(first.hop)));
+        check(hb.hops.back().overruns == 0 && hb.overrunsTotal == 0 && allDataOk(hb),
+              "nothing was counted as lost for either reader", "total overruns " + num(static_cast<long>(hb.overrunsTotal)));
+    }
+    finishEmg();
+}
+
+// A reader crosses both joins and the end of the file, then rewinds.
+void emgRewindJoins() {
+    startResmgr("emg-rewind-joins");
+    printf("scenario   -- a reader takes 80 hops (the file is 75), rewinds, takes 10 more\n");
+    std::string file;
+    const pid_t reader = startReader({"-c", "90", "-w", "80"}, &file);
+    const int rc = waitExit(reader, 8000);
+    const Hops h = readHops(file);
+    check(rc == 0 && h.info && h.hops.size() == 90 && h.rewinds == 1, "the reader got 90 hops and sent one rewind",
+          "exit " + num(rc) + ", " + hopRange(h));
+    if (h.hops.size() == 90) {
+        std::string starts;
+        bool sawJoin1 = false, sawJoin2 = false, sawWrap = false, sawRewind = false, numbersContinue = true;
+        for (std::size_t i = 0; i < h.hops.size(); ++i) {
+            const HopLine& l = h.hops[i];
+            if (i > 0 && l.hop != h.hops[i - 1].hop + 1) numbersContinue = false;
+            if ((l.flags & 1u) == 0) continue;
+            starts += (starts.empty() ? "" : ", ") + num(static_cast<long>(l.hop)) + "@" +
+                      num(static_cast<long>(l.sourceIndex));
+            if (!l.afterRewind && l.sourceIndex == kEmgSegment) sawJoin1 = true;
+            if (!l.afterRewind && l.sourceIndex == 2 * kEmgSegment) sawJoin2 = true;
+            if (!l.afterRewind && l.sourceIndex == 0) sawWrap = true;
+            // 80 hops is not a multiple of 75: a hop at source 0 here is the rewind, not a wrap.
+            if (l.afterRewind && l.sourceIndex == 0) sawRewind = true;
+        }
+        check(sawJoin1 && sawJoin2 && sawWrap, "segment starts at both joins and at the wrap (hop@source)", starts);
+        check(sawRewind, "after the rewind a hop starts at source 0", starts);
+        check(numbersContinue && h.hops.back().overruns == 0 && allDataOk(h),
+              "hop numbers run on across joins, wrap and rewind; nothing lost; every sample as in the file",
+              hopRange(h));
+    }
+    finishEmg();
+}
+
+// ---- the classifier on the real pipeline: supervisor, hand-sim, emg-resmgr, classifier ------
+
+// The curated replay of participant 18 (data/sample/), copied next to the binaries by
+// qnx/run-scenarios.sh: rest, hand open, hand close, rest, 10240 samples each.
+const std::uint64_t kReplaySegment = 10240;
+const std::uint64_t kReplaySamples = 4 * kReplaySegment;
+// clf-flatline: where the flat samples lie in the file writeFlatEmg() builds. The same numbers
+// are given to tests/check_classifier.py in qnx/run-scenarios.sh.
+const std::uint64_t kFlatFrom = 5120, kFlatStep = 7680, kFlatTo = 10240, kFlatFileSamples = 15360;
+
+std::string replayFile() { return gBin + "/replay_p18.emg"; }
+std::string replayJoins() { return gBin + "/replay_p18.joins"; }
+std::string flatFile() { return gOut + "/flat.emg"; }
+
+// The first rest segment of the replay with a flat stretch in its middle: samples [0, 5120),
+// 2560 samples all zero, 2560 samples with each channel at its own nonzero constant, then
+// samples [5120, 10240). No joins.
+void writeFlatEmg() {
+    const std::size_t frame = kEmgChannels * 2;
+    std::vector<unsigned char> in(32 + kReplaySegment * frame);
+    FILE* f = fopen(replayFile().c_str(), "rb");
+    std::uint16_t channels = 0;
+    if (f != nullptr && fread(in.data(), 1, in.size(), f) == in.size()) std::memcpy(&channels, &in[6], 2);
+    if (f != nullptr) fclose(f);
+    if (channels != kEmgChannels || std::memcmp(in.data(), "SEMG", 4) != 0) {
+        fprintf(stderr, "scenario: cannot read %s\n", replayFile().c_str());
+        exit(2);
+    }
+    std::vector<unsigned char> out(32 + kFlatFileSamples * frame, 0);
+    std::memcpy(&out[0], &in[0], 32);
+    std::memcpy(&out[24], &kFlatFileSamples, 8);
+    std::memcpy(&out[32], &in[32], kFlatFrom * frame);
+    for (std::uint64_t i = kFlatStep; i < kFlatTo; ++i) {
+        for (std::uint16_t ch = 0; ch < kEmgChannels; ++ch) {
+            const std::int16_t v = static_cast<std::int16_t>((ch % 2 == 0 ? 1 : -1) * 150 * (ch + 1));
+            std::memcpy(&out[32 + i * frame + ch * 2], &v, 2);
+        }
+    }
+    std::memcpy(&out[32 + kFlatTo * frame], &in[32 + kFlatFrom * frame], (kReplaySegment - kFlatFrom) * frame);
+    writeFileOrDie(flatFile(), out.data(), out.size());
+}
+
+// Start the classifier and make it the authorized producer session. Its first command comes
+// four hops (200 ms) after its open at the earliest, so the authorization lands first. Its
+// send record is named as a producer's; the windows record has the same name, `.windows`.
+pid_t startClassifier(const std::vector<std::string>& extra = {}, std::string* windowsFile = nullptr) {
+    const std::string sent = reportFile("producer", gProducers);
+    const std::string windows = sent.substr(0, sent.size() - 5) + ".windows";
+    if (windowsFile != nullptr) *windowsFile = windows;
+    std::vector<std::string> args = {"classifier", "-r", sent, "-w", windows};
+    args.insert(args.end(), extra.begin(), extra.end());
+    const pid_t pid = spawn(args);
+    authorize(msg::Role::Producer, pid);
+    return pid;
+}
+
+// What a classifier wrote with -w (classifier/main.cpp). The rules on the numbers are checked
+// on the host by tests/check_classifier.py; the scenarios look at counts, order and places.
+struct WinLine {
+    char kind = 0;            // O, G or W
+    unsigned long long a = 0; // O: openHead; G: hop; W: firstHop
+    unsigned long long openNs = 0;
+    unsigned long long lastHop = 0, firstSample = 0, nSamples = 0, source = 0, ageUs = 0;
+    bool overrun = false;     // G: reason
+    bool flat = false;        // W: status
+    long cls = -1;
+};
+
+std::vector<WinLine> readWindows(const std::string& path) {
+    std::vector<WinLine> lines;
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == nullptr) return lines;
+    char line[256];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        WinLine l;
+        char word[16] = "", cls[16] = "", conf[16] = "", seq[16] = "";
+        if (sscanf(line, "O %llu %llu", &l.a, &l.openNs) == 2) {
+            l.kind = 'O';
+        } else if (sscanf(line, "G %llu %15s", &l.a, word) == 2) {
+            l.kind = 'G';
+            l.overrun = std::strcmp(word, "overrun") == 0;
+        } else if (sscanf(line, "W %llu %llu %llu %llu %llu %15s %15s %15s %15s %llu", &l.a, &l.lastHop, &l.firstSample,
+                          &l.nSamples, &l.source, word, cls, conf, seq, &l.ageUs) == 10) {
+            l.kind = 'W';
+            l.flat = std::strcmp(word, "flat") == 0;
+            if (!l.flat) l.cls = std::strtol(cls, nullptr, 10);
+        } else {
+            continue;  // a line cut short by the kill
+        }
+        lines.push_back(l);
+    }
+    fclose(f);
+    return lines;
+}
+
+struct WinCounts {
+    long opens = 0, overruns = 0, segments = 0, sent = 0, flat = 0;
+    long perClass[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+};
+
+WinCounts countWindows(const std::vector<WinLine>& lines) {
+    WinCounts c;
+    for (const WinLine& l : lines) {
+        if (l.kind == 'O') ++c.opens;
+        else if (l.kind == 'G') ++(l.overrun ? c.overruns : c.segments);
+        else if (l.flat) ++c.flat;
+        else {
+            ++c.sent;
+            if (l.cls >= 0 && l.cls < 8) ++c.perClass[l.cls];
+        }
+    }
+    return c;
+}
+
+std::string classCounts(const WinCounts& c) {
+    std::string s = "sent by class:";
+    for (int i = 0; i < 6; ++i) s += " " + num(i) + "=" + num(c.perClass[i]);
+    return s;
+}
+
+// The first window after the open at lines[open]: its age at the send, and the time from the
+// open to that send. The second is not one clock reading: it is the stream time from the head
+// at the open to the end of the window (samples at 2048 Hz) plus the age. The age starts when
+// the resource manager marked the last hop complete, which its 10 ms timer may do late.
+std::string firstCommandTimes(const std::vector<WinLine>& lines, std::size_t open) {
+    for (std::size_t i = open + 1; i < lines.size() && lines[i].kind != 'O'; ++i) {
+        const WinLine& w = lines[i];
+        if (w.kind != 'W') continue;
+        const unsigned long long end = w.firstSample + w.nSamples;
+        const unsigned long long streamUs = (end - lines[open].a) * 1000000ull / kEmgRate;
+        return "first window hops " + num(static_cast<long>(w.a)) + ".." + num(static_cast<long>(w.lastHop)) +
+               ", age at the send " + num(static_cast<long>(w.ageUs)) + " us, open to first command about " +
+               num(static_cast<long>((streamUs + w.ageUs) / 1000)) + " ms (QEMU guest times)";
+    }
+    return "no window after the open";
+}
+
+// The four pieces every clf-* scenario starts with. The resource manager is given `file`.
+struct Pipeline {
+    pid_t supervisor;
+    std::uint64_t streamStartMs;  // when /dev/emg appeared: the stream is at most a few ms older
+};
+
+Pipeline startPipeline(const std::string& name, const std::string& file, const std::string& joins,
+                       const std::vector<std::string>& resmgrExtra = {}) {
+    Pipeline pl{};
+    pl.supervisor = startSupervisor(name);
+    startHandSim();
+    expectRun("run starts once hand-sim echoes pending run 1", msg::Run::Running, 500);
+    startResmgr(name, resmgrExtra, file, joins);
+    pl.streamStartMs = nowMs();
+    return pl;
+}
+
+void sleepUntil(std::uint64_t ms) {
+    const std::uint64_t now = nowMs();
+    if (ms > now) sleepMs(static_cast<long>(ms - now));
+}
+
+// Readers of /dev/emg are stopped before the resource manager, newest child first, so that no
+// classifier ends on a failed read.
+void finishPipeline(const Pipeline& pl) {
+    for (std::size_t i = gChildren.size(); i-- > 0;) {
+        if (gChildren[i] == -1 || gChildren[i] == pl.supervisor) continue;
+        kill(gChildren[i], SIGKILL);
+        waitpid(gChildren[i], nullptr, 0);
+        gChildren[i] = -1;
+    }
+    finish(pl.supervisor);
+    finishEmg();
+}
+
+// Gestures of the commands in the supervisor's log (trace kind 1), as counts per gesture.
+std::vector<long> loggedGestures(const std::string& name) {
+    std::vector<long> counts(8, 0);
+    FILE* f = fopen((gOut + "/" + name + ".trace").c_str(), "r");
+    if (f == nullptr) return counts;
+    char line[512];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        long kind = 0, seq = 0, gesture = 0;
+        if (sscanf(line, "%ld %ld %ld", &kind, &seq, &gesture) == 3 && kind == 1 && gesture >= 0 && gesture < 8)
+            ++counts[static_cast<std::size_t>(gesture)];
+    }
+    fclose(f);
+    return counts;
+}
+
+// The replay with its joins, once through and past the wrap, then a rewind.
+void clfReplay() {
+    const Pipeline pl = startPipeline("clf-replay", replayFile(), replayJoins());
+    printf("scenario   -- the stream runs for 300 ms, then the classifier starts\n");
+    sleepMs(300);
+    std::string file;
+    startClassifier({}, &file);
+    expectMode("ACTIVE during the first rest segment", kActive, 3000);
+    check(nowMs() - pl.streamStartMs < 5000, "that was inside the first 5 s of the stream",
+          num(static_cast<long>(nowMs() - pl.streamStartMs)) + " ms after the stream started");
+
+    printf("scenario   -- three joins and the wrap (21.5 s of stream), then a reader sends the rewind\n");
+    sleepUntil(pl.streamStartMs + 21500);
+    std::string hopsFile;
+    const pid_t reader = startReader({"-c", "2", "-w", "1"}, &hopsFile);
+    const int rc = waitExit(reader, 2000);
+    check(rc == 0 && readHops(hopsFile).rewinds == 1, "the reader sent one rewind", "exit " + num(rc));
+    sleepMs(2000);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> lines = readWindows(file);
+    const WinCounts c = countWindows(lines);
+    // Source position of the first window after each segment start, in order, and whether that
+    // window starts at the segment-start hop (three hops without a window).
+    std::string starts;
+    std::vector<unsigned long long> sources;
+    bool threeHops = true;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].kind != 'G' || lines[i].overrun) continue;
+        if (i + 1 >= lines.size() || lines[i + 1].kind != 'W') continue;
+        const WinLine& w = lines[i + 1];
+        if (w.a != lines[i].a || w.lastHop != lines[i].a + 3) threeHops = false;
+        if (i > 0 && lines[i - 1].kind == 'W' && lines[i - 1].lastHop + 1 != lines[i].a) threeHops = false;
+        sources.push_back(w.source);
+        starts += (starts.empty() ? "" : ", ") + num(static_cast<long>(lines[i].a)) + "@" + num(static_cast<long>(w.source));
+    }
+    const std::vector<unsigned long long> want = {kReplaySegment, 2 * kReplaySegment, 3 * kReplaySegment, 0, 0};
+    check(c.opens == 1 && c.overruns == 0, "one open, no overrun",
+          num(c.opens) + " open(s), " + num(c.overruns) + " overrun gap(s)");
+    check(sources == want, "a window was dropped at the three joins, at the wrap and at the rewind (hop@source)", starts);
+    check(threeHops && c.segments == 5,
+          "after each, exactly three hops without a window; the next window starts at the segment start",
+          num(c.segments) + " segment start(s)");
+    // The rewind is not a wrap: the wrap comes at a multiple of the file length, the rewind does not.
+    if (sources == want) {
+        unsigned long long firstSamples[2] = {0, 0};
+        int n = 0;
+        for (std::size_t i = 0; i + 1 < lines.size(); ++i)
+            if (lines[i].kind == 'G' && lines[i + 1].kind == 'W' && lines[i + 1].source == 0 && n < 2)
+                firstSamples[n++] = lines[i + 1].firstSample;
+        check(firstSamples[0] == kReplaySamples && firstSamples[1] > kReplaySamples && firstSamples[1] % kReplaySamples != 0,
+              "the fourth is the wrap (global sample 40960), the fifth the rewind",
+              "global samples " + num(static_cast<long>(firstSamples[0])) + " and " + num(static_cast<long>(firstSamples[1])));
+    }
+    const std::vector<long> logged = loggedGestures("clf-replay");
+    check(logged[0] > 0 && logged[1] > 0 && logged[2] > 0, "commands with gesture 0, 1 and 2 are in the supervisor log",
+          "logged 0=" + num(logged[0]) + " 1=" + num(logged[1]) + " 2=" + num(logged[2]) + " 3=" + num(logged[3]) +
+              " 4=" + num(logged[4]) + " 5=" + num(logged[5]) + "; " + classCounts(c));
+    check(c.flat == 0, "no window of the recording is exactly flat", num(c.flat) + " flat");
+    printf("scenario   info  clf-replay: %s\n", firstCommandTimes(lines, 0).c_str());
+}
+
+// The classifier stops reading for 1000 ms with a ring of 8 hops: it loses hops, drops its
+// window, opens again and warms up from the live head. The supervisor's deadline covers the pause.
+void clfOverrun() {
+    const Pipeline pl = startPipeline("clf-overrun", replayFile(), replayJoins(), {"-n", "8"});
+    std::string file;
+    const std::uint64_t started = nowMs();
+    startClassifier({"-s", "30:1000"}, &file);
+    expectMode("ACTIVE before the pause", kActive, 1200);
+    printf("scenario   -- the classifier sleeps 1000 ms after its 30th hop (about 1.5 s after its open)\n");
+    sleepUntil(started + 1900);
+    msg::StatusReply s = status();
+    const bool away = neverActive(300);
+    check(away && s.run == msg::Run::Running, "the supervisor is not ACTIVE in the middle of the pause (deadline)",
+          std::string(kModeNames[s.mode]) + ", " + num(s.ticksSinceValid) + " ticks since a valid command");
+    expectMode("ACTIVE again after the classifier warmed up from the live head", kActive, 3000);
+    sleepMs(300);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> lines = readWindows(file);
+    const WinCounts c = countWindows(lines);
+    check(c.overruns >= 1 && c.opens == c.overruns + 1, "the window was dropped at an overrun and the device opened again",
+          num(c.overruns) + " overrun gap(s), " + num(c.opens) + " open(s)");
+    for (std::size_t i = 0; i + 1 < lines.size(); ++i) {
+        if (lines[i].kind != 'G' || !lines[i].overrun || lines[i + 1].kind != 'O') continue;
+        unsigned long long lastBefore = 0;
+        for (std::size_t k = 0; k < i; ++k)
+            if (lines[k].kind == 'W') lastBefore = lines[k].lastHop;
+        const WinLine* next = nullptr;
+        for (std::size_t k = i + 2; k < lines.size() && next == nullptr; ++k)
+            if (lines[k].kind == 'W') next = &lines[k];
+        check(next != nullptr && next->firstSample >= lines[i + 1].a && next->a > lines[i].a,
+              "the next window holds only hops from after the reopen",
+              "last window before ended at hop " + num(static_cast<long>(lastBefore)) + ", gap seen at hop " +
+                  num(static_cast<long>(lines[i].a)) + ", head at the reopen " + num(static_cast<long>(lines[i + 1].a)) +
+                  (next != nullptr ? ", next window from hop " + num(static_cast<long>(next->a)) + " (sample " +
+                                         num(static_cast<long>(next->firstSample)) + ")"
+                                   : ", no window after it"));
+        printf("scenario   info  clf-overrun after the reopen: %s\n", firstCommandTimes(lines, i + 1).c_str());
+        break;
+    }
+}
+
+// Classifier A is killed; B is started and authorized 300 ms later and warms up from the live head.
+void clfRestart() {
+    const Pipeline pl = startPipeline("clf-restart", replayFile(), replayJoins());
+    std::string fileA, fileB;
+    const pid_t a = startClassifier({}, &fileA);
+    expectMode("ACTIVE with classifier A", kActive, 1200);
+    sleepMs(500);
+    printf("scenario   -- kill classifier A; start and authorize B 300 ms later\n");
+    stopChild(a);
+    const std::uint64_t killed = nowMs();
+    msg::StatusReply s{};
+    const long left = waitFor(280, [](const msg::StatusReply& r) { return r.mode != kActive; }, &s);
+    check(left >= 0 && s.run == msg::Run::Running, "the supervisor leaves ACTIVE when the commands stop (deadline)",
+          left >= 0 ? std::string(kModeNames[s.mode]) + " after " + num(left) + " ms" : "still ACTIVE");
+    sleepUntil(killed + 300);
+    startClassifier({}, &fileB);
+    expectMode("ACTIVE again with classifier B", kActive, 2000);
+    sleepMs(300);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> la = readWindows(fileA), lb = readWindows(fileB);
+    unsigned long long lastA = 0;
+    for (const WinLine& l : la)
+        if (l.kind == 'W') lastA = l.lastHop;
+    const WinLine* firstB = nullptr;
+    for (const WinLine& l : lb)
+        if (l.kind == 'W' && firstB == nullptr) firstB = &l;
+    const bool opened = !lb.empty() && lb[0].kind == 'O';
+    check(lastA > 0 && firstB != nullptr && opened && firstB->a > lastA && firstB->firstSample >= lb[0].a,
+          "B's first window starts above A's last hop and at or after the head at B's open",
+          "A's last hop " + num(static_cast<long>(lastA)) +
+              (firstB != nullptr && opened ? ", B's head at open " + num(static_cast<long>(lb[0].a)) + ", first window from hop " +
+                                                 num(static_cast<long>(firstB->a)) + " (sample " +
+                                                 num(static_cast<long>(firstB->firstSample)) + ")"
+                                           : ", B has no window"));
+    const WinCounts cb = countWindows(lb);
+    check(cb.opens == 1 && cb.overruns == 0, "B opened once and lost nothing", num(cb.opens) + " open(s), " + num(cb.overruns) + " overrun gap(s)");
+    printf("scenario   info  clf-restart A: %s\n", firstCommandTimes(la, 0).c_str());
+    printf("scenario   info  clf-restart B: %s\n", firstCommandTimes(lb, 0).c_str());
+}
+
+// An exactly flat stretch in the stream: nothing is sent for the flat windows, no rest command
+// is made up, and the supervisor's deadline applies.
+void clfFlatline() {
+    writeFlatEmg();
+    const Pipeline pl = startPipeline("clf-flatline", flatFile(), "");
+    std::string file;
+    startClassifier({}, &file);
+    expectMode("ACTIVE on the real samples before the flat part", kActive, 1500);
+    printf("scenario   -- flat from 2.5 s to 5.0 s of the stream: all zero, then each channel its own constant\n");
+    sleepUntil(pl.streamStartMs + 2950);
+    msg::StatusReply s = status();
+    const std::uint32_t noRunBefore = s.commandsNoRun;
+    const bool away = neverActive(1800);
+    check(away && s.run == msg::Run::Running, "the supervisor is not ACTIVE during the flat part (deadline)",
+          std::string(kModeNames[s.mode]) + " at 2.95 s, watched for 1800 ms");
+    expectMode("ACTIVE again on the real samples after the flat part", kActive, 2000);
+    s = status();
+    check(s.run == msg::Run::Running && s.runId == 1 && s.commandsNoRun == noRunBefore, "the run went on throughout",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+    sleepMs(300);
+    finishPipeline(pl);
+
+    const std::vector<WinLine> lines = readWindows(file);
+    const WinCounts c = countWindows(lines);
+    bool inside = true, sentInside = false;
+    for (const WinLine& l : lines) {
+        if (l.kind != 'W') continue;
+        const unsigned long long end = l.source + l.nSamples;
+        const bool in = (l.source >= kFlatFrom && end <= kFlatStep) || (l.source >= kFlatStep && end <= kFlatTo);
+        if (l.flat && !in) inside = false;
+        if (!l.flat && in) sentInside = true;
+    }
+    // 25 hops in each flat half: 22 windows lie inside it.
+    check(c.flat == 44 && inside && !sentInside,
+          "the 44 windows inside the zero half and the constant half are flat, and no other",
+          num(c.flat) + " flat, " + num(c.sent) + " sent");
+    // The sends: one S line per `sent` window and none for a flat one.
+    long sends = 0;
+    const std::string sentFile = file.substr(0, file.size() - 8) + ".sent";
+    if (FILE* f = fopen(sentFile.c_str(), "r")) {
+        char line[128];
+        while (fgets(line, sizeof line, f) != nullptr)
+            if (line[0] == 'S') ++sends;
+        fclose(f);
+    }
+    check(sends == c.sent || sends == c.sent - 1, "nothing was sent for a flat window: one send per scored window",
+          num(sends) + " send(s), " + num(c.sent) + " scored window(s); " + classCounts(c));
+}
+
+// ---- the launcher in the launcher's place ----------------------------------------------
+//
+// In launch-* scenarios this program is not the supervisor's parent and never opens the
+// supervisor's name. It starts `launcher`, reads the launcher's own log file, and sends
+// signals: to the launcher as requests, and SIGKILL to a child of the launcher as the fault.
+
+struct Launched {
+    pid_t pid = -1;
+    std::string logFile;   // <out>/<name>.launcher
+    pthread_t reader{};
+    int readFd = -1;
+};
+
+pthread_mutex_t gCapturedLock = PTHREAD_MUTEX_INITIALIZER;
+std::string gCaptured;  // stdout of the launcher and of everything it started
+
+// Passes the launcher's pipe on to this program's stdout and keeps a copy.
+void* captureOutput(void* arg) {
+    const int fd = *static_cast<int*>(arg);
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = read(fd, buf, sizeof buf);
+        if (n <= 0) break;
+        fwrite(buf, 1, static_cast<std::size_t>(n), stdout);
+        pthread_mutex_lock(&gCapturedLock);
+        gCaptured.append(buf, static_cast<std::size_t>(n));
+        pthread_mutex_unlock(&gCapturedLock);
+    }
+    fflush(stdout);
+    return nullptr;
+}
+
+// Start `launcher -b <bin> <extra>` with its stdout (and so its children's) on a pipe.
+// `l` must outlive the reader thread: finishLauncher() joins it.
+void startLauncher(Launched& l, const std::string& name, const std::vector<std::string>& extra) {
+    gScenario = name;
+    l.logFile = gOut + "/" + name + ".launcher";
+    pthread_mutex_lock(&gCapturedLock);
+    gCaptured.clear();
+    pthread_mutex_unlock(&gCapturedLock);
+    int fds[2];
+    if (pipe(fds) != 0) {
+        fprintf(stderr, "scenario: pipe: %s\n", strerror(errno));
+        exit(2);
+    }
+    std::vector<std::string> args = {"launcher", "-b", gBin};
+    args.insert(args.end(), extra.begin(), extra.end());
+    std::vector<char*> argv;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    const std::string path = gBin + "/launcher";
+    fflush(stdout);
+    const int rc = posix_spawn(&l.pid, path.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc != 0) {
+        fprintf(stderr, "scenario: cannot start %s: %s\n", path.c_str(), strerror(rc));
+        exit(2);
+    }
+    l.readFd = fds[0];
+    pthread_create(&l.reader, nullptr, captureOutput, &l.readFd);
+}
+
+std::vector<std::string> readLines(const std::string& path) {
+    std::vector<std::string> lines;
+    FILE* f = fopen(path.c_str(), "r");
+    if (f == nullptr) return lines;
+    char line[512];
+    while (fgets(line, sizeof line, f) != nullptr) {
+        std::string s = line;
+        if (s.empty() || s.back() != '\n') break;  // a line still being written
+        s.pop_back();
+        lines.push_back(s);
+    }
+    fclose(f);
+    return lines;
+}
+
+// Poll `file` until a line after line number `after` (1-based; 0: from the top) holds `text`
+// and, if `without` is given, does not hold `without`. Returns that line's number, or -1 after
+// the timeout. timeoutMs 0: look once.
+long waitForLine(const std::string& file, const std::string& text, long timeoutMs, std::string* found = nullptr,
+                 long after = 0, const std::string& without = "") {
+    const std::uint64_t start = nowMs();
+    for (;;) {
+        const std::vector<std::string> lines = readLines(file);
+        for (std::size_t i = static_cast<std::size_t>(after < 0 ? 0 : after); i < lines.size(); ++i) {
+            if (lines[i].find(text) == std::string::npos) continue;
+            if (!without.empty() && lines[i].find(without) != std::string::npos) continue;
+            if (found != nullptr) *found = lines[i];
+            return static_cast<long>(i) + 1;
+        }
+        if (nowMs() - start >= static_cast<std::uint64_t>(timeoutMs)) return -1;
+        sleepMs(5);
+    }
+}
+
+// "launcher     1234 ms  text": the stamp, and the text.
+long stampMs(const std::string& line) {
+    long ms = -1;
+    sscanf(line.c_str(), "launcher %ld ms", &ms);
+    return ms;
+}
+
+std::string lineText(const std::string& line) {
+    const std::size_t at = line.find(" ms  ");
+    return at == std::string::npos ? line : line.substr(at + 5);
+}
+
+// The number after `key` in `line`, or -1.
+long numberAfter(const std::string& line, const std::string& key) {
+    const std::size_t at = line.find(key);
+    if (at == std::string::npos) return -1;
+    return std::strtol(line.c_str() + at + key.size(), nullptr, 10);
+}
+
+// The launcher's exit status after `sig`, then the end of its output. If it does not exit in
+// time, it and every pid in its spawn lines are killed so that the next scenario starts clean.
+int finishLauncher(Launched& l, int sig, long timeoutMs) {
+    kill(l.pid, sig);
+    const int rc = waitExit(l.pid, timeoutMs);
+    if (rc == -1) {
+        for (const std::string& line : readLines(l.logFile)) {
+            const long pid = line.find("  spawn ") != std::string::npos ? numberAfter(line, " pid ") : -1;
+            if (pid > 0) kill(static_cast<pid_t>(pid), SIGKILL);
+        }
+    }
+    pthread_join(l.reader, nullptr);
+    close(l.readFd);
+    return rc;
+}
+
+// First fields of every line of a supervisor log: input kind and the mode after it. An "R"
+// line (a run starts) has kind -1.
+struct TraceLine {
+    int kind = -1;
+    int mode = -1;
+};
+
+std::vector<TraceLine> readTrace(const std::string& path) {
+    std::vector<TraceLine> out;
+    for (const std::string& line : readLines(path)) {
+        TraceLine t;
+        long a = 0, b = 0, c = 0;
+        if (line != "R" && sscanf(line.c_str(), "%d %ld %ld %ld %d", &t.kind, &a, &b, &c, &t.mode) != 5) continue;
+        out.push_back(t);
+    }
+    return out;
+}
+
+// The real pipeline under the launcher: classifier 1 is killed, the launcher starts and
+// authorizes classifier 2, then a restart request starts run 2, then a stop request.
+void launchKillRecover() {
+    const std::string name = "launch-kill-recover";
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name});
+    const std::string& log = l.logFile;
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0, "the pipeline the launcher started reaches ACTIVE", active1 > 0 ? lineText(line) : "no such line");
+    std::string spawnLine;
+    waitForLine(log, "spawn classifier 1 pid ", 0, &spawnLine);
+    const long clf1 = numberAfter(spawnLine, "spawn classifier 1 pid ");
+    if (active1 < 0 || clf1 <= 0) {
+        check(false, "classifier 1's pid is in the launcher's log", spawnLine);
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    printf("scenario   -- 500 ms later: SIGKILL to classifier 1 (pid %ld, from the launcher's spawn line)\n", clf1);
+    sleepMs(500);
+    kill(static_cast<pid_t>(clf1), SIGKILL);
+    std::string endedLine, leftLine, spawn2Line, auth2Line, active2Line;
+    const long ended = waitForLine(log, "classifier 1 pid " + num(clf1) + " ended (signal 9)", 1000, &endedLine, active1);
+    check(ended > 0, "the launcher reports the end of classifier 1", ended > 0 ? lineText(endedLine) : "no such line");
+    const long left = waitForLine(log, "status ", 2000, &leftLine, ended, "mode=ACTIVE");
+    const long spawn2 = waitForLine(log, "spawn classifier 2 pid ", 2000, &spawn2Line, ended);
+    const long clf2 = numberAfter(spawn2Line, "spawn classifier 2 pid ");
+    const long auth2 = waitForLine(log, "authorize producer: classifier 2 pid " + num(clf2) + ": ok", 1000, &auth2Line, spawn2);
+    check(spawn2 > 0 && auth2 > 0 && clf2 > 0 && clf2 != clf1, "the launcher starts classifier 2 and authorizes it as the producer",
+          auth2 > 0 ? lineText(auth2Line) : "spawn: " + lineText(spawn2Line));
+    const long active2 = waitForLine(log, "mode=ACTIVE", 4000, &active2Line, auth2);
+    check(left > ended && active2 > 0 && left < active2 && leftLine.find("run=Running runId=1") != std::string::npos,
+          "the supervisor leaves ACTIVE after the kill, run 1 goes on, and it is ACTIVE again with classifier 2",
+          (left > 0 ? lineText(leftLine) : std::string("never left ACTIVE")) + "; then " +
+              (active2 > 0 ? lineText(active2Line) : std::string("not ACTIVE again")));
+    if (ended > 0 && auth2 > 0 && active2 > 0) {
+        printf("scenario   info  launch-kill-recover: classifier 1's end seen by the launcher -> classifier 2 authorized %ld ms"
+               " -> ACTIVE again %ld ms (launcher's stamps, 10 ms loop; QEMU guest times)\n",
+               stampMs(auth2Line) - stampMs(endedLine), stampMs(active2Line) - stampMs(endedLine));
+    }
+
+    const bool noneYet = waitForLine(log, "restart", 0) == -1 && waitForLine(log, "runId=2", 0) == -1;
+    check(noneYet, "no restart was requested or sent so far, and there is no run 2", noneYet ? "none" : "found one");
+
+    printf("scenario   -- SIGUSR1 to the launcher: restart request\n");
+    kill(l.pid, SIGUSR1);
+    std::string sentLine, run2Line, active3Line;
+    const long asked = waitForLine(log, "request: restart", 1000, &line, active2);
+    const long sent = waitForLine(log, "restart sent to the supervisor: ok", 1000, &sentLine, asked);
+    check(asked > 0 && sent > 0, "the launcher passes the request on as one restart", sent > 0 ? lineText(sentLine) : "not sent");
+    const long run2 = waitForLine(log, "run=Running runId=2", 2000, &run2Line, sent);
+    check(run2 > 0, "run 2 starts after the restart, on hand-sim's echo", run2 > 0 ? lineText(run2Line) : "no run 2");
+    const long active3 = waitForLine(log, "run=Running runId=2 mode=ACTIVE", 4000, &active3Line, sent);
+    check(active3 > 0, "run 2 reaches ACTIVE with classifier 2", active3 > 0 ? lineText(active3Line) : "not ACTIVE in run 2");
+    sleepMs(300);
+
+    printf("scenario   -- SIGTERM to the launcher: stop request\n");
+    const std::uint64_t stopAt = nowMs();
+    const int rc = finishLauncher(l, SIGTERM, 2000);
+    check(rc == 0, "the launcher exits 0 within 2 s", "exit " + num(rc) + " after " + num(static_cast<long>(nowMs() - stopAt)) + " ms");
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+
+    // The whole log, now complete.
+    const std::vector<std::string> lines = readLines(log);
+    long restartsSent = 0, firstRun2 = -1, spawns = 0;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].find("restart sent") != std::string::npos) ++restartsSent;
+        if (lines[i].find("runId=2") != std::string::npos && firstRun2 < 0) firstRun2 = static_cast<long>(i) + 1;
+        if (lines[i].find("  spawn ") != std::string::npos) ++spawns;
+    }
+    check(restartsSent == 1 && firstRun2 > asked, "exactly one restart was sent, and run 2 appears only after the request",
+          num(restartsSent) + " sent; request on line " + num(asked) + ", first runId=2 on line " + num(firstRun2));
+    check(spawns == 5, "five spawns in all: supervisor, hand-sim, emg-resmgr and two classifiers", num(spawns) + " spawn line(s)");
+
+    // The supervisor's own lines: who it takes for its launcher, and whether it refused it.
+    pthread_mutex_lock(&gCapturedLock);
+    const std::string captured = gCaptured;
+    pthread_mutex_unlock(&gCapturedLock);
+    long supervisorSays = -1;
+    bool refusedLauncher = false;
+    long refusals = 0;
+    for (std::size_t at = 0; at < captured.size();) {
+        std::size_t end = captured.find('\n', at);
+        if (end == std::string::npos) end = captured.size();
+        const std::string one = captured.substr(at, end - at);
+        at = end + 1;
+        if (one.compare(0, 10, "supervisor") != 0) continue;
+        if (one.find("ready:") != std::string::npos) supervisorSays = numberAfter(one, "launcher pid ");
+        if (one.find("REFUSED") != std::string::npos) {
+            ++refusals;
+            if (numberAfter(one, "from pid ") == static_cast<long>(l.pid)) refusedLauncher = true;
+        }
+    }
+    check(supervisorSays == static_cast<long>(l.pid) && !refusedLauncher,
+          "the supervisor's launcher pid is the launcher's pid, and no request of the launcher was refused",
+          "supervisor says " + num(supervisorSays) + ", launcher is " + num(static_cast<long>(l.pid)) + ", " + num(refusals) +
+              " REFUSED line(s) in all");
+
+    // The supervisor's step log: in run 1 a session replacement while not ACTIVE, with ACTIVE
+    // before and after it; and two runs.
+    const std::vector<TraceLine> trace = readTrace(gOut + "/" + name + ".trace");
+    long runs = 0, replacements = 0;
+    bool activeBefore = false, replacedAway = false, activeAfter = false;
+    for (const TraceLine& t : trace) {
+        if (t.kind == -1) {
+            ++runs;
+            continue;
+        }
+        if (runs != 1) continue;
+        if (t.kind == 4) {
+            ++replacements;
+            if (activeBefore && t.mode != kActive) replacedAway = true;
+        } else if (t.mode == kActive) {
+            (replacedAway ? activeAfter : activeBefore) = true;
+        }
+    }
+    check(runs == 2 && replacedAway && activeAfter,
+          "step log: run 1 was ACTIVE, the session was replaced while it was not, and it was ACTIVE again; then run 2",
+          num(runs) + " run(s), " + num(replacements) + " session replacement(s) in run 1");
+
+    // The two classifiers' window records, as in clf-restart.
+    const std::string base = gOut + "/" + name + ".producer.";
+    const std::vector<WinLine> la = readWindows(base + "1.windows"), lb = readWindows(base + "2.windows");
+    unsigned long long lastA = 0;
+    for (const WinLine& w : la)
+        if (w.kind == 'W') lastA = w.lastHop;
+    const WinLine* firstB = nullptr;
+    for (const WinLine& w : lb)
+        if (w.kind == 'W' && firstB == nullptr) firstB = &w;
+    const bool opened = !lb.empty() && lb[0].kind == 'O';
+    check(lastA > 0 && firstB != nullptr && opened && firstB->a > lastA && firstB->firstSample >= lb[0].a,
+          "classifier 2's first window starts above classifier 1's last hop and at or after the head at its open",
+          "1's last hop " + num(static_cast<long>(lastA)) +
+              (firstB != nullptr && opened ? ", 2's head at open " + num(static_cast<long>(lb[0].a)) + ", first window from hop " +
+                                                 num(static_cast<long>(firstB->a)) + " (sample " +
+                                                 num(static_cast<long>(firstB->firstSample)) + ")"
+                                           : ", 2 has no window"));
+    printf("scenario   info  launch-kill-recover classifier 2: %s\n", firstCommandTimes(lb, 0).c_str());
+}
+
+// ---- hand-sim telemetry -----------------------------------------------------------
+
+// One telemetry line as hand-sim/telemetry.h describes it.
+struct TeleLine {
+    unsigned seq = 0, runId = 0, gen = 0, echo = 0, joints[5]{}, targets[5]{}, force = 0, limit = 0;
+    unsigned long long tNs = 0, skipped = 0, refused = 0;
+    char run[16]{}, driven[8]{}, object[16]{};
+};
+
+// The whole line must match: every key, in order, nothing after the closing brace.
+bool parseTele(const std::string& text, TeleLine& l) {
+    int end = -1;
+    const int n = sscanf(text.c_str(),
+                         "{\"v\":1,\"seq\":%u,\"tNs\":%llu,\"runId\":%u,\"run\":\"%15[A-Za-z]\",\"gen\":%u,\"echo\":%u,"
+                         "\"joints\":[%u,%u,%u,%u,%u],\"targets\":[%u,%u,%u,%u,%u],\"force\":%u,\"limit\":%u,"
+                         "\"driven\":%7[a-z],\"object\":%15[a-z0-9],\"skipped\":%llu,\"refused\":%llu}%n",
+                         &l.seq, &l.tNs, &l.runId, l.run, &l.gen, &l.echo, &l.joints[0], &l.joints[1], &l.joints[2],
+                         &l.joints[3], &l.joints[4], &l.targets[0], &l.targets[1], &l.targets[2], &l.targets[3],
+                         &l.targets[4], &l.force, &l.limit, l.driven, l.object, &l.skipped, &l.refused, &end);
+    return n == 22 && end == static_cast<int>(text.size());
+}
+
+struct Listener {
+    int fd = -1;
+    int port = 0;
+};
+
+// A socket bound to a free port on the loopback address. It refuses connections until
+// listen() is called on it. rcvbuf > 0: asked for before listen, so accepted sockets have it.
+Listener bindListener(int rcvbuf) {
+    Listener l;
+    l.fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof a;
+    if (l.fd == -1 || (rcvbuf > 0 && setsockopt(l.fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf) == -1) ||
+        bind(l.fd, reinterpret_cast<sockaddr*>(&a), sizeof a) == -1 ||
+        getsockname(l.fd, reinterpret_cast<sockaddr*>(&a), &len) == -1) {
+        fprintf(stderr, "scenario: telemetry listener: %s\n", strerror(errno));
+        exit(2);
+    }
+    l.port = ntohs(a.sin_port);
+    return l;
+}
+
+// The next connection, or -1 when none came within `ms`.
+int acceptWithin(const Listener& l, long ms) {
+    pollfd p{l.fd, POLLIN, 0};
+    if (poll(&p, 1, static_cast<int>(ms)) <= 0) return -1;
+    return accept(l.fd, nullptr, nullptr);
+}
+
+struct Stream {
+    std::vector<std::string> lines;  // complete lines, without the '\n'
+    std::string partial;
+    bool ended = false;  // the other side closed, or the connection failed
+};
+
+// Read whatever arrives on `fd` for `ms`.
+void receiveFor(int fd, long ms, Stream& st) {
+    const std::uint64_t until = nowMs() + static_cast<std::uint64_t>(ms);
+    while (!st.ended) {
+        const std::uint64_t now = nowMs();
+        if (now >= until) break;
+        pollfd p{fd, POLLIN, 0};
+        if (poll(&p, 1, static_cast<int>(until - now)) <= 0) continue;
+        char buf[4096];
+        const ssize_t n = recv(fd, buf, sizeof buf, 0);
+        if (n <= 0) {
+            st.ended = true;
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == '\n') {
+                st.lines.push_back(st.partial);
+                st.partial.clear();
+            } else {
+                st.partial.push_back(buf[i]);
+            }
+        }
+    }
+}
+
+// Watch for `ms`: true if the run is Running with id `runId` at every poll.
+bool staysRunning(long ms, std::uint32_t runId, msg::StatusReply* last = nullptr) {
+    const std::uint64_t start = nowMs();
+    while (nowMs() - start < static_cast<std::uint64_t>(ms)) {
+        const msg::StatusReply s = status();
+        if (last != nullptr) *last = s;
+        if (s.run != msg::Run::Running || s.runId != runId) return false;
+        sleepMs(2);
+    }
+    return true;
+}
+
+std::string runNow(const msg::StatusReply& s) {
+    return std::string(kRunNames[static_cast<int>(s.run)]) + ", run " + num(s.runId) + ", " + kModeNames[s.mode];
+}
+
+// hand-sim with telemetry: no listener at first, then one that reads, one that writes back,
+// one that closes, and one that comes back.
+void simTelemetry() {
+    const pid_t sup = startSupervisor("sim-telemetry");
+    const Listener l = bindListener(0);
+    const std::uint64_t t0 = nowMs();
+    startHandSim({"-t", "127.0.0.1:" + num(l.port)});
+    expectRun("run starts with nobody listening for telemetry", msg::Run::Running, 500);
+    startProducer("2:0:20");  // grip until the scenario ends
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    msg::StatusReply s{};
+    const std::uint64_t spent = nowMs() - t0;
+    bool ok = staysRunning(spent < 500 ? static_cast<long>(500 - spent) : 1, 1, &s);
+    check(ok, "still RUNNING 500 ms after the start, connections refused all that time",
+          runNow(s) + " at " + num(static_cast<long>(nowMs() - t0)) + " ms");
+
+    printf("scenario   -- the listener opens\n");
+    listen(l.fd, 4);
+    std::uint64_t t = nowMs();
+    int fd = acceptWithin(l, 2000);
+    check(fd != -1, "hand-sim connects within 2 s", fd != -1 ? num(static_cast<long>(nowMs() - t)) + " ms" : "no connection");
+    Stream st;
+    if (fd != -1) receiveFor(fd, 1000, st);
+    long bad = 0, outOfOrder = 0, otherRun = 0, overLimit = 0, jointRange = 0;
+    unsigned largestJoint = 0, largestLimit = 0;
+    TeleLine prev, cur;
+    bool havePrev = false;
+    std::string firstBad;
+    for (const std::string& text : st.lines) {
+        if (!parseTele(text, cur)) {
+            if (bad++ == 0) firstBad = text;
+            continue;
+        }
+        if (havePrev && cur.seq <= prev.seq) ++outOfOrder;
+        if (cur.runId != 1 || strcmp(cur.run, "Running") != 0) ++otherRun;
+        if (cur.force > cur.limit || cur.limit > p::forceSensorMax) ++overLimit;
+        for (unsigned j : cur.joints) {
+            if (j > 900) ++jointRange;
+            if (j > largestJoint) largestJoint = j;
+        }
+        if (cur.limit > largestLimit) largestLimit = cur.limit;
+        prev = cur;
+        havePrev = true;
+    }
+    check(st.lines.size() >= 25, "at least 25 lines in 1 s", num(static_cast<long>(st.lines.size())) + " lines");
+    check(bad == 0 && havePrev, "every line has the documented keys in order", bad == 0 ? "0 bad" : num(bad) + " bad, first: " + firstBad);
+    check(outOfOrder == 0, "seq strictly increasing", num(outOfOrder) + " out of order, last seq " + num(prev.seq));
+    check(otherRun == 0, "every line says run 1, Running", num(otherRun) + " other");
+    check(overLimit == 0, "force <= limit <= forceSensorMax in every line",
+          num(overLimit) + " over, largest limit " + num(largestLimit) + ", last force " + num(prev.force));
+    check(jointRange == 0 && largestJoint > 0, "joints within 0..900 and away from the rest pose",
+          num(jointRange) + " out of range, largest joint " + num(largestJoint));
+    const unsigned lastForce = prev.force;
+    long took = waitFor(30, [lastForce](const msg::StatusReply& r) { return r.lastForce == lastForce; }, &s);
+    check(took >= 0, "the last line's force is the supervisor's lastForce within two samples",
+          "line " + num(lastForce) + ", status " + num(s.lastForce) + ", " + num(took) + " ms");
+    printf("scenario   info  last line: %s\n", st.lines.empty() ? "(none)" : st.lines.back().c_str());
+
+    printf("scenario   -- the listener writes 64 kB into the connection\n");
+    long wrote = 0;
+    if (fd != -1) {
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+        char junk[1024];
+        memset(junk, 'x', sizeof junk);
+        const std::uint64_t until = nowMs() + 1000;
+        while (wrote < 64 * 1024 && nowMs() < until) {
+            const ssize_t n = send(fd, junk, sizeof junk, 0);
+            if (n > 0) {
+                wrote += n;
+            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                pollfd w{fd, POLLOUT, 0};
+                poll(&w, 1, 50);
+            } else {
+                break;
+            }
+        }
+    }
+    ok = staysRunning(500, 1, &s);
+    check(ok, "still RUNNING 500 ms after bytes were written at hand-sim",
+          runNow(s) + ", " + num(wrote) + " bytes taken by the connection");
+    const unsigned seqBefore = prev.seq;
+    Stream after;
+    if (fd != -1) receiveFor(fd, 200, after);
+    printf("scenario   info  lines on the same connection after the bytes: %ld%s\n", static_cast<long>(after.lines.size()),
+           after.ended ? " (connection ended)" : "");
+
+    printf("scenario   -- the listener closes the connection, then accepts again\n");
+    if (fd != -1) close(fd);
+    ok = staysRunning(500, 1, &s);
+    check(ok, "still RUNNING 500 ms after the listener closed", runNow(s));
+    t = nowMs();
+    fd = acceptWithin(l, 3000);
+    Stream again;
+    if (fd != -1) receiveFor(fd, 500, again);
+    TeleLine first;
+    const bool resumed = !again.lines.empty() && parseTele(again.lines.front(), first) && first.seq > seqBefore;
+    check(resumed, "hand-sim connects again and the lines resume with a higher seq",
+          fd == -1 ? "no connection"
+                   : num(static_cast<long>(again.lines.size())) + " lines, first seq " + num(first.seq) + " after " +
+                         num(seqBefore) + ", connected after " + num(static_cast<long>(nowMs() - t) - 500) + " ms");
+    s = status();
+    check(s.run == msg::Run::Running && s.runId == 1, "run 1 is RUNNING at the end", runNow(s));
+    if (fd != -1) close(fd);
+    close(l.fd);
+    finish(sup);
+}
+
+long sentSamples(const std::string& path) {
+    long n = 0;
+    for (const std::string& line : readLines(path))
+        if (line.rfind("S ", 0) == 0) ++n;
+    return n;
+}
+
+// A listener that accepts and never reads: the force loop keeps its cadence.
+void simTelemetryStalled() {
+    const pid_t sup = startSupervisor("sim-telemetry-stalled");
+    const Listener l = bindListener(1024);
+    listen(l.fd, 8);
+    startHandSim({"-t", "127.0.0.1:" + num(l.port)});
+    const std::string record = gOut + "/" + gScenario + ".force.1.sent";
+    expectRun("run starts", msg::Run::Running, 500);
+    startProducer("2:0:20");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+    const int fd = acceptWithin(l, 2000);
+    check(fd != -1, "hand-sim connects to the listener", fd != -1 ? "connected" : "no connection");
+
+    const long kStallMs = 3000, kPeriodMs = 10;  // hand-sim's default send period
+    const long before = sentSamples(record);
+    const std::uint64_t t = nowMs();
+    msg::StatusReply s{};
+    const bool ok = staysRunning(kStallMs, 1, &s);
+    const long watched = static_cast<long>(nowMs() - t);
+    const long sent = sentSamples(record) - before;
+    check(ok, "RUNNING at every poll while the listener reads nothing for 3 s", runNow(s) + " after " + num(watched) + " ms");
+    const long full = kStallMs / kPeriodMs;
+    check(sent * 10 >= full * 8, "hand-sim sent at least 80 % of its force samples in that time",
+          num(sent) + " of " + num(full) + " in " + num(watched) + " ms (guest time)");
+    int unread = 0;
+    if (fd != -1) ioctl(fd, FIONREAD, &unread);
+    int waiting = 0;  // connections hand-sim made after its send timed out, never accepted
+    for (int c; (c = acceptWithin(l, 0)) != -1; close(c)) ++waiting;
+    printf("scenario   info  unread bytes on the stalled connection: %d; later connections waiting: %d\n", unread, waiting);
+    if (fd != -1) close(fd);
+    close(l.fd);
+    finish(sup);
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -973,6 +2456,22 @@ const Entry kScenarios[] = {
     {"events-old-run", eventsOldRun},
     {"events-flood", eventsFlood},
     {"trace-order", traceOrder},
+    {"sim-grip", simGrip},
+    {"sim-force-loss-gripping", [] { simForceLoss(true); }},
+    {"sim-force-loss-empty", [] { simForceLoss(false); }},
+    {"sim-consumer-loss", simConsumerLoss},
+    {"sim-restart-gripping", simRestartGripping},
+    {"sim-telemetry", simTelemetry},
+    {"sim-telemetry-stalled", simTelemetryStalled},
+    {"emg-live-head", emgLiveHead},
+    {"emg-overrun", emgOverrun},
+    {"emg-reopen", emgReopen},
+    {"emg-rewind-joins", emgRewindJoins},
+    {"clf-replay", clfReplay},
+    {"clf-overrun", clfOverrun},
+    {"clf-restart", clfRestart},
+    {"clf-flatline", clfFlatline},
+    {"launch-kill-recover", launchKillRecover},
 };
 
 }  // namespace

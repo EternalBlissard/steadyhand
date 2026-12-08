@@ -19,10 +19,11 @@ supervisor whose step function is modelled and proved in Lean 4.
 
 | Command | What it does |
 |---|---|
-| `make check` | Host tests, then the scenarios in the QNX guest. Short report; full output in `build/check/`. Starts the guest if needed. |
+| `make check` | Host tests, then the scenarios and model parity in the QNX guest. Short report; full output in `build/check/`. Starts the guest if needed. |
 | `make check-host` | Host tests only. Needs no QNX. |
 | `make status` | Branch, uncommitted files, guest up or down, last check result. |
 | `make guest-up` / `make guest-down` | Start (and wait for) or stop the guest. |
+| `make run` | Demo run: guest, `launcher -s -l` in it, bridge on the host; prints the page's address. Ctrl-C stops both ends. Guest log: `/data/home/root/steadyhand-run/run.log`. |
 | `make scenarios SCENARIO=<name>` | One target scenario; output in `build/qnx/run/<name>/`. |
 | `make params` | Regenerate `common/params.h` and `lean/Steadyhand/Params.lean` from `common/params.toml`. |
 | `qnx/build-image.sh` | Rebuild the guest image (only when files inside the image change). |

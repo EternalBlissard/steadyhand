@@ -1,7 +1,9 @@
 #!/bin/bash
 # Copy the first-loop programs into the running guest, run scenarios there, and bring
 # the transcript, the supervisor's ordered logs and the fixtures' own records of what they sent
-# back to build/qnx/run/<selection>/. The logs are then replayed through the Lean model
+# back to build/qnx/run/<selection>/. The /dev/emg readers' records (*.hops) come back too and
+# are checked by tests/check_emg_hops.py; the classifier's window records (*.windows) by
+# tests/check_classifier.py and tests/check_classifier_windows.py. The logs are then replayed through the Lean model
 # (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py);
 # tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
 # Scenario trace-order also brings a kernel-trace capture; it is printed here with the SDP's
@@ -25,10 +27,11 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
 mkdir -p "$OUT"
 # Deleted: the previous run's outputs for this selection, so no stale file is checked.
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
-      "$OUT"/*.kev.err "$OUT"/transcript.txt
+      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/transcript.txt
 
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
-"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,scenario} \
+    "$ROOT"/data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {
     echo "# steadyhand first-loop transcript"
@@ -54,6 +57,7 @@ rc=${PIPESTATUS[0]}
 LOG_FULL_CAPACITY=200
 echo "model check of the target logs:" | tee -a "$OUT/transcript.txt"
 for f in "$OUT"/*.trace; do
+    [ -e "$f" ] || continue   # a selection without a supervisor log
     name="$(basename "$f" .trace)"
     if [ "$name" = log-full ]; then
         said="$(cd "$ROOT/lean" && lake exe tracecheck < "$f" 2>&1)"
@@ -91,6 +95,46 @@ for f in "$OUT"/*.trace; do
     result="$(python3 "$ROOT/tests/check_senders.py" "$OUT" "$name" 2>&1)" || rc=1
     printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
 done
+
+# What each /dev/emg reader was given, against the hop schedule, the synthetic file and its joins.
+if compgen -G "$OUT/*.hops" >/dev/null; then
+    echo "emg hop records:" | tee -a "$OUT/transcript.txt"
+    for f in "$OUT"/*.hops; do
+        flags=(--emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins" --synthetic)
+        case "$(basename "$f")" in
+            emg-overrun.*) flags+=(--min-gaps 1) ;;
+            # The reader that sends the rewind in clf-replay reads the curated replay, not the synthetic file.
+            clf-replay.*) flags=(--emg "$ROOT/data/sample/replay_p18.emg" --joins "$ROOT/data/sample/replay_p18.joins" --hops 2) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_emg_hops.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+    done
+fi
+
+# The classifier's own record of its windows, against the hop schedule and its send record.
+# clf-flatline: the flat samples of the file fixtures/scenario.cpp builds (writeFlatEmg()).
+if compgen -G "$OUT/*.windows" >/dev/null; then
+    echo "classifier window records:" | tee -a "$OUT/transcript.txt"
+    for f in "$OUT"/*.windows; do
+        flags=(--sent "${f%.windows}.sent")
+        case "$(basename "$f")" in
+            clf-replay.*) flags+=(--min-segments 5) ;;
+            clf-overrun.*) flags+=(--min-overruns 1) ;;
+            clf-flatline.*) flags+=(--flat-range 5120:7680 --flat-range 7680:10240) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_classifier.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+        # Every window against the training schedule of its trial and Python's class. Not for
+        # clf-flatline: its file is built by the scenario and has no sidecar.
+        flags=(--emg "$ROOT/data/sample/replay_p18.emg" --sidecar "$ROOT/data/sample/replay_p18.json")
+        case "$(basename "$f")" in
+            clf-flatline.*) continue ;;
+            clf-replay.*) flags+=(--require-wrap --require-rewind) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_classifier_windows.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+    done
+fi
 
 # Tick timing from the supervisor's own stamps: under the event-request flood no two ticks may
 # be further apart than twice tickMs. kill-empty has no flood and no limit; it is the comparison.

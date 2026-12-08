@@ -3,18 +3,59 @@ import Steadyhand.Step
 /-!
 # Proofs about the supervisor model
 
-Status of the four planned properties:
+Four properties were planned. This header says what is proved for each, in plain words.
+Where the words and a theorem statement differ, the statement is what holds.
 
-1. Force cap: `force_cap`.
-2. Bounded logical reaction: `crossing_tick` and `reachable_fresh`.
-3. No premature recovery: step-level statement `active_only_by_streak`. The trace-level
-   statement (the streak counts consecutive valid commands since the last reset) is
-   not done.
-4. Held-target change gating: step-level statement `held_target_change`. The
-   trace-level statement about the candidate count is not done.
+## 1. Force cap: proved
+
+`force_cap`: for every state and every input, the force limit in the output of `step` is at
+most `forceCap`.
+
+- "Every state" means every value of `State`, reachable or not. No assumption.
+- It is a statement about the limit the supervisor commands. It says nothing about the
+  force the hand measures or applies.
+
+## 2. Bounded logical reaction: proved, in ticks
+
+Two theorems.
+
+`crossing_tick`: for every state (reachable or not, in any mode), if the command age after
+this tick's increment is above `deadlineTicks`, the state after that same tick is in a safe
+mode (`holdSafe` or `relaxSafe`).
+
+`reachable_fresh`: in every state reachable from `State.init` by any sequence of inputs, if
+the mode is `active` or `recovering` then `ticksSinceValid ≤ deadlineTicks`. This one holds
+for reachable states only; it is false for arbitrary states.
+
+What these do not state:
+
+- The bound is a number of ticks of the model, not milliseconds. That a tick arrives every
+  period is the job of the wrapper and the timer and is not proved here.
+- The command age is counted with `satSucc`, which stops at `counterMax` instead of
+  wrapping. Reading the age as "ticks since the last valid command" relies on
+  `deadlineTicks < counterMax`, so that an age stuck at `counterMax` is still above the
+  deadline. In `Params.lean` the values are 8 and 65535. That relation is not a theorem in
+  this file.
+- Nothing is said about which commands count as valid beyond `validCommand` in `Step.lean`.
+
+## 3. No premature recovery: step level only
+
+`active_only_by_streak` is a statement about one step. The trace-level statement (the
+streak counts consecutive valid commands since the last reset) is not done.
+
+## 4. Held-target change gating: step level only
+
+`held_target_change` is a statement about one step. The trace-level statement about the
+candidate count is not done.
+
+## Exclusions and audit
 
 These are statements about `step` only. They say nothing about the QNX wrapper,
 timers, the compiler, the simulator or the classifier.
+
+`make proofs` (`tests/check_proofs.py`) fails if any Lean source uses `sorry`, or if one of
+the five theorems named above depends on an axiom other than `propext`,
+`Classical.choice` and `Quot.sound`. The audited list is `lean/Audit.lean`.
 -/
 
 namespace Steadyhand

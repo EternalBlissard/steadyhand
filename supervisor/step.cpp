@@ -22,7 +22,6 @@ Joints pose(std::uint32_t gesture) {
         case 2: return {900, 900, 900, 900, 900};
         case 3: return {700, 700, 100, 100, 100};
         case 4: return {800, 100, 900, 900, 900};
-        case 5: return {800, 600, 900, 900, 900};
         default: return kRestPose;
     }
 }

@@ -1,7 +1,7 @@
 #!/bin/bash
 # One command for "is everything green", with a short report.
 #
-#   qnx/check.sh          host tests, then the scenarios in the QNX guest
+#   qnx/check.sh          host tests, then the scenarios and model parity in the QNX guest
 #   qnx/check.sh host     host tests only (no SDP or guest needed)
 #   qnx/check.sh status   branch, working tree, guest and last check result; runs nothing
 #   qnx/check.sh guest-up start the guest if it is not answering, and wait for it
@@ -62,6 +62,16 @@ if [ "$MODE" != host ]; then
         if [ "$verdict" = FAIL ]; then
             grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders|senders DISAGREE|kernel order DISAGREES|kernel-trace order: FAIL|self-check: FAIL' "$OUT/target.log" | head -8 | sed 's/^/           /'
             echo "           full output: build/check/target.log"
+        fi
+        # The parity binary in the guest against the Python reference (qnx/run-model-parity.sh).
+        if make model-parity-qnx >"$OUT/parity.log" 2>&1; then
+            windows="$(grep -E '^guest [a-z-]+: [0-9]+ windows' "$OUT/parity.log" | sed -E 's/^[^:]+: ([0-9]+) windows.*/\1/' | paste -sd+ | sed 's/+/ + /g')"
+            gap="$(grep -Eo 'largest score difference [0-9.e+-]+' "$OUT/parity.log" | awk '{ if ($4 + 0 > m + 0) m = $4 } END { print m }')"
+            echo "parity     PASS  $windows windows in the guest agree with Python; largest score difference $gap (limit 1e-05)"
+        else
+            rc=1
+            echo "parity     FAIL  $(grep -m1 -E '^FAIL' "$OUT/parity.log" || tail -n 1 "$OUT/parity.log")"
+            echo "           full output: build/check/parity.log"
         fi
     else
         rc=1

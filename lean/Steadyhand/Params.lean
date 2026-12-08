@@ -38,8 +38,8 @@ def holdForce : Nat := 600
 /-- The hand counts as holding an object when the last force reading exceeds this. -/
 def holdThreshold : Nat := 100
 
-/-- Number of gestures. Gesture 0 is rest. -/
-def nGestures : Nat := 6
+/-- Number of finger gestures: 0 rest, 1 open, 2 close, 3 pinch, 4 point. -/
+def nGestures : Nat := 5
 
 /-- Largest joint movement per tick while following commands. -/
 def maxJointRate : Nat := 40
