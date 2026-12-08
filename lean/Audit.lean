@@ -16,3 +16,5 @@ anything but `propext`, `Classical.choice` and `Quot.sound`.
 #print axioms Steadyhand.streak_counts_valid
 #print axioms Steadyhand.attempt_broken
 #print axioms Steadyhand.active_after_streak
+#print axioms Steadyhand.pending_count_sound
+#print axioms Steadyhand.held_target_change_trace
