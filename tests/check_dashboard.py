@@ -193,7 +193,7 @@ ROWS = [
         source=REPLAY, replay=True, lit=5, cue=False, small=True, badge="ACTIVE", run="RUNNING",
         dim=False, hatch=False, panel=False)),
     ("6e", "stale replay", "frame=5&replay=1&age=3", dict(
-        source="STALE · 3 s", replay=True, lit=None, cue=False, last="Last confirmed: ACTIVE, 3 s ago",
+        source="TELEMETRY REPLAY · STALE 3 s", replay=True, lit=None, cue=False, last="Last confirmed: ACTIVE, 3 s ago",
         run="RUNNING", dim=True, hatch=True, panel=False)),
     ("11", "mode cue held", "frame=7&age=0.5", dict(
         source=FIXTURE, lit=2, cue=True, badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False,
@@ -540,7 +540,7 @@ def a11y_problems(p, want, wide=True):
         bad.append(f"live region is drawn: {live['box']}")
     # One render per row (two more when the button is pressed): the last text names the source,
     # unless the press came last.
-    said = "Source: stale" if want["source"].startswith("STALE") else SOURCE_SAID[want["source"]]
+    said = "Source: stale" if "STALE" in want["source"] else SOURCE_SAID[want["source"]]
     pressed = want["run"] == PENDING
     if (not live["text"].startswith(said) and not (pressed and live["text"] == PENDING_SAID)
             or live["log"][-1:] != [live["text"]] or (pressed and PENDING_SAID not in live["log"])):

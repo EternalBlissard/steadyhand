@@ -18,6 +18,10 @@
 # bridge that stops reading holds up the launcher's writer thread and nothing else.
 #
 # A demo run: no -o, no records, no model-agreement claim (launcher/main.cpp).
+#
+# Every run is recorded by the bridge (host/bridge.py --record) to
+# host/sessions/<UTC date and time>.jsonl; `make replay REC=<file>` serves one to the page.
+# The files stay on this machine: git ignores the directory and no script removes them.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -73,11 +77,13 @@ scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyC
 # `cat` goes on reading: with nobody reading, ssh would end and the launcher would be killed
 # by its next "@" line (SIGPIPE) without stopping its children.
 printf -v RESTART '%q restart' "$ROOT/qnx/run.sh"
+mkdir -p host/sessions || exit 1
+RECORDING="host/sessions/$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 trap '' INT
 guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.log -b . -f replay_p18.emg -j replay_p18.joins -t 10.0.2.2:9200" | (
     # The braces keep bash's own "Terminated" for the bridge off the terminal; the bridge's
     # stderr stays on it. Status 143: stopped by finish() below, nothing to say or do.
-    { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" 2>&3; status=$?; } 3>&2 2>/dev/null
+    { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" --record "$RECORDING" 2>&3; status=$?; } 3>&2 2>/dev/null
     if [ $status -ne 143 ]; then
         echo "run        bridge ended (status $status); stopping the run" >&2
         kill -TERM $$ 2>/dev/null
@@ -87,6 +93,7 @@ guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.lo
 READER=$!
 SSH="$(jobs -p)"
 echo "run        launcher in the guest, log $GUEST_DIR/run.log; Ctrl-C stops the run"
+echo "run        recording to $RECORDING (make replay REC=$RECORDING)"
 
 finish() {
     trap '' INT TERM

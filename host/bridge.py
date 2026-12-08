@@ -3,6 +3,8 @@
 
     bridge.py [--telemetry-port 9200] [--http-port 8600] [--source RecordedEmg|Fixture]
               [--launcher-lines -] [--restart-command "<program> [argument ...]"]
+              [--record FILE]
+    bridge.py --replay FILE [--http-port 8600]
 
 Listens on 127.0.0.1 for the telemetry connection of hand-sim (hand-sim/telemetry.h), serves
 host/dashboard.html and pushes frames to it as server-sent events. Port 0 picks a free port.
@@ -118,13 +120,57 @@ held gets one batch whose "lost" is exactly the range it missed.
 Each page client is served by its own thread from the one newest line, so a client that does
 not read loses frames and delays neither the readers nor another client.
 
+Recording, with --record FILE. JSON lines, UTF-8, each written and flushed by the thread that
+took the input line. A file that exists is never overwritten or appended to: the bridge ends
+with a message, status 2. The lines:
+
+    {"rec":1,"kind":"start","wall":"<UTC time>","source":"..."}      first line
+    {"t":N,"kind":"frame","frame":{...}}
+    {"t":N,"kind":"events","message":{"events":[...],"lost":{...},"lateMs":N}}
+    {"t":N,"kind":"mark","what":"telemetry connected|telemetry ended|launcher output ended"}
+    {"t":N,"kind":"end"}                                             last line, clean stop only
+
+  t       ms since the start line, bridge monotonic clock
+  frame   for every accepted telemetry line and every accepted "@status" line that makes a
+          frame due (the telemetry connection is up and has given a line): the v1 frame of
+          that moment. This is every frame: a page client, being paced, gets fewer.
+  events  for every "@events" line that stored something: its entries as the page takes them,
+          with "lost" and "lateMs" only when given, as measured live.
+  end     written when the bridge is stopped by SIGTERM or Ctrl-C. A recording without it is
+          incomplete: the bridge was killed, or writing failed.
+
+Dropped lines are not recorded; every frame carries "bad". A write error ends the recording
+with one line on stderr; the live page goes on.
+
+Replay, with --replay FILE. The bridge opens no telemetry socket and reads no stdin; --record,
+--launcher-lines and --restart-command beside --replay end it with status 2. The file is read
+whole before the page address is printed. A first line that is not the start line of "rec" 1
+ends the bridge with a message, status 2. A later line that is not one of the lines above is
+skipped, counted and reported on stderr with its line number (the first 8; then the count);
+playing goes on. The first line on stdout is then "replay <FILE>", the second the page line.
+
+Playing starts when the first page client connects and runs once, at the recorded times ("t").
+A later client joins where the replay is and first gets the held events, as live. Every frame
+goes out as recorded but with "replay":true, paced as live; a recorded "telemetry ended"
+gives {"v":1,"connected":false,"replay":true}, as does a new client while the replay has no
+telemetry connection. Events go out as recorded, with the recorded "lost" and "lateMs";
+nothing is measured again. A replay sends what was recorded: it repairs, reorders and fills
+nothing. After the last line only ": idle" goes out, and the page ages into
+"TELEMETRY REPLAY · STALE <n> s" by itself.
+
+No action in replay. POST /restart answers 409, reason "telemetry replay", whatever the body
+(a foreign Origin is still 403 first); nothing is run. A route for fault requests, when there
+is one, must answer the same way.
+
 Standard library only.
 """
 import argparse
 import collections
 import json
+import os
 import select
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -155,6 +201,9 @@ LINE_LIMIT = 4096        # an unfinished line longer than this is dropped (kLine
 REPORT_LIMIT = 8         # dropped lines reported on stderr per bridge process; later ones are only counted
 REPORT_CHARS = 200       # at most this much of a dropped line in its report
 
+FRAME_KEYS = ("v", "connected", "replay", "source", "sim", "sup", "skipped", "bad")
+MARKS = ("telemetry connected", "telemetry ended", "launcher output ended")
+
 STATUS_KEYS = ("v", "ms", "tickMs", "source", "runId", "run", "failReason", "mode", "target", "refused", "held")
 STATUS_COUNTERS = ("ms", "tickMs", "runId", "target", "refused", "held")
 EVENTS_KEYS = ("v", "ms", "runId", "run", "more", "lost", "next", "e")
@@ -181,6 +230,7 @@ RESTART_COMMAND_LIMIT_S = 5.0
 RESTART_BODY_MAX = 64
 
 DOWN = b'data: {"v":1,"connected":false}\n\n'
+DOWN_REPLAY = b'data: {"v":1,"connected":false,"replay":true}\n\n'
 IDLE = b": idle\n\n"
 
 
@@ -412,6 +462,126 @@ def make_frame(line, source, bad, sup=None):
     }
 
 
+class Recorder:
+    """The recording file of --record. Not thread safe by itself: Feed calls it with `changed`
+    held, so the lines are in the order the feed changed."""
+
+    def __init__(self, path, source, clock=time.monotonic, wall=None):
+        """Raises FileExistsError for a file that exists, OSError when it cannot be written."""
+        self.path = path
+        self.file = open(path, "x", encoding="utf-8")
+        self.start = clock()
+        wall = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) if wall is None else wall
+        self._line({"rec": 1, "kind": "start", "wall": wall, "source": source})
+
+    def _line(self, record):
+        self.file.write(json.dumps(record, separators=(",", ":")) + "\n")
+        self.file.flush()
+
+    def write(self, now, kind, fields):
+        """One line at bridge time `now`. None, or the report of the error that ended the
+        recording. After an error or close() nothing more is written."""
+        if self.file is None:
+            return None
+        try:
+            self._line({"t": max(0, round((now - self.start) * 1000)), "kind": kind, **fields})
+        except (OSError, ValueError) as error:
+            self.close()
+            return f"bridge: recording to {self.path} ended, the file is incomplete: {error}"
+        return None
+
+    def close(self):
+        file, self.file = self.file, None
+        if file is not None:
+            try:
+                file.close()
+            except OSError:
+                pass
+
+
+def check_record(text):
+    """((t, kind, value), None) for a line of a recording after the first, or (None, why it is
+    not one). value: a frame as the bytes a replay sends (with "replay":true), an events
+    message, a mark's text, None for the end line."""
+    try:
+        record = json.loads(text)
+    except ValueError:
+        return None, "not JSON"
+    if not isinstance(record, dict):
+        return None, "not a JSON object"
+    t, kind = record.get("t"), record.get("kind")
+    if not is_count(t):
+        return None, '"t" is not a count'
+    if kind == "frame":
+        frame = record.get("frame")
+        if not (isinstance(frame, dict) and set(frame) == set(FRAME_KEYS) and frame["v"] == 1
+                and frame["connected"] is True and isinstance(frame["sim"], dict)
+                and (frame["sup"] is None or isinstance(frame["sup"], dict))):
+            return None, '"frame" is not a v1 frame'
+        return (t, kind, json.dumps({**frame, "replay": True}, separators=(",", ":")).encode()), None
+    if kind == "events":
+        message = record.get("message")
+        if not (isinstance(message, dict) and set(message) <= {"events", "lost", "lateMs"}
+                and isinstance(message.get("events"), list)
+                and all(isinstance(entry, dict) for entry in message["events"])
+                and isinstance(message.get("lost", {}), dict) and is_count(message.get("lateMs", 0))):
+            return None, '"message" is not an events message'
+        return (t, kind, message), None
+    if kind == "mark":
+        if record.get("what") not in MARKS:
+            return None, f'"what" is not one of {", ".join(MARKS)}'
+        return (t, kind, record["what"]), None
+    if kind == "end":
+        return (t, kind, None), None
+    return None, '"kind" is not one of frame, events, mark, end'
+
+
+def load_recording(path):
+    """(records for play(), reports of skipped lines, None), or (None, None, why the file is
+    not a recording)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as file:
+            lines = file.read().split("\n")
+    except OSError as error:
+        return None, None, f"cannot read {path}: {error}"
+    if lines and lines[-1] == "":
+        lines.pop()
+    try:
+        first = json.loads(lines[0]) if lines else None
+    except ValueError:
+        first = None
+    if not (isinstance(first, dict) and first.get("rec") == 1 and first.get("kind") == "start"
+            and not isinstance(first["rec"], bool)):
+        return None, None, f'{path} is not a recording: the first line is not {{"rec":1,"kind":"start",...}}'
+    records, reports, skipped = [], [], 0
+    for number, text in enumerate(lines[1:], 2):
+        record, reason = check_record(text)
+        if record is not None:
+            records.append(record)
+            continue
+        skipped += 1
+        if skipped <= REPORT_LIMIT:
+            reports.append(f"bridge: recording line {number} skipped: {reason}")
+    if skipped > REPORT_LIMIT:
+        reports.append(f"bridge: {skipped} recording lines skipped; the first {REPORT_LIMIT} are reported above")
+    return records, reports, None
+
+
+def play(feed, records, clock=time.monotonic, sleep=time.sleep):
+    """Gives `records` to `feed` once, each at its recorded time after this call."""
+    start = clock()
+    for t, kind, value in records:
+        delay = start + t / 1000.0 - clock()
+        if delay > 0:
+            sleep(delay)
+        feed.replayed(kind, value)
+
+
+def replay_loop(feed, records):
+    feed.has_client.wait()
+    play(feed, records)
+
+
 class Client:
     """What one page client has been sent so far."""
 
@@ -427,7 +597,7 @@ class Feed:
     """The newest accepted lines, the event store and the counters, shared by the telemetry
     reader, the launcher-line reader and the page clients. Everything is guarded by `changed`."""
 
-    def __init__(self, source, restart_command=None, report_to=None):
+    def __init__(self, source, restart_command=None, report_to=None, recorder=None, replay=False):
         self.changed = threading.Condition()
         self.report_to = sys.stderr if report_to is None else report_to   # reports of dropped lines
         self.report_lock = threading.Lock()   # one report is one whole write
@@ -449,19 +619,68 @@ class Feed:
         self.total = 0          # items ever stored; the oldest held has index total - len(store)
         self.delays = collections.deque()
         self.clients = set()
+        self.recorder = recorder     # a Recorder, or None: not recording (or recording ended)
+        self.replay = replay         # fed by play() from a recording; no action is accepted
+        self.replay_frame = None     # replay: the newest recorded frame, as bytes
+        self.has_client = threading.Event()   # a page client has connected at least once
 
-    def opened(self):
+    def _record(self, now, kind, **fields):
+        """One line of the recording, if there is one. Gives the report when writing failed;
+        that ends the recording. Called with `changed` held."""
+        if self.recorder is None:
+            return None
+        report = self.recorder.write(now, kind, fields)
+        if report is not None:
+            self.recorder = None
+        return report
+
+    def _record_frame(self, now):
+        """Records the frame of this moment when a page client would be owed one."""
+        if self.recorder is None or not (self.connected and self.fresh):
+            return None
+        return self._record(now, "frame", frame=make_frame(self.line, self.source, self.bad, self._sup(now)))
+
+    def opened(self, clock=time.monotonic):
         """A telemetry connection opened (or replaced the one before)."""
         with self.changed:
             self.connected = True
             self.last_seq = None    # seq rises within one connection; a new hand-sim starts again
             self.fresh = False
+            report = self._record(clock(), "mark", what="telemetry connected")
             self.changed.notify_all()
+        self._say(report)
 
-    def closed(self):
+    def closed(self, clock=time.monotonic):
         with self.changed:
             self.connected = False
             self.drops += 1
+            report = self._record(clock(), "mark", what="telemetry ended")
+            self.changed.notify_all()
+        self._say(report)
+
+    def stop(self, clock=time.monotonic):
+        """The bridge is stopping in order: the recording gets its end line."""
+        with self.changed:
+            report = self._record(clock(), "end")
+            if self.recorder is not None:
+                self.recorder.close()
+                self.recorder = None
+        self._say(report)
+
+    def replayed(self, kind, value):
+        """One record of a recording (check_record), now. Nothing is recorded or measured."""
+        with self.changed:
+            if kind == "frame":
+                self.replay_frame = value
+                self.connected = self.fresh = True
+                self.version += 1
+            elif kind == "events":
+                self._keep(value.get("lost"), value["events"], value.get("lateMs"))
+            elif value == "telemetry connected":
+                self.connected, self.fresh = True, False
+            elif value == "telemetry ended" and self.connected:
+                self.connected = False
+                self.drops += 1
             self.changed.notify_all()
 
     def _drop(self, what, reason, text, length, unit="chars"):
@@ -497,8 +716,9 @@ class Feed:
                                 f"{length} bytes without a line end, limit {LINE_LIMIT}", start, length, "bytes")
         self._say(report)
 
-    def take(self, text):
+    def take(self, text, clock=time.monotonic):
         """One complete line. True when it was accepted."""
+        now = clock()
         with self.changed:
             line, reason = check_line(text, self.last_seq)
             if line is not None:
@@ -506,16 +726,18 @@ class Feed:
                 self.line = line
                 self.fresh = True
                 self.version += 1
+                report = self._record_frame(now)
                 self.changed.notify_all()
-                return True
-            report = self._drop("telemetry line", reason, text, len(text))
+            else:
+                report = self._drop("telemetry line", reason, text, len(text))
         self._say(report)
-        return False
+        return line is not None
 
     def take_launcher(self, text, clock=time.monotonic):
         """One complete line of the launcher that starts with "@". True when it was accepted."""
         now = clock()
         with self.changed:
+            taken = False
             if text.startswith("@status "):
                 status, reason = check_status(text[8:])
                 reason = f"@status: {reason}"
@@ -524,28 +746,44 @@ class Feed:
                     self.tick_ms = status["tickMs"]
                     self.source = status["source"]
                     self.version += 1
-                    self.changed.notify_all()
-                    return True
+                    report = self._record_frame(now)
+                    taken = True
             elif text.startswith("@events "):
                 batch, reason = check_events(text[8:])
                 reason = f"@events: {reason}"
                 if batch is not None:
-                    self._store(batch, now * 1000.0)
-                    self.changed.notify_all()
-                    return True
+                    message = self._store(batch, now * 1000.0)
+                    report = None if message is None else self._record(now, "events", message=message)
+                    taken = True
             else:
                 reason = 'starts with neither "@status " nor "@events "'
-            report = self._drop("launcher line", reason, text, len(text))
+            if taken:
+                self.changed.notify_all()
+            else:
+                report = self._drop("launcher line", reason, text, len(text))
         self._say(report)
-        return False
+        return taken
 
     def _store(self, batch, now_ms):
+        """Stores a batch with its lateness measured now. Gives the batch as one events
+        message, or None when it held nothing."""
         late = None
         if batch["events"] and self.tick_ms is not None:
             late = late_ms(self.delays, now_ms, now_ms - batch["events"][0]["tick"] * self.tick_ms)
             late = None if late is None else round(late)
-        items = [{"lost": batch["lost"]}] if batch["lost"] is not None else []
-        items += [{"e": entry, "lateMs": late} for entry in batch["events"]]
+        if batch["lost"] is None and not batch["events"]:
+            return None
+        self._keep(batch["lost"], batch["events"], late)
+        message = {"events": batch["events"]}
+        if batch["lost"] is not None:
+            message["lost"] = batch["lost"]
+        if late is not None:
+            message["lateMs"] = late
+        return message
+
+    def _keep(self, lost, events, late):
+        items = [{"lost": lost}] if lost is not None else []
+        items += [{"e": entry, "lateMs": late} for entry in events]
         for item in items:
             if len(self.store) == EVENT_STORE:
                 index = self.total - len(self.store)
@@ -557,14 +795,19 @@ class Feed:
             self.store.append(item)
             self.total += 1
 
-    def launcher(self, is_open):
+    def launcher(self, is_open, clock=time.monotonic):
         with self.changed:
+            ended = self.launcher_open and not is_open
             self.launcher_open = is_open
+            report = self._record(clock(), "mark", what="launcher output ended") if ended else None
+        self._say(report)
 
     def restart(self, asked, run=run_command, clock=time.monotonic):
         """The page's restart for run id `asked`: (HTTP status, reason). Runs the command at
         most once per run id that it succeeded for."""
         with self.changed:
+            if self.replay:
+                return 409, "telemetry replay"
             if self.restart_command is None:
                 return 409, "no control route"
             age_ms = (clock() - self.status_at) * 1000
@@ -591,6 +834,7 @@ class Feed:
             client = Client(self.version, self.drops if self.connected else self.drops - 1,
                             self.total - len(self.store))
             self.clients.add(client)
+            self.has_client.set()
             return client
 
     def gone(self, client):
@@ -625,7 +869,7 @@ class Feed:
                 now = clock()
                 if client.drops != self.drops:
                     client.drops = self.drops
-                    return DOWN
+                    return DOWN_REPLAY if self.replay else DOWN
                 if client.missed is not None or client.pos < self.total:
                     return events_message(self._events_for(client))
                 until = idle_at
@@ -633,6 +877,8 @@ class Feed:
                     if now >= client.next_ok:
                         client.version = self.version
                         client.next_ok = now + FRAME_MIN_S
+                        if self.replay:
+                            return b"data: " + self.replay_frame + b"\n\n"
                         frame = make_frame(self.line, self.source, self.bad, self._sup(now))
                         return b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
                     until = min(until, client.next_ok)
@@ -709,6 +955,9 @@ def make_handler(feed):
                 return
             if not own_origin(self.headers.get("Origin"), self.headers.get("Host")):
                 self.answer(403, "foreign origin")
+                return
+            if feed.replay:     # no action in replay, whatever the body
+                self.answer(409, "telemetry replay")
                 return
             asked = None
             try:
@@ -799,7 +1048,18 @@ def main(argv=None):
                         help="'-': read the stdout of `launcher -s` from stdin")
     parser.add_argument("--restart-command", default=None, metavar="COMMAND",
                         help="program and arguments run, without a shell, for an accepted POST /restart")
+    parser.add_argument("--record", default=None, metavar="FILE",
+                        help="write every frame and events batch to FILE, which must not exist")
+    parser.add_argument("--replay", default=None, metavar="FILE",
+                        help="serve a recording as TELEMETRY REPLAY instead of a live run")
     args = parser.parse_args(argv)
+    if args.replay is not None:
+        for name in ("record", "launcher_lines", "restart_command"):
+            if getattr(args, name) is not None:
+                print(f"bridge: --replay takes no --{name.replace('_', '-')}: a replay records nothing, "
+                      f"reads no launcher and accepts no action", file=sys.stderr)
+                return 2
+        return serve_replay(args)
     restart_command = None
     if args.restart_command is not None:
         try:
@@ -812,10 +1072,20 @@ def main(argv=None):
 
     telemetry = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     telemetry.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    recorder = None
+    if args.record is not None:
+        try:
+            recorder = Recorder(args.record, args.source)
+        except FileExistsError:
+            print(f"bridge: {args.record} exists; a recording is never overwritten or appended to", file=sys.stderr)
+            return 2
+        except OSError as error:
+            print(f"bridge: cannot record to {args.record}: {error}", file=sys.stderr)
+            return 2
     try:
         telemetry.bind(("127.0.0.1", args.telemetry_port))
         telemetry.listen(4)
-        feed = Feed(args.source, restart_command)
+        feed = Feed(args.source, restart_command, recorder=recorder)
         http = HttpServer(("127.0.0.1", args.http_port), make_handler(feed))
     except OSError as error:
         print(f"bridge: cannot listen: {error}", file=sys.stderr)
@@ -827,12 +1097,56 @@ def main(argv=None):
     if args.launcher_lines == "-":
         threading.Thread(target=launcher_loop, args=(sys.stdin.buffer, feed, sys.stderr.buffer),
                          daemon=True).start()
+    return serve(http, feed)
+
+
+class Stopped(Exception):
+    """SIGTERM arrived."""
+
+
+def serve(http, feed):
+    """Serves until Ctrl-C (status 0) or SIGTERM (status 143, as a process the signal ended
+    would give a shell), then lets the feed end its recording."""
+    def stopped(*_):
+        raise Stopped
+    try:
+        signal.signal(signal.SIGTERM, stopped)
+    except ValueError:
+        pass    # not the main thread: SIGTERM ends the process as before
+    status = 0
     try:
         http.serve_forever()
     except KeyboardInterrupt:
         pass
-    return 0
+    except Stopped:
+        status = 143
+    feed.stop()
+    return status
+
+
+def serve_replay(args):
+    records, reports, error = load_recording(args.replay)
+    if error is not None:
+        print(f"bridge: {error}", file=sys.stderr)
+        return 2
+    for report in reports:
+        print(report, file=sys.stderr)
+    feed = Feed(args.source, replay=True)
+    try:
+        http = HttpServer(("127.0.0.1", args.http_port), make_handler(feed))
+    except OSError as error:
+        print(f"bridge: cannot listen: {error}", file=sys.stderr)
+        return 1
+    print(f"replay {args.replay}")
+    print(f"page http://127.0.0.1:{http.server_address[1]}/?live=1", flush=True)
+    threading.Thread(target=replay_loop, args=(feed, records), daemon=True).start()
+    return serve(http, feed)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    STATUS = main()
+    # Not sys.exit: a reader thread may sit in a read of stdin, and the interpreter's own
+    # shutdown aborts on that. The recording is closed by now.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(STATUS)

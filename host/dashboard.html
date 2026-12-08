@@ -567,6 +567,8 @@ const MODES = {
   Recovering: { cls: "state-recovering", label: "RECOVERING" },
 };
 // Source bar texts for a live source that is not a replay (DD-5).
+// The others, from render(): "TELEMETRY REPLAY", "DISCONNECTED", "STALE · <n> s", and for a
+// replay that went silent "TELEMETRY REPLAY · STALE <n> s": a stale replay still names itself.
 const SOURCES = {
   RecordedEmg: "LIVE · recorded EMG input",
   Fixture:     "LIVE · fixture input",
@@ -864,7 +866,8 @@ function render(nowMs) {
                           LIVE_FEED ? "no-prediction" : "", supStale ? "sup-stale" : ""].filter(Boolean).join(" ");
 
   $("source-status").textContent =
-    source === "stale" ? "STALE · " + ageS + " s" : source === "disconnected" ? "DISCONNECTED" :
+    source === "stale" ? (replay ? "TELEMETRY REPLAY · STALE " + ageS + " s" : "STALE · " + ageS + " s") :
+    source === "disconnected" ? "DISCONNECTED" :
     replay ? "TELEMETRY REPLAY" : SOURCES[f.source] || "LIVE · " + String(f.source);
   gestureChips.forEach((c, i) => c.classList.toggle("lit", i === lit));
   $("mode-badge").textContent = mode.label;

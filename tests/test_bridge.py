@@ -1148,3 +1148,309 @@ def test_restart_command_gets_none_of_the_launchers_lines(tmp_path):
     finally:
         proc.kill()
         proc.wait()
+
+
+# Recording (--record) and replay (--replay).
+
+def recorded(path):
+    return [json.loads(text) for text in Path(path).read_text().splitlines()]
+
+
+def recording_feed(path, clock):
+    return bridge.Feed("Fixture", recorder=bridge.Recorder(path, "Fixture", clock, wall="2026-12-08T10:00:00Z"))
+
+
+def test_recording_holds_marks_frames_and_events_in_order_with_their_times(tmp_path):
+    clock = Clock()
+    path = tmp_path / "rec.jsonl"
+    feed = recording_feed(path, clock)
+    clock.now += 0.25
+    feed.opened(clock)
+    clock.now += 0.01
+    assert feed.take(line(1, force=5), clock)
+    clock.now += 0.04
+    assert feed.take_launcher(status(), clock)
+    clock.now += 0.1
+    assert feed.take_launcher(events([step(10, 500)], lost=[7, 4, 7, 9]), clock)
+    feed.launcher(True, clock)
+    feed.launcher(False, clock)
+    clock.now += 1.0
+    feed.closed(clock)
+    feed.stop(clock)
+    first, *rest = recorded(path)
+    assert first == {"rec": 1, "kind": "start", "wall": "2026-12-08T10:00:00Z", "source": "Fixture"}
+    assert [(r["t"], r["kind"]) for r in rest] == [(250, "mark"), (260, "frame"), (300, "frame"), (400, "events"),
+                                                   (400, "mark"), (1400, "mark"), (1400, "end")]
+    assert [r["what"] for r in rest if r["kind"] == "mark"] == list(bridge.MARKS[:1] + bridge.MARKS[2:] + bridge.MARKS[1:2])
+    assert rest[1]["frame"] == bridge.make_frame(json.loads(line(1, force=5)), "Fixture", 0)
+    assert rest[2]["frame"]["sup"] == bridge.make_sup(json.loads(status()[8:]), 0)
+    assert rest[2]["frame"]["source"] == "RecordedEmg"       # the launcher's, from its status line
+    assert rest[3]["message"] == {"lost": {"first": at(4), "last": at(9)}, "events": [
+        {"at": at(10), "tick": 500, "kind": "Step", "code": "TargetChanged", "a": "Active", "b": "Active"}]}
+    assert rest[-1] == {"t": 1400, "kind": "end"}
+
+
+def test_recording_keeps_the_lateness_measured_live(tmp_path):
+    clock = Clock()
+    feed = recording_feed(tmp_path / "rec.jsonl", clock)
+    feed.take_launcher(status(), clock)                       # tickMs 10; no telemetry: no frame
+    feed.take_launcher(events([step(1, 100)]), clock)
+    clock.now += 0.9                                          # ticks say 100 ms later
+    feed.take_launcher(events([step(2, 110)]), clock)
+    assert [r["message"].get("lateMs") for r in recorded(tmp_path / "rec.jsonl")[1:]] == [None, 800]
+
+
+def test_a_dropped_line_and_an_empty_batch_are_not_recorded(tmp_path):
+    clock = Clock()
+    feed = recording_feed(tmp_path / "rec.jsonl", clock)
+    feed.report_to = io.StringIO()
+    feed.opened(clock)
+    assert not feed.take("{not json", clock)
+    assert not feed.take_launcher("@status {broken", clock)
+    assert feed.take_launcher(events([]), clock)
+    assert feed.take(line(1), clock)
+    rest = recorded(tmp_path / "rec.jsonl")[1:]
+    assert [r["kind"] for r in rest] == ["mark", "frame"]
+    assert rest[1]["frame"]["bad"] == 2
+
+
+def test_an_existing_file_is_never_recorded_over(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    path.write_text("kept\n")
+    with pytest.raises(FileExistsError):
+        bridge.Recorder(path, "Fixture")
+    assert path.read_text() == "kept\n"
+    done = subprocess.run([sys.executable, str(ROOT / "host" / "bridge.py"), "--record", str(path)],
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 2 and "never overwritten" in done.stderr and done.stdout == ""
+    assert path.read_text() == "kept\n"
+
+
+def test_a_write_error_ends_the_recording_with_one_report_and_the_feed_goes_on(tmp_path):
+    clock = Clock()
+    feed = recording_feed(tmp_path / "rec.jsonl", clock)
+    feed.report_to = io.StringIO()
+    feed.opened(clock)
+    feed.recorder.file.close()              # the next write fails
+    assert feed.take(line(1), clock) and feed.take(line(2), clock)
+    feed.stop(clock)
+    report = feed.report_to.getvalue()
+    assert report.count("\n") == 1 and report.startswith("bridge: recording to ") and "incomplete" in report
+    assert feed.frame()["sim"]["seq"] == 2
+    assert [r["kind"] for r in recorded(tmp_path / "rec.jsonl")] == ["start", "mark"]    # no end line
+
+
+FRAME_A = bridge.make_frame(json.loads(line(1, force=5)), "Fixture", 0)
+FRAME_B = bridge.make_frame(json.loads(line(2, force=9)), "Fixture", 0)
+ENTRY = {"at": at(10), "tick": 500, "kind": "Step", "code": "TargetChanged", "a": "Active", "b": "Active"}
+LOST_RANGE = {"first": at(4), "last": at(9)}
+
+
+def recording(*records, start=None):
+    start = {"rec": 1, "kind": "start", "wall": "2026-12-08T10:00:00Z", "source": "Fixture"} if start is None else start
+    return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in (start,) + records)
+
+
+def played(feed, records):
+    """Plays `records` on a virtual clock. What a page client is owed after each record, as
+    (virtual ms since the start, messages), and the waits asked for."""
+    clock, waits, got = Clock(), [], []
+    client = feed.client()
+    start = clock.now
+    got.append((0, owed(feed, client, clock)))
+
+    def sleep(seconds):
+        waits.append(round(seconds * 1000))
+        clock.now += seconds
+
+    class Watched:
+        @staticmethod
+        def replayed(kind, value):
+            feed.replayed(kind, value)
+            if kind in ("frame", "events") or value == "telemetry ended":   # the client is owed something
+                got.append((round((clock.now - start) * 1000), owed(feed, client, clock)))
+
+    bridge.play(Watched, records, clock, sleep)
+    return got, waits
+
+
+def test_replay_gives_the_frames_in_order_marked_replay_with_the_recorded_gaps(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    path.write_text(recording(
+        {"t": 250, "kind": "mark", "what": "telemetry connected"},
+        {"t": 260, "kind": "frame", "frame": FRAME_A},
+        {"t": 400, "kind": "events", "message": {"lost": LOST_RANGE, "lateMs": 800, "events": [ENTRY]}},
+        {"t": 1900, "kind": "frame", "frame": FRAME_B},
+        {"t": 2000, "kind": "mark", "what": "telemetry ended"},
+        {"t": 2000, "kind": "end"}))
+    records, reports, error = bridge.load_recording(path)
+    assert (reports, error) == ([], None)
+    feed = bridge.Feed("RecordedEmg", replay=True)
+    got, waits = played(feed, records)
+    assert waits == [250, 10, 140, 1500, 100]
+    assert got == [
+        (0, [("frame", {"v": 1, "connected": False, "replay": True})]),
+        (260, [("frame", {**FRAME_A, "replay": True})]),
+        # the recorded lost range and lateness, unchanged; nothing is measured again
+        (400, [("events", {"lost": LOST_RANGE, "events": []}), ("events", {"lateMs": 800, "events": [ENTRY]})]),
+        (1900, [("frame", {**FRAME_B, "replay": True})]),
+        (2000, [("frame", {"v": 1, "connected": False, "replay": True})]),
+    ]
+    # a second client joins where the replay is: told there is no telemetry, then the held events
+    late = feed.client()
+    assert owed(feed, late) == [("frame", {"v": 1, "connected": False, "replay": True})]
+    assert owed(feed, late) == [("events", {"lost": LOST_RANGE, "events": []}),
+                                ("events", {"lateMs": 800, "events": [ENTRY]})]
+    assert feed.wait(late) == bridge.IDLE       # after the last line: only idle (one real second)
+
+
+def test_replay_waits_for_the_first_page_client():
+    feed = bridge.Feed("RecordedEmg", replay=True)
+    thread = threading.Thread(target=bridge.replay_loop, args=(feed, [(0, "frame", b'{"v":1}')]), daemon=True)
+    thread.start()
+    thread.join(0.2)
+    assert thread.is_alive() and feed.replay_frame is None
+    feed.client()
+    thread.join(5)
+    assert not thread.is_alive() and feed.replay_frame == b'{"v":1}'
+
+
+def test_a_damaged_middle_line_is_skipped_and_reported_with_its_number(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    path.write_text(recording(
+        {"t": 0, "kind": "mark", "what": "telemetry connected"},
+        '{"t":5,"kind":"frame","frame":{"v":1,"conn',
+        {"t": 6, "kind": "frame", "frame": {**FRAME_A, "connected": False}},
+        {"t": 7, "kind": "mark", "what": "something else"},
+        {"t": -1, "kind": "end"},
+        {"t": 8, "kind": "jump"},
+        {"t": 9, "kind": "events", "message": {"events": "none"}},
+        {"t": 10, "kind": "frame", "frame": FRAME_B}))
+    records, reports, error = bridge.load_recording(path)
+    assert error is None
+    assert [(t, kind) for t, kind, _ in records] == [(0, "mark"), (10, "frame")]
+    assert reports == ["bridge: recording line 3 skipped: not JSON",
+                       'bridge: recording line 4 skipped: "frame" is not a v1 frame',
+                       'bridge: recording line 5 skipped: "what" is not one of ' + ", ".join(bridge.MARKS),
+                       'bridge: recording line 6 skipped: "t" is not a count',
+                       'bridge: recording line 7 skipped: "kind" is not one of frame, events, mark, end',
+                       'bridge: recording line 8 skipped: "message" is not an events message']
+
+
+def test_many_damaged_lines_give_eight_reports_and_the_count(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    path.write_text(recording(*["x"] * 11))
+    records, reports, error = bridge.load_recording(path)
+    assert (records, error, len(reports)) == ([], None, 9)
+    assert reports[-1] == "bridge: 11 recording lines skipped; the first 8 are reported above"
+
+
+@pytest.mark.parametrize("text", ["", "not json\n", '{"rec":2,"kind":"start"}\n', '{"rec":1,"kind":"frame"}\n',
+                                  '{"rec":true,"kind":"start"}\n', '[1]\n'])
+def test_a_wrong_first_line_ends_the_bridge_with_a_message(tmp_path, text):
+    path = tmp_path / "rec.jsonl"
+    path.write_text(text + json.dumps({"t": 1, "kind": "end"}) + "\n")
+    assert bridge.load_recording(path)[2].endswith("is not a recording: the first line is not "
+                                                   '{"rec":1,"kind":"start",...}')
+    done = subprocess.run([sys.executable, str(ROOT / "host" / "bridge.py"), "--replay", str(path), "--http-port", "0"],
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 2 and "is not a recording" in done.stderr and done.stdout == ""
+
+
+def test_a_missing_recording_ends_the_bridge_with_a_message(tmp_path):
+    done = subprocess.run([sys.executable, str(ROOT / "host" / "bridge.py"), "--replay", str(tmp_path / "none")],
+                          capture_output=True, text=True, timeout=10)
+    assert done.returncode == 2 and "cannot read" in done.stderr and done.stdout == ""
+
+
+@pytest.mark.parametrize("more", [["--record", "other.jsonl"], ["--launcher-lines", "-"],
+                                  ["--restart-command", "true"]])
+def test_replay_beside_an_argument_of_a_live_run_is_refused(tmp_path, more):
+    path = tmp_path / "rec.jsonl"
+    path.write_text(recording())
+    done = subprocess.run([sys.executable, str(ROOT / "host" / "bridge.py"), "--replay", str(path), *more],
+                          capture_output=True, text=True, timeout=10, cwd=tmp_path, stdin=subprocess.DEVNULL)
+    assert done.returncode == 2 and f"--replay takes no {more[0]}" in done.stderr and done.stdout == ""
+    assert not (tmp_path / "other.jsonl").exists()
+
+
+def test_replay_accepts_no_restart_and_never_calls_the_command_runner():
+    feed = bridge.Feed("RecordedEmg", restart_command=["never"], replay=True)
+    feed.launcher_open = True
+    feed.status, feed.status_at = json.loads(status(run="Failed", failReason="ForceStale")[8:]), time.monotonic()
+    ran = []
+    assert feed.restart(7, run=ran.append) == (409, "telemetry replay")
+    assert ran == [] and feed.restarted == set()
+
+
+def ageless(frame):
+    """A frame without the age of its supervisor status."""
+    if not frame.get("sup"):
+        return frame
+    return {**frame, "sup": {key: value for key, value in frame["sup"].items() if key != "ageMs"}}
+
+
+def read_two(proc):
+    return proc.stdout.readline().split(), proc.stdout.readline().split()
+
+
+def test_round_trip_a_recorded_session_replays_to_a_page_and_takes_no_action(tmp_path):
+    """Records a scripted session with the bridge as a process, stops it with SIGTERM, replays
+    the file with a second bridge and compares what a page client receives."""
+    path = tmp_path / "rec.jsonl"
+    ran = tmp_path / "ran"
+    proc = start("--launcher-lines", "-", "--record", str(path), "--restart-command",
+                 f"'{sys.executable}' -c \"open(r'{ran}','a').write('x')\"", stdin=subprocess.PIPE)
+    try:
+        first, second = read_two(proc)
+        live = Running(proc, int(first[1].rsplit(":", 1)[1]), int(second[1].split(":")[2].split("/")[0]))
+        page = live.page()
+        failed = status(run="Failed", failReason="ForceStale", mode="HOLD_SAFE")
+        proc.stdin.write(failed + "\n" + events([step(10, 500)], lost=[7, 4, 7, 9]) + "\n")
+        proc.stdin.flush()
+        assert page.wait_for(lambda: page.batches())
+        sock = live.sender()
+        send(sock, line(1, force=5, run="Failed", runId=7))
+        assert page.wait_for(lambda: any(f.get("sim", {}).get("seq") == 1 for f in page.frames()))
+        time.sleep(0.2)
+        send(sock, line(2, force=9, run="Failed", runId=7))
+        assert page.wait_for(lambda: any(f.get("sim", {}).get("seq") == 2 for f in page.frames()))
+        sock.close()
+        assert page.wait_for(lambda: page.frames()[-1] == {"v": 1, "connected": False})
+        live_frames, live_batches = page.frames(), page.batches()
+        proc.terminate()
+        assert proc.wait(10) == 143
+    finally:
+        proc.kill()
+        proc.wait()
+    lines = recorded(path)
+    assert lines[0]["rec"] == 1 and lines[-1]["kind"] == "end"
+    assert [r["kind"] for r in lines[1:-1]] == ["events", "mark", "frame", "frame", "mark"]
+
+    proc = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--replay", str(path), "--http-port", "0"],
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        first, second = read_two(proc)
+        assert first == ["replay", str(path)] and second[0] == "page"
+        replay = Running(proc, None, int(second[1].split(":")[2].split("/")[0]))
+        page = replay.page()
+        assert page.wait_for(lambda: len(page.frames()) == len(live_frames) and page.frames()[-1]["connected"] is False)
+        # The same frames, but a status age as recorded when the line was taken; the live
+        # client's was read when its frame went out, up to one pacing interval later.
+        assert [ageless(frame) for frame in page.frames()] == [ageless({**frame, "replay": True}) for frame in live_frames]
+        for was, now in zip(live_frames, page.frames()):
+            if was.get("sup"):
+                assert 0 <= was["sup"]["ageMs"] - now["sup"]["ageMs"] <= 1000 * bridge.FRAME_MIN_S + 50
+        assert page.batches() == live_batches
+        gap = [t for t, item in page.items if isinstance(item, dict) and item.get("sim", {}).get("seq") in (1, 2)]
+        assert gap[1] - gap[0] >= 0.15                          # the recorded 200 ms, not at once
+        # the recorded run 7 is failed and its status is the newest: live this would be sent
+        assert post(replay, b'{"runId":7}') == (409, {"sent": False, "reason": "telemetry replay"})
+        assert post(replay, b'not a body') == (409, {"sent": False, "reason": "telemetry replay"})
+        assert post(replay, b'{"runId":7}', Origin="http://evil.example")[0] == 403
+        assert not ran.exists()
+        assert page.wait_for(lambda: page.comments(), seconds=3)    # then only idle
+        page.close()
+    finally:
+        proc.kill()
+        proc.wait()

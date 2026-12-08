@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -207,6 +207,11 @@ status:                                     ## branch, working tree, guest, last
 # The demo: guest, launcher and bridge from one command (qnx/run.sh). This machine only.
 run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address
 	@qnx/run.sh start
+
+# A recording of a run (host/sessions/, written by `make run`) on the page. Needs no QNX.
+replay:                                     ## make replay REC=<file>: a recorded run as TELEMETRY REPLAY
+	@test -n "$(REC)" || { echo "usage: make replay REC=<recording under host/sessions/>" >&2; exit 2; }
+	@python3 host/bridge.py --replay "$(REC)"
 
 guest-up:                                   ## start the guest if needed and wait for it
 	@qnx/check.sh guest-up
