@@ -1,0 +1,94 @@
+// What a reader of /dev/emg gets (emg-resmgr serves it, the classifier reads it).
+//
+// One read() returns one complete hop: a HopHeader, then nSamples * nChannels int16 counts,
+// interleaved by channel. A buffer smaller than maxRecordBytes() is refused with EINVAL.
+//
+// Hop schedule, the same rule as boundary() in ml/features.py, on the global sample index
+// (samples produced since the resource manager started), never on the file position:
+//     b(k) = floor(k * rate * kHopMs / 1000),  hop k = samples [b(k-1), b(k)),  k >= 1
+// At 2048 Hz hops are 102 or 103 samples and 5 hops are exactly 512 samples.
+//
+// No QNX headers here except for the devctl codes.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#ifdef __QNX__
+#include <devctl.h>
+#endif
+
+namespace steadyhand::emg {
+
+inline constexpr char kDevicePath[] = "/dev/emg";
+
+inline constexpr std::uint32_t kHopMs = 50;
+inline constexpr std::uint32_t kHopsPerWindow = 4;
+
+inline constexpr std::uint32_t kHopMagic = 0x504f4845;  // "EHOP", little-endian
+
+// HopHeader.flags. The first hop after a join, a wrap of the file or a rewind (and the very
+// first hop): the samples before it in the stream are not its neighbours in the source.
+inline constexpr std::uint32_t kSegmentStart = 1u << 0;
+
+// b(k): the global index of the first sample after hop k.
+constexpr std::uint64_t boundary(std::uint64_t k, std::uint32_t rateHz) {
+    return k * rateHz * kHopMs / 1000;
+}
+
+// The longest hop at this rate, in samples.
+constexpr std::uint32_t maxHopSamples(std::uint32_t rateHz) {
+    return static_cast<std::uint32_t>((static_cast<std::uint64_t>(rateHz) * kHopMs + 999) / 1000);
+}
+
+// The shortest run of samples that is a whole number of hops from any hop boundary:
+// b(k + n) = b(k) + alignSamples for some fixed n. 512 at 2048 Hz (5 hops).
+constexpr std::uint32_t alignSamples(std::uint32_t rateHz) {
+    std::uint64_t a = static_cast<std::uint64_t>(rateHz) * kHopMs, b = 1000;
+    while (b != 0) {
+        const std::uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return static_cast<std::uint32_t>(static_cast<std::uint64_t>(rateHz) * kHopMs / a);
+}
+
+struct HopHeader {
+    std::uint32_t magic;         // kHopMagic
+    std::uint32_t flags;         // kSegmentStart
+    std::uint64_t hop;           // k, counted from 1 since the resource manager started
+    std::uint64_t firstSample;   // b(k-1), global
+    std::uint64_t sourceIndex;   // position in the replay file of the hop's first sample
+    std::uint64_t completedNs;   // CLOCK_MONOTONIC when the hop's last sample was produced
+    std::uint32_t nSamples;      // b(k) - b(k-1)
+    std::uint16_t nChannels;
+    std::uint16_t reserved;      // 0
+    std::uint32_t overruns;      // hops dropped for this open so far
+    std::uint32_t pad;           // 0
+};
+static_assert(sizeof(HopHeader) == 56, "HopHeader layout");
+
+constexpr std::size_t maxRecordBytes(std::uint32_t rateHz, std::uint32_t nChannels) {
+    return sizeof(HopHeader) + static_cast<std::size_t>(maxHopSamples(rateHz)) * nChannels * sizeof(std::int16_t);
+}
+
+// Reply of DCMD_EMG_INFO, for the calling open.
+struct Info {
+    std::uint64_t headSample;     // samples produced so far
+    std::uint64_t openHead;       // headSample when this open was made
+    std::uint64_t overrunsTotal;  // hops dropped, all opens together
+    std::uint64_t loops;          // times the file wrapped
+    std::uint32_t rate;           // Hz
+    std::uint32_t nChannels;
+    double scaleMv;               // millivolts per count
+};
+static_assert(sizeof(Info) == 48, "Info layout");
+
+}  // namespace steadyhand::emg
+
+#ifdef __QNX__
+// Source position 0 from the first hop boundary at or after the request whose global sample
+// index is a multiple of alignSamples(rate); global sample and hop numbers continue.
+#define DCMD_EMG_REWIND __DION(_DCMD_MISC, 0x45)
+#define DCMD_EMG_INFO __DIOF(_DCMD_MISC, 0x46, steadyhand::emg::Info)
+#endif

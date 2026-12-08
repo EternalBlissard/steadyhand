@@ -1,0 +1,104 @@
+# steadyhand — working rules for agent sessions
+
+sEMG prosthetic-hand controller on QNX 8.0 (simulation). An untrusted classifier runs under a
+supervisor whose step function is modelled and proved in Lean 4.
+
+## How a session works
+
+- One task per session. Start with `/sh-start <task id>`, finish with `/sh-done`.
+- Read only the task's brief and the state file. Both live in the private planning checkout at
+  `../steadyhand-plan/` (`STATE.md`, `docs/briefs/<task>.md`). Do not open `docs/PLAN.md` there;
+  it is an archive. If a brief cites a decision id and the wording matters, run
+  `../steadyhand-plan/tools/brief-context <id>`.
+- Nothing from the planning checkout is ever copied into this repository.
+- Stop and hand off (`/sh-done --partial`) when: the same failure survives three different fixes;
+  the task needs a file or decision the brief does not name; or about 40 tool calls have passed
+  beyond the plan stated at the start and the check is still red.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `make check` | Host tests, then the scenarios and model parity in the QNX guest. Short report; full output in `build/check/`. Starts the guest if needed. |
+| `make check-host` | Host tests only. Needs no QNX. |
+| `make status` | Branch, uncommitted files, guest up or down, last check result. |
+| `make guest-up` / `make guest-down` | Start (and wait for) or stop the guest. |
+| `make run` | Demo run: guest, `launcher -s -l` in it, bridge on the host; prints the page's address. Ctrl-C stops both ends. Guest log: `/data/home/root/steadyhand-run/run.log`. |
+| `make scenarios SCENARIO=<name>` | One target scenario; output in `build/qnx/run/<name>/`. |
+| `make params` | Regenerate `common/params.h` and `lean/Steadyhand/Params.lean` from `common/params.toml`. |
+| `qnx/build-image.sh` | Rebuild the guest image (only when files inside the image change). |
+
+Read the short report first. Open a log under `build/check/` only for a stage that failed.
+
+## QNX facts that cost time once already
+
+- SDP at `~/qnx800`; image work directory `~/qnx-img`. The make targets source the environment.
+- Target code builds with `-std=gnu++20`. Strict `c++20` hides POSIX and QNX declarations.
+- Guest networking is QEMU user-mode: ssh on host port 2222, guest reaches the host at 10.0.2.2.
+  After a fresh boot the guest needs about 15 s before ssh answers; `make guest-up` waits.
+- The guest has no `nc`. Use `qnx/hello-msg/net_probe` for a TCP check.
+- All timings are QEMU guest times on a laptop. Report them as such, never as hardware figures.
+
+## Licence rules (QNX non-commercial licence) — no exceptions
+
+- No QNX builds or target runs on CI, Modal or any cloud machine. Host tests are the only checks
+  that may run elsewhere.
+- No SDP files, built images or QNX binaries in any repository. `build/` stays ignored.
+- Never read, print or copy licence keys or files under `~/.qnx`.
+
+## Code rules
+
+- State changes only through `step()` (`supervisor/step.cpp`), which must match
+  `lean/Steadyhand/Step.lean` exactly. A change to one is a change to both, plus `make check`.
+- Parameters change only in `common/params.toml`, then `make params`.
+- A change to the Lean model, `params.toml`, message layouts (`common/messages.h`) or the
+  supervisor's decision logic that the brief does not name: stop and ask.
+- Machine-learning jobs: sessions 1 and 2 of the dataset only; session 3 is never read. Light jobs
+  on CPU. At most 10 GPU containers at once, no H200, never stop other apps.
+
+## Git
+
+- One branch per gate: `g2`, `g3`, `g4`. Tasks commit straight onto the current gate branch.
+- Commit subject starts with the task id: `E1: split the decision core out of the wrapper`.
+  Unfinished work that must be kept: `WIP E3: ...`, on the gate branch only.
+- `main` is the last gate that passed. It changes only by a gate merge, followed by a tag
+  `gN-passed`.
+
+## What a session may do without asking
+
+| Action | Rule |
+|---|---|
+| Edit code, run host tests, run guest scenarios | Free |
+| Commit to the gate branch | Free once `make check` is green (or as `WIP`) |
+| Push the gate branch | Free at `/sh-done` |
+| Change a decided contract, the Lean model or `params.toml` beyond the brief | Stop and ask; record the question in the state file |
+| Send code or plans to an outside provider | Ask every time |
+| Merge to `main`, open a pull request, change repository visibility | Ask every time |
+| Anything touching licence material or QNX binaries in a repository | Never |
+
+## Deleting
+
+Before any command that deletes something (`rm`, `git rm`, `git clean`, `git branch -D`,
+`git reset --hard`, `sed -i` that drops lines, removing files in the guest or the planning
+checkout): first say in one line what is deleted and why, then run it. Never fold a deletion
+silently into a longer command.
+
+## At a gate
+
+When the state file says every task of the gate is done:
+
+1. Run `make check` and keep the report.
+2. Start one helper agent on Opus 5.5 to build the gate report page (an Artifact). It reads only:
+   the state file, the gate log row, the check report and transcript header, `git log` since the
+   previous gate tag in both checkouts, and the briefs closed in this gate. Page sections:
+   verdict; what now works; evidence with sources; not verified and known limits; decisions made;
+   what the owner must do; next gate. Never on the page: licence keys, QNX file contents, the
+   owner's name, email or handle.
+3. Record the page's address in the state file. The owner runs the gate checks personally, then
+   decides on the merge to `main`.
+
+## Reporting
+
+End of task: at most five lines. What changed, what was verified and how, what was not verified,
+and one line "Needs your eyes: yes/no, why". Say "yes" whenever the task touched the Lean model,
+`params.toml`, message layouts or the supervisor's decision logic.

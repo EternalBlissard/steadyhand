@@ -1,7 +1,11 @@
 #!/bin/bash
 # Copy the first-loop programs into the running guest, run scenarios there, and bring
-# the transcript and the supervisor's ordered logs back to build/qnx/run/<selection>/. The logs are
-# then replayed through the Lean model (lake exe tracecheck).
+# the transcript, the supervisor's ordered logs and the fixtures' own records of what they sent
+# back to build/qnx/run/<selection>/. The /dev/emg readers' records (*.hops) come back too and
+# are checked by tests/check_emg_hops.py; the classifier's window records (*.windows) by
+# tests/check_classifier.py and tests/check_classifier_windows.py. The logs are then replayed through the Lean model
+# (lake exe tracecheck) and compared with the fixtures' records (tests/check_senders.py);
+# tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
 #
@@ -18,10 +22,11 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 mkdir -p "$OUT"
-rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/transcript.txt
+rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/transcript.txt
 
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
-"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,scenario} "root@127.0.0.1:$GUEST_DIR/" || exit 2
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,scenario} \
+    "$ROOT"/data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {
     echo "# steadyhand first-loop transcript"
@@ -42,9 +47,30 @@ rc=${PIPESTATUS[0]}
 "${SCP[@]}" "root@127.0.0.1:$GUEST_DIR/logs/*" "$OUT/" 2>/dev/null
 
 # Every input the supervisor processed on the target, replayed through the Lean model.
+# log-full is the one scenario whose log must be refused: its step log holds
+# LOG_FULL_CAPACITY records (the -n value in fixtures/scenario.cpp) and the run is longer.
+LOG_FULL_CAPACITY=200
 echo "model check of the target logs:" | tee -a "$OUT/transcript.txt"
 for f in "$OUT"/*.trace; do
+    [ -e "$f" ] || continue   # a selection without a supervisor log
     name="$(basename "$f" .trace)"
+    if [ "$name" = log-full ]; then
+        said="$(cd "$ROOT/lean" && lake exe tracecheck < "$f" 2>&1)"
+        status=$?
+        lines="$(grep -vc '^R$' "$f")"
+        if [ "$status" -eq 1 ] && echo "$said" | grep -q 'INCOMPLETE' &&
+           [ "$(tail -n 1 "$f")" = INCOMPLETE ] && [ "$(tail -n 1 "$OUT/$name.times")" = INCOMPLETE ] &&
+           [ "$lines" -eq $((LOG_FULL_CAPACITY + 1)) ]; then
+            result="rejected as expected (INCOMPLETE after $LOG_FULL_CAPACITY records)"
+        else
+            rc=1
+            result="FAIL: an INCOMPLETE log of $LOG_FULL_CAPACITY records was expected; tracecheck exit $status, $lines lines, last line '$(tail -n 1 "$f")': $(echo "$said" | head -1)"
+        fi
+        printf '  %-26s %s\n' "$name" "$result" | tee -a "$OUT/transcript.txt"
+        # An incomplete log is not evidence: the boundary and sender comparisons are not run on it.
+        printf '  %-26s %s\n' "" "boundary and senders not compared: the log is INCOMPLETE" | tee -a "$OUT/transcript.txt"
+        continue
+    fi
     if [ ! -s "$f" ]; then
         result="no run started, nothing to check"
     elif result="$(cd "$ROOT/lean" && lake exe tracecheck < "$f" 2>&1)"; then
@@ -60,6 +86,97 @@ for f in "$OUT"/*.trace; do
         result="$(python3 "$ROOT/tests/check_boundary.py" $flag "$f" 2>&1)" || rc=1
         printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
     fi
+    # What each fixture says it sent, against what the supervisor logged.
+    result="$(python3 "$ROOT/tests/check_senders.py" "$OUT" "$name" 2>&1)" || rc=1
+    printf '  %-26s %s\n' "" "$result" | tee -a "$OUT/transcript.txt"
+done
+
+# What each /dev/emg reader was given, against the hop schedule, the synthetic file and its joins.
+if compgen -G "$OUT/*.hops" >/dev/null; then
+    echo "emg hop records:" | tee -a "$OUT/transcript.txt"
+    for f in "$OUT"/*.hops; do
+        flags=(--emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins" --synthetic)
+        case "$(basename "$f")" in
+            emg-overrun.*) flags+=(--min-gaps 1) ;;
+            # The reader that sends the rewind in clf-replay reads the curated replay, not the synthetic file.
+            clf-replay.*) flags=(--emg "$ROOT/data/sample/replay_p18.emg" --joins "$ROOT/data/sample/replay_p18.joins" --hops 2) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_emg_hops.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+    done
+fi
+
+# The classifier's own record of its windows, against the hop schedule and its send record.
+# clf-flatline: the flat samples of the file fixtures/scenario.cpp builds (writeFlatEmg()).
+if compgen -G "$OUT/*.windows" >/dev/null; then
+    echo "classifier window records:" | tee -a "$OUT/transcript.txt"
+    for f in "$OUT"/*.windows; do
+        flags=(--sent "${f%.windows}.sent")
+        case "$(basename "$f")" in
+            clf-replay.*) flags+=(--min-segments 5) ;;
+            clf-overrun.*) flags+=(--min-overruns 1) ;;
+            clf-flatline.*) flags+=(--flat-range 5120:7680 --flat-range 7680:10240) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_classifier.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+        # Every window against the training schedule of its trial and Python's class. Not for
+        # clf-flatline: its file is built by the scenario and has no sidecar.
+        flags=(--emg "$ROOT/data/sample/replay_p18.emg" --sidecar "$ROOT/data/sample/replay_p18.json")
+        case "$(basename "$f")" in
+            clf-flatline.*) continue ;;
+            clf-replay.*) flags+=(--require-wrap --require-rewind) ;;
+        esac
+        result="$(python3 "$ROOT/tests/check_classifier_windows.py" "${flags[@]}" "$f" 2>&1)" || rc=1
+        printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
+    done
+fi
+
+# Tick timing from the supervisor's own stamps: under the event-request flood no two ticks may
+# be further apart than twice tickMs. kill-empty has no flood and no limit; it is the comparison.
+TICK_MS="$(grep -A1 '^name = "tickMs"' "$ROOT/common/params.toml" | sed -n 's/^value = //p')"
+echo "tick spacing (guest times):" | tee -a "$OUT/transcript.txt"
+for pair in "events-flood --max-ms $((2 * TICK_MS))" "kill-empty"; do
+    set -- $pair
+    name="$1"; shift
+    [ -f "$OUT/$name.trace" ] || continue
+    result="$(python3 "$ROOT/tests/check_ticks.py" "$@" "$OUT" "$name" 2>&1)" || rc=1
+    printf '  %-26s %s\n' "$name" "$result" | tee -a "$OUT/transcript.txt"
+done
+
+# The comparison has to notice a missing log line. Take a copy of one scenario's files, check
+# that the copy agrees, delete one line from the copied log and require a disagreement. The
+# line is the second of its kind and not the last: an unanswered final send may excuse the last.
+dropped_line_check() {  # <trace kind> <label>; sets `verdict`
+    local kind="$1" label="$2" tmp="$ROOT/build/qnx/dropped-line" f name="" line="" said
+    for f in "$OUT/kill-empty.trace" "$OUT"/*.trace; do
+        [ -f "$f" ] || continue
+        [ "$(basename "$f")" = log-full.trace ] && continue   # incomplete on purpose
+        line="$(awk -v k="$kind" '$1 == k { if (++n == 2) at = NR; if (n == 3) { print at; exit } }' "$f")"
+        [ -n "$line" ] && { name="$(basename "$f" .trace)"; break; }
+    done
+    if [ -z "$name" ]; then
+        # A single scenario may have no such line; the full set always has.
+        verdict="SKIPPED (no $label line to drop)"
+        [ "$WHICH" = all ] && verdict="FAIL (no $label line to drop)"
+        return
+    fi
+    rm -rf "$tmp" && mkdir -p "$tmp"
+    cp "$OUT/$name.trace" "$OUT/$name.times" "$OUT/$name".*.sent "$tmp/"
+    if ! python3 "$ROOT/tests/check_senders.py" "$tmp" "$name" >/dev/null 2>&1; then
+        verdict="FAIL ($label: the untouched copy of $name does not agree)"
+        return
+    fi
+    sed -i "${line}d" "$tmp/$name.trace" "$tmp/$name.times"
+    if said="$(python3 "$ROOT/tests/check_senders.py" "$tmp" "$name" 2>&1)"; then
+        verdict="FAIL ($label line $line of $name dropped and not noticed)"
+    else
+        verdict="PASS ($label line $line of $name dropped: $(echo "$said" | head -1))"
+    fi
+}
+for pair in "1 command" "3 force"; do
+    dropped_line_check $pair
+    case "$verdict" in FAIL*) rc=1 ;; esac
+    echo "dropped-line self-check: $verdict" | tee -a "$OUT/transcript.txt"
 done
 
 echo "transcript: $OUT/transcript.txt"

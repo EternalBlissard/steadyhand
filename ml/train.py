@@ -21,19 +21,20 @@ BATCH = 512
 LEARNING_RATE = 1e-3
 LOG_FEATURES = ("rms", "mav", "wl")
 
-# Planned six gestures, as GRABMyo gesture numbers (1-based), in model class order.
-SIX_GESTURES = {
+# The gesture set, as GRABMyo gesture numbers (1-based), in model class order.
+# Class 5 is wrist extension; it took the slot the key grip (GRABMyo 1) had.
+GESTURES = {
     "rest": 17,
     "hand open": 15,
     "hand close": 16,
-    "pinch": 4,       # thumb and index finger opposition
-    "point": 9,       # index finger extension
-    "lateral": 1,     # lateral prehension (key grip)
+    "pinch": 4,             # thumb and index finger opposition
+    "point": 9,             # index finger extension
+    "wrist extension": 11,
 }
 
-# Alternative sets to compare against the planned six. GRABMyo gesture numbers.
+# Sets of the comparison run that the choice above was taken from. GRABMyo gesture numbers.
 GESTURE_SETS = {
-    "planned six": [17, 15, 16, 4, 9, 1],
+    "earlier six (lateral)": [17, 15, 16, 4, 9, 1],
     "lateral -> wrist extension": [17, 15, 16, 4, 9, 11],
     "lateral -> wrist flexion": [17, 15, 16, 4, 9, 12],
     "lateral -> supination": [17, 15, 16, 4, 9, 13],
@@ -114,8 +115,9 @@ def summarise(y_true, y_pred, conf, groups, n_classes: int, conf_floor: float = 
     """Accuracy figures for one evaluation. `groups` is the participant per row."""
     m = confusion(y_true, y_pred, n_classes)
     recall = m.diagonal() / np.maximum(m.sum(axis=1), 1)
+    group_ids = np.unique(groups)
     per_group = np.array([(y_pred[groups == g] == y_true[groups == g]).mean()
-                          for g in np.unique(groups)])
+                          for g in group_ids])
     keep = conf >= conf_floor
     return {
         "n_windows": int(len(y_true)),
@@ -126,6 +128,7 @@ def summarise(y_true, y_pred, conf, groups, n_classes: int, conf_floor: float = 
             "min": float(per_group.min()), "p25": float(np.percentile(per_group, 25)),
             "median": float(np.median(per_group)), "max": float(per_group.max()),
         },
+        "participant_accuracy_each": {int(g): float(a) for g, a in zip(group_ids, per_group)},
         "confidence_floor": conf_floor,
         "share_above_floor": float(keep.mean()),
         "accuracy_above_floor": float((y_pred[keep] == y_true[keep]).mean()) if keep.any() else None,

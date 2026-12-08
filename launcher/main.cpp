@@ -1,0 +1,565 @@
+// launcher: the trusted process that starts the pipeline and owns the sender sessions.
+//
+//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>]
+//            [-s [-l <file>]]
+//
+// It starts the supervisor (and so is the parent the supervisor takes its launcher requests
+// from), then hand-sim, emg-resmgr and the classifier, and authorizes hand-sim as the force
+// source and the classifier as the producer. When the classifier ends it starts the next one
+// after -c ms (default 300) and makes it the producer session. hand-sim, emg-resmgr and the
+// supervisor are never started again, and no restart is sent without a request.
+//
+// With -o: audit run. The supervisor writes its step log under <prefix>, hand-sim and each
+// classifier their own records (<prefix>.force.1.sent, <prefix>.producer.<n>.sent and
+// .windows), and the launcher's lines also go to <prefix>.launcher. Without -o: demo run, no
+// file is written by anyone and no model-agreement claim can be made for the run.
+//
+// With -t: hand-sim is started with the same -t and sends its telemetry lines there
+// (hand-sim/telemetry.h), in audit and demo runs alike. The launcher passes the text on as it
+// is and opens no socket itself; a text hand-sim refuses ends hand-sim, and with it the start.
+//
+// With -s: the supervisor's status and its event batches also go to stdout as lines starting
+// "@status " and "@events " (status_lines.h), for a reader on the host. The loop asks for the
+// status as always and, at most once per loop, for one batch of events from its cursor; it
+// formats the lines and hands them to a writer thread, which is the only code that writes
+// them. The loop never waits for that thread or for the reader. Without -s nothing of this
+// runs and the output is as before. Without -l the launcher's ordinary lines (say) and the
+// children's own lines still go to stdout directly and still wait for a reader that has
+// stopped reading.
+//
+// With -l <file> (only with -s): before anything is printed or started, the stdout the
+// launcher was given is kept on a descriptor of its own, closed in every child, and <file>
+// (created, emptied) takes the place of stdout and stderr. From then on the writer thread
+// alone writes to the kept stdout, "@" lines only; the launcher's ordinary lines and
+// everything the children print go to <file>. So a reader of the "@" lines that has stopped
+// reading holds up the writer thread and nobody else, the supervisor's output included.
+//
+// Requests, until the control interface exists: SIGUSR1 sends one restart to the supervisor;
+// SIGTERM or SIGINT stops the classifier, emg-resmgr and hand-sim, asks the supervisor to quit
+// and exits with the supervisor's status.
+//
+// Only the four fixed programs under -b are started, with arguments built here; nothing a
+// caller says selects a program or a pid, and only pids this process spawned are authorized.
+// Every decision is in lifecycle.cpp; this file carries the actions out. The loop does not
+// block on a child: exits are collected with WNOHANG, and every send to the supervisor has a
+// time limit. The three signals stay blocked and are taken only at the loop's own wait, so no
+// send is interrupted by one.
+#include <cerrno>
+#include <csignal>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <deque>
+#include <fcntl.h>
+#include <string>
+#include <vector>
+
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../common/messages.h"
+#include "lifecycle.h"
+#include "status_lines.h"
+
+using namespace steadyhand;
+using launch::Role;
+
+extern char** environ;
+
+namespace {
+
+constexpr long kLoopMs = 10;
+constexpr std::uint64_t kSendLimitMs = 200;   // one request to the supervisor
+constexpr std::uint64_t kStopLimitMs = 1000;  // a killed child to be gone
+constexpr std::uint64_t kQuitLimitMs = 2000;  // the supervisor to write its logs and exit
+constexpr std::uint64_t kStatusLineMs = 250;  // -s: a status line at least this often
+constexpr useconds_t kWriterPeriodUs = 5000;  // -s: the writer looks at the hand-over this often
+const char* const kEmgPath = "/dev/emg";
+
+int linesFd = STDOUT_FILENO;   // where the writer thread writes; with -l the kept stdout
+
+const char* const kModeNames[] = {"ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING"};
+const char* const kRunNames[] = {"WaitingForForce", "Running", "Failed"};
+
+struct Child {
+    pid_t pid = -1;
+    int number = 0;  // classifier only
+};
+
+struct Launcher {
+    std::string bin = ".";
+    launch::Config cfg;
+    launch::Lifecycle lc;
+    Child children[4];
+    int coid = -1;
+    launch::Await await = launch::Await::None;
+    std::deque<launch::Event> pending;
+    std::uint64_t startMs = 0;
+    FILE* log = nullptr;
+
+    bool haveStatus = false;
+    bool statusFailed = false;
+    msg::StatusReply status{};
+
+    // -s only.
+    bool lines = false;
+    launch::Handover hand;
+    bool linePut = false;            // some status line reached the hand-over
+    msg::StatusReply lineStatus{};   // the reply of the newest such line
+    std::uint64_t lineHeld = 0;      // and its "held"
+    std::uint64_t lineMs = 0;        // and when
+    msg::EventCursor cursor{0, 0};   // the next event wanted
+    bool eventsFailed = false;
+};
+
+std::uint64_t monotonicMs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1000ull + static_cast<std::uint64_t>(ts.tv_nsec) / 1000000ull;
+}
+
+std::uint64_t sinceStart(const Launcher& l) { return monotonicMs() - l.startMs; }
+
+void say(Launcher& l, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void say(Launcher& l, const char* fmt, ...) {
+    char text[400];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(text, sizeof text, fmt, args);
+    va_end(args);
+    const unsigned long long ms = sinceStart(l);
+    printf("launcher   %6llu ms  %s\n", ms, text);
+    if (l.log != nullptr) {
+        fprintf(l.log, "launcher   %6llu ms  %s\n", ms, text);
+        fflush(l.log);
+    }
+}
+
+Child& child(Launcher& l, Role role) { return l.children[static_cast<int>(role)]; }
+
+std::string label(Role role, const Child& c) {
+    std::string s = launch::program(role);
+    if (role == Role::Classifier) s += " " + std::to_string(c.number);
+    return s;
+}
+
+// One request to the supervisor, given up after kSendLimitMs.
+bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr, std::size_t replySize = 0) {
+    if (l.coid == -1) {
+        errno = ENOTCONN;
+        return false;
+    }
+    sigevent unblock;
+    SIGEV_UNBLOCK_INIT(&unblock);
+    std::uint64_t limitNs = kSendLimitMs * 1000000ull;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, &unblock, &limitNs, nullptr);
+    return MsgSend(l.coid, m, size, reply, replySize) != -1;
+}
+
+void doSpawn(Launcher& l, Role role, int number) {
+    const std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
+    const std::string path = l.bin + "/" + launch::program(role);
+    std::vector<char*> argv;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    // The child starts with no signal blocked and the three request signals at their defaults.
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t none, defaults;
+    sigemptyset(&none);
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGUSR1);
+    sigaddset(&defaults, SIGTERM);
+    sigaddset(&defaults, SIGINT);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setsigdefault(&attr, &defaults);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+    pid_t pid = -1;
+    const int rc = posix_spawn(&pid, path.c_str(), nullptr, &attr, argv.data(), environ);
+    posix_spawnattr_destroy(&attr);
+
+    Child& c = child(l, role);
+    c.number = number;
+    if (rc != 0) {
+        c.pid = -1;
+        say(l, "spawn %s FAILED: %s: %s", label(role, c).c_str(), path.c_str(), strerror(rc));
+        l.pending.push_back({launch::EventKind::SpawnFailed, sinceStart(l), role});
+        return;
+    }
+    c.pid = pid;
+    std::string line;
+    for (std::size_t i = 1; i < args.size(); ++i) line += " " + args[i];
+    say(l, "spawn %s pid %d:%s", label(role, c).c_str(), static_cast<int>(pid), line.empty() ? " (no arguments)" : line.c_str());
+}
+
+void doAuthorize(Launcher& l, Role role) {
+    const Child& c = child(l, role);
+    const bool producer = role == Role::Classifier;
+    const char* as = producer ? "producer" : "force source";
+    if (c.pid == -1) {
+        say(l, "authorize %s: %s is not running, nothing sent", as, label(role, c).c_str());
+        return;
+    }
+    const msg::Authorize m{msg::kAuthorize, producer ? msg::Role::Producer : msg::Role::ForceSource,
+                           static_cast<std::int32_t>(c.pid)};
+    if (request(l, &m, sizeof m)) say(l, "authorize %s: %s pid %d: ok", as, label(role, c).c_str(), static_cast<int>(c.pid));
+    else say(l, "authorize %s: %s pid %d: FAILED: %s", as, label(role, c).c_str(), static_cast<int>(c.pid), strerror(errno));
+}
+
+std::string describeEnd(int st) {
+    if (WIFSIGNALED(st)) return "signal " + std::to_string(WTERMSIG(st));
+    return "exit status " + std::to_string(WEXITSTATUS(st));
+}
+
+// Wait for one child without blocking for longer than `limitMs`. True if it was collected.
+bool collect(pid_t pid, std::uint64_t limitMs, int* st) {
+    const std::uint64_t start = monotonicMs();
+    for (;;) {
+        if (waitpid(pid, st, WNOHANG) == pid) return true;
+        if (monotonicMs() - start > limitMs) return false;
+        usleep(2000);
+    }
+}
+
+void doStop(Launcher& l, Role role) {
+    Child& c = child(l, role);
+    if (c.pid == -1) return;
+    kill(c.pid, SIGKILL);
+    int st = 0;
+    const bool gone = collect(c.pid, kStopLimitMs, &st);
+    say(l, "stop %s pid %d: %s", label(role, c).c_str(), static_cast<int>(c.pid),
+        gone ? "ended" : "NOT collected after the limit");
+    c.pid = -1;
+}
+
+[[noreturn]] void leave(Launcher& l, int code, const char* why) {
+    say(l, "exit %d (%s)", code, why);
+    if (l.log != nullptr) fclose(l.log);
+    exit(code);
+}
+
+void doExitWithSupervisor(Launcher& l) {
+    Child& sup = child(l, Role::Supervisor);
+    if (sup.pid == -1) leave(l, 1, "no supervisor to wait for");
+    int st = 0;
+    if (!collect(sup.pid, kQuitLimitMs, &st)) {
+        kill(sup.pid, SIGKILL);
+        collect(sup.pid, kStopLimitMs, &st);
+        leave(l, 1, "the supervisor did not exit after the quit request and was killed");
+    }
+    const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    leave(l, code, "the supervisor's status");
+}
+
+void execute(Launcher& l, const launch::Action& a) {
+    using launch::ActionKind;
+    switch (a.kind) {
+        case ActionKind::Spawn: doSpawn(l, a.role, a.number); break;
+        case ActionKind::Authorize: doAuthorize(l, a.role); break;
+        case ActionKind::Wait: l.await = a.await; break;
+        case ActionKind::SendRestart: {
+            const msg::Simple m{msg::kRestart, 0};
+            if (request(l, &m, sizeof m)) say(l, "restart sent to the supervisor: ok");
+            else say(l, "restart sent to the supervisor: FAILED: %s", strerror(errno));
+            break;
+        }
+        case ActionKind::Stop: doStop(l, a.role); break;
+        case ActionKind::SendQuit: {
+            const msg::Simple m{msg::kQuit, 0};
+            if (request(l, &m, sizeof m)) {
+                say(l, "quit sent to the supervisor: ok");
+            } else {
+                say(l, "quit sent to the supervisor: FAILED: %s", strerror(errno));
+                const Child& sup = child(l, Role::Supervisor);
+                if (sup.pid != -1) kill(sup.pid, SIGKILL);
+            }
+            break;
+        }
+        case ActionKind::ExitWithSupervisor: doExitWithSupervisor(l); break;
+        case ActionKind::Exit: leave(l, a.exitCode, "launcher's own decision"); break;
+        case ActionKind::Say: say(l, "%s", a.text.c_str()); break;
+    }
+}
+
+void feed(Launcher& l, launch::EventKind kind, Role role = Role::Supervisor) {
+    l.pending.push_back({kind, sinceStart(l), role});
+    while (!l.pending.empty()) {
+        const launch::Event ev = l.pending.front();
+        l.pending.pop_front();
+        for (const launch::Action& a : launch::handle(l.lc, l.cfg, ev)) execute(l, a);
+    }
+}
+
+// Children that ended on their own. Never waits.
+void reap(Launcher& l) {
+    for (;;) {
+        int st = 0;
+        const pid_t pid = waitpid(-1, &st, WNOHANG);
+        if (pid <= 0) return;
+        for (int i = 0; i < 4; ++i) {
+            const Role role = static_cast<Role>(i);
+            Child& c = l.children[i];
+            if (c.pid != pid) continue;
+            say(l, "%s pid %d ended (%s)", label(role, c).c_str(), static_cast<int>(pid), describeEnd(st).c_str());
+            c.pid = -1;
+            feed(l, launch::EventKind::ChildExited, role);
+            break;
+        }
+    }
+}
+
+// The supervisor's status, logged whenever run, run id or mode differ from the last line.
+// True when this call got a reply.
+bool pollStatus(Launcher& l) {
+    if (l.coid == -1 || child(l, Role::Supervisor).pid == -1) return false;
+    const msg::Simple m{msg::kStatus, 0};
+    msg::StatusReply r{};
+    if (!request(l, &m, sizeof m, &r, sizeof r)) {
+        if (!l.statusFailed) say(l, "status request FAILED: %s", strerror(errno));
+        l.statusFailed = true;
+        return false;
+    }
+    l.statusFailed = false;
+    const bool changed = !l.haveStatus || r.run != l.status.run || r.runId != l.status.runId || r.mode != l.status.mode;
+    l.status = r;
+    l.haveStatus = true;
+    if (!changed) return true;
+    const unsigned run = static_cast<unsigned>(r.run);
+    say(l, "status run=%s runId=%u mode=%s", run < 3 ? kRunNames[run] : "?", r.runId, r.mode < 4 ? kModeNames[r.mode] : "?");
+    return true;
+}
+
+// -s, after a status reply in this loop: a status line when a field of the line changed, and
+// at least every kStatusLineMs. A line the hand-over did not take is offered again next loop.
+void statusLine(Launcher& l) {
+    const msg::StatusReply& r = l.status;
+    const msg::StatusReply& p = l.lineStatus;
+    const std::uint64_t now = sinceStart(l);
+    const bool changed = !l.linePut || r.runId != p.runId || r.run != p.run || r.failReason != p.failReason ||
+                         r.mode != p.mode || r.target != p.target || r.unauthorized != p.unauthorized ||
+                         l.hand.held != l.lineHeld;
+    if (!changed && now - l.lineMs < kStatusLineMs) return;
+    char line[launch::kLineMax];
+    const std::size_t n = launch::formatStatus(r, now, l.hand.held, line, sizeof line);
+    if (n == 0 || !l.hand.putStatus(line, n)) return;
+    l.linePut = true;
+    l.lineStatus = r;
+    l.lineHeld = l.hand.held;
+    l.lineMs = now;
+}
+
+// -s: at most one event request per loop, and none while an events line still waits for the
+// writer. A throttled reply repeats the cursor, so the same request goes out next loop.
+void pollEvents(Launcher& l) {
+    if (l.coid == -1 || child(l, Role::Supervisor).pid == -1) return;
+    if (!l.hand.eventsReady()) return;
+    const msg::EventsRequest m{msg::kEvents, 0, l.cursor};
+    msg::EventsReply r{};
+    if (!request(l, &m, sizeof m, &r, sizeof r)) {
+        if (!l.eventsFailed) say(l, "event request FAILED: %s", strerror(errno));
+        l.eventsFailed = true;
+        return;
+    }
+    l.eventsFailed = false;
+    if ((r.flags & msg::kEventsThrottled) != 0) return;
+    if (r.count == 0 && (r.flags & msg::kEventsLost) == 0) {
+        l.cursor = r.next;
+        return;
+    }
+    char line[launch::kLineMax];
+    const std::size_t n = launch::formatEvents(r, sinceStart(l), line, sizeof line);
+    if (n == 0) {   // a count above kEventBatchMax: not a reply of this supervisor
+        say(l, "event reply with count %u: no line written, cursor kept", r.count);
+        return;
+    }
+    l.cursor = r.next;
+    l.hand.putEvents(line, n);
+}
+
+// All of `text` to the "@" lines' descriptor. This is where a reader that has stopped reading
+// is waited for.
+void writeAll(const char* text, std::size_t n) {
+    while (n > 0) {
+        const ssize_t wrote = write(linesFd, text, n);
+        if (wrote == -1) {
+            if (errno == EINTR) continue;
+            return;   // the reader is gone; the loop finds out on its own
+        }
+        text += wrote;
+        n -= static_cast<std::size_t>(wrote);
+    }
+}
+
+// -s: the writer thread. The only code that writes "@" lines; it touches nothing else.
+void* writerMain(void* arg) {
+    launch::Handover& hand = *static_cast<launch::Handover*>(arg);
+    static char events[launch::kLineMax];
+    static char status[launch::kLineMax];
+    for (;;) {
+        std::size_t eventsN = 0, statusN = 0;
+        hand.take(events, eventsN, status, statusN);
+        if (statusN != 0) writeAll(status, statusN);
+        if (eventsN != 0) writeAll(events, eventsN);
+        if (eventsN == 0 && statusN == 0) usleep(kWriterPeriodUs);
+    }
+    return nullptr;
+}
+
+void checkAwait(Launcher& l) {
+    bool done = false;
+    switch (l.await) {
+        case launch::Await::None: return;
+        case launch::Await::SupervisorName:
+            l.coid = name_open(msg::kSupervisorName, 0);
+            done = l.coid != -1;
+            if (done) say(l, "supervisor name open");
+            break;
+        case launch::Await::RunRunning:
+            done = l.haveStatus && !l.statusFailed && l.status.run == msg::Run::Running;
+            break;
+        case launch::Await::EmgPath:
+            done = access(kEmgPath, F_OK) == 0;
+            if (done) say(l, "%s is there", kEmgPath);
+            break;
+    }
+    if (!done) return;
+    l.await = launch::Await::None;
+    feed(l, launch::EventKind::StepDone);
+}
+
+int usage() {
+    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>] "
+                    "[-s [-l <file>]]\n");
+    return 2;
+}
+
+// -l: keeps the given stdout for the "@" lines and puts `path` in the place of stdout and
+// stderr, for this process and every child. False, with a line on the old stderr, on failure.
+bool moveOutput(const char* path) {
+    const int kept = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (kept == -1) {
+        fprintf(stderr, "launcher: -l: cannot keep stdout: %s\n", strerror(errno));
+        return false;
+    }
+    const int file = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    if (file == -1) {
+        fprintf(stderr, "launcher: -l %s: %s\n", path, strerror(errno));
+        return false;
+    }
+    if (dup2(file, STDOUT_FILENO) == -1 || dup2(file, STDERR_FILENO) == -1) {
+        const int error = errno;   // stderr may already be the file; the kept stdout is not
+        dprintf(kept, "launcher: -l %s: %s\n", path, strerror(error));
+        return false;
+    }
+    if (file != STDOUT_FILENO && file != STDERR_FILENO) close(file);
+    linesFd = kept;
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    static Launcher l;   // static: the writer thread keeps using its hand-over
+    bool haveBin = false;
+    std::string outputFile;
+    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:sl:")) != -1;) {
+        if (opt == 'b') {
+            l.bin = optarg;
+            haveBin = true;
+        } else if (opt == 'f') {
+            l.cfg.emgFile = optarg;
+        } else if (opt == 'j') {
+            l.cfg.joins = optarg;
+        } else if (opt == 'o') {
+            l.cfg.prefix = optarg;
+        } else if (opt == 't') {
+            l.cfg.telemetry = optarg;
+        } else if (opt == 's') {
+            l.lines = true;
+        } else if (opt == 'l') {
+            outputFile = optarg;
+        } else if (opt == 'c') {
+            char* end = nullptr;
+            const long ms = strtol(optarg, &end, 10);
+            if (end == optarg || *end != '\0' || ms < 0 || ms > 60000) {
+                fprintf(stderr, "launcher: -c wants a delay of 0..60000 ms\n");
+                return 2;
+            }
+            l.cfg.respawnMs = static_cast<std::uint64_t>(ms);
+        } else {
+            return usage();
+        }
+    }
+    if (!haveBin || l.cfg.emgFile.empty() || optind != argc) return usage();
+    if (!outputFile.empty() && !l.lines) {
+        fprintf(stderr, "launcher: -l is only for a run with -s\n");
+        return usage();
+    }
+    if (!outputFile.empty() && !moveOutput(outputFile.c_str())) return 1;
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    l.startMs = monotonicMs();
+
+    if (launch::auditRun(l.cfg)) {
+        const std::string path = l.cfg.prefix + ".launcher";
+        l.log = fopen(path.c_str(), "w");
+        if (l.log == nullptr) {
+            fprintf(stderr, "launcher: %s: %s\n", path.c_str(), strerror(errno));
+            return 1;
+        }
+        say(l, "audit run, records under %s.*; launcher pid %d", l.cfg.prefix.c_str(), static_cast<int>(getpid()));
+    } else {
+        say(l, "demo run, not model-checked: no step log, no records; launcher pid %d", static_cast<int>(getpid()));
+    }
+    say(l, "classifier respawn delay %llu ms, start step limit %llu ms", static_cast<unsigned long long>(l.cfg.respawnMs),
+        static_cast<unsigned long long>(l.cfg.startTimeoutMs));
+
+    // Requests arrive as signals. They stay blocked and are taken at the end of each loop.
+    sigset_t requests;
+    sigemptyset(&requests);
+    sigaddset(&requests, SIGUSR1);
+    sigaddset(&requests, SIGTERM);
+    sigaddset(&requests, SIGINT);
+    sigprocmask(SIG_BLOCK, &requests, nullptr);
+
+    if (l.lines) {   // after the mask is set: the writer inherits it and takes no request signal
+        pthread_t writer;
+        const int rc = pthread_create(&writer, nullptr, writerMain, &l.hand);
+        if (rc != 0) {
+            say(l, "status lines: no writer thread: %s; carrying on without them", strerror(rc));
+            l.lines = false;
+        } else {
+            pthread_detach(writer);
+            say(l, "status lines on: @status and @events");
+        }
+    }
+
+    feed(l, launch::EventKind::Begin);
+    for (;;) {
+        reap(l);
+        const bool replied = pollStatus(l);
+        if (l.lines) {
+            if (replied) statusLine(l);
+            pollEvents(l);
+        }
+        checkAwait(l);
+        feed(l, launch::EventKind::Tick);
+
+        const timespec wait{0, kLoopMs * 1000000L};
+        const int sig = sigtimedwait(&requests, nullptr, &wait);
+        if (sig == SIGUSR1) {
+            say(l, "request: restart (SIGUSR1)");
+            feed(l, launch::EventKind::RestartRequest);
+        } else if (sig == SIGTERM || sig == SIGINT) {
+            say(l, "request: stop (%s)", sig == SIGTERM ? "SIGTERM" : "SIGINT");
+            feed(l, launch::EventKind::StopRequest);
+        }
+    }
+}

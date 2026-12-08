@@ -10,8 +10,11 @@ running C++ process is compared with the model on the inputs it really received.
 
 Usage: `lake exe tracecheck < run.trace`. Exits 1 at the first difference.
 
+A log that says it is incomplete is rejected: the supervisor ends a step log that filled
+during the run with a line `INCOMPLETE`, and such a file is not evidence for the run.
+
 What this does not show: that the log is complete or correctly ordered. The supervisor
-writes the log itself.
+writes the log itself, and a log that silently lost lines is still not detected here.
 -/
 
 open Steadyhand Steadyhand.TraceFormat
@@ -24,6 +27,9 @@ partial def loop (inp : IO.FS.Stream) (s : State) (lineNo steps traces : Nat) : 
   let text := line.trimAsciiEnd.toString
   if text == "R" then
     return ← loop inp State.init (lineNo + 1) steps (traces + 1)
+  if text == "INCOMPLETE" then
+    IO.eprintln s!"INCOMPLETE at line {lineNo}: the step log filled during the run; {steps} steps before the marker are not evidence"
+    return 1
   let fields := text.splitOn " "
   match fields with
   | k :: a :: b :: c :: rest =>

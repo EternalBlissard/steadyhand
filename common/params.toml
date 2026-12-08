@@ -59,8 +59,8 @@ doc = "The hand counts as holding an object when the last force reading exceeds 
 
 [[param]]
 name = "nGestures"
-value = 6
-doc = "Number of gestures. Gesture 0 is rest."
+value = 5
+doc = "Number of finger gestures: 0 rest, 1 open, 2 close, 3 pinch, 4 point."
 
 [[param]]
 name = "maxJointRate"

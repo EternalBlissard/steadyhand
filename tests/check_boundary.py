@@ -14,7 +14,8 @@ order. With --require-both it fails unless each order was seen at least once.
 
     tests/check_boundary.py [--require-both] <run.trace>
 
-It reads only what the supervisor wrote; it cannot tell whether the log is complete.
+It reads only what the supervisor wrote; it cannot tell whether the log is complete. A log
+that ends in an INCOMPLETE line (the step log filled during the run) is refused.
 """
 import sys
 import tomllib
@@ -47,11 +48,16 @@ def main() -> int:
     errors = []
     prev_mode, prev_age = RELAX_SAFE, 0
     awaiting_recovery = None  # line number of the fallback tick still waiting for a command
+    incomplete = None  # line number of an INCOMPLETE marker
 
     for n, line in enumerate(Path(paths[0]).read_text().splitlines(), 1):
         if line == "R":
             prev_mode, prev_age, awaiting_recovery = RELAX_SAFE, 0, None
             continue
+        if line == "INCOMPLETE":
+            # The step log filled during the run: nothing in this file is evidence.
+            incomplete = n
+            break
         f = [int(x) for x in line.split()]
         if len(f) != FIELDS:
             errors.append(f"line {n}: {len(f)} fields, expected {FIELDS}")
@@ -86,6 +92,9 @@ def main() -> int:
 
     for e in errors:
         print(e, file=sys.stderr)
+    if incomplete is not None:
+        print(f"line {incomplete}: log is INCOMPLETE", file=sys.stderr)
+        return 1
     print(f"deadline {deadline} ticks: command-first at the boundary {command_first}, "
           f"tick-first {tick_first}, {len(errors)} violation(s)")
     if errors:

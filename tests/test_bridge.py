@@ -1,0 +1,907 @@
+"""host/bridge.py: line checks, frame building, the launcher's status and event lines, the event
+store and lateness as plain functions and on a Feed with a test clock; then the bridge as a
+process on free ports with a telemetry sender, launcher lines on its stdin and page clients
+over real sockets."""
+import json
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "host"))
+
+import bridge  # noqa: E402
+
+
+def line(seq, **over):
+    """A telemetry line as hand-sim writes it (hand-sim/telemetry.h)."""
+    fields = {"v": 1, "seq": seq, "tNs": seq * 10_000_000, "runId": 1, "run": "Running", "gen": 3,
+              "echo": 1, "joints": [0, 0, 0, 0, 0], "targets": [0, 0, 0, 0, 0], "force": 0,
+              "limit": 300, "driven": False, "object": 500, "skipped": 0, "refused": 0}
+    fields.update(over)
+    return json.dumps(fields, separators=(",", ":"))
+
+
+# Plain functions.
+
+def test_good_line_becomes_a_frame_with_run_respelled():
+    parsed = bridge.parse_line(line(7, run="Waiting", runId=0, joints=[1, 2, 3, 4, 5], force=42,
+                                    driven=True, object=None, skipped=2), None)
+    assert parsed is not None
+    frame = bridge.make_frame(parsed, "RecordedEmg", 1)
+    assert frame == {
+        "v": 1, "connected": True, "replay": False, "source": "RecordedEmg",
+        "sim": {"seq": 7, "runId": 0, "run": "WaitingForForce", "joints": [1, 2, 3, 4, 5],
+                "targets": [0, 0, 0, 0, 0], "force": 42, "limit": 300, "driven": True, "object": None},
+        "sup": None, "skipped": 2, "bad": 1,
+    }
+    assert bridge.make_frame(bridge.parse_line(line(8, run="Failed"), 7), "Fixture", 0)["sim"]["run"] == "Failed"
+
+
+@pytest.mark.parametrize("text", [
+    "{not json",
+    "[1,2,3]",
+    "",
+    line(1, v=2),
+    line(1, run="Stopped"),
+    line(1, joints=[0, 0, 0, 0]),
+    line(1, force=-1),
+    line(1, driven=1),
+    line(1, object="x"),
+    json.dumps({k: v for k, v in json.loads(line(1)).items() if k != "limit"}),
+    json.dumps({**json.loads(line(1)), "extra": 0}),
+])
+def test_bad_line_is_counted_and_gives_no_frame(text):
+    feed = bridge.Feed("RecordedEmg")
+    assert feed.take(text) is False
+    assert (feed.bad, feed.version, feed.frame()) == (1, 0, None)
+
+
+def test_repeated_or_lower_seq_is_dropped():
+    feed = bridge.Feed("RecordedEmg")
+    assert feed.take(line(5, force=1))
+    assert not feed.take(line(5, force=2))
+    assert not feed.take(line(4, force=3))
+    assert (feed.bad, feed.version) == (2, 1)
+    assert feed.frame()["sim"]["force"] == 1
+    assert feed.frame()["bad"] == 2
+
+
+def test_a_jump_in_seq_is_not_counted_as_loss_and_skipped_is_hand_sims_own():
+    feed = bridge.Feed("RecordedEmg")
+    for seq in (1, 3, 5, 11, 12):
+        assert feed.take(line(seq))
+    assert feed.frame()["skipped"] == 0 and feed.frame()["bad"] == 0
+    assert "gaps" not in feed.frame()
+    assert feed.take(line(14, skipped=3))
+    assert feed.frame()["skipped"] == 3
+
+
+def test_seq_starts_again_with_a_new_connection():
+    feed = bridge.Feed("RecordedEmg")
+    feed.opened()
+    assert feed.take(line(500))
+    feed.closed()
+    feed.opened()
+    assert feed.take(line(1))
+    assert feed.bad == 0
+
+
+# The launcher's lines (launcher/status_lines.h).
+
+def status(**over):
+    fields = {"v": 1, "ms": 1000, "tickMs": 10, "source": "RecordedEmg", "runId": 7, "run": "Running",
+              "failReason": "None", "mode": "ACTIVE", "target": 2, "refused": 0, "held": 0}
+    fields.update(over)
+    return "@status " + json.dumps(fields, separators=(",", ":"))
+
+
+def events(rows, lost=None, **over):
+    fields = {"v": 1, "ms": 1000, "runId": 7, "run": "Running", "more": False, "lost": lost,
+              "next": [7, 1], "e": rows}
+    fields.update(over)
+    return "@events " + json.dumps(fields, separators=(",", ":"))
+
+
+def step(seq, tick, run_id=7):
+    """A TargetChanged step entry, ACTIVE before and after."""
+    return [run_id, seq, tick, 1, 6, 0, 0]
+
+
+def at(seq, run_id=7):
+    return {"runId": run_id, "seq": seq}
+
+
+def messages(data):
+    """Stream bytes as a list of ("frame" | "events" | "comment", value)."""
+    out = []
+    for block in data.decode().split("\n\n"):
+        if block.startswith("event: events\ndata: "):
+            out.append(("events", json.loads(block.split("data: ", 1)[1])))
+        elif block.startswith("data: "):
+            out.append(("frame", json.loads(block[6:])))
+        elif block:
+            out.append(("comment", block))
+    return out
+
+
+def owed(feed, client, clock=time.monotonic):
+    """What Feed.wait() gives `client` now. Only for a client that is owed something."""
+    return messages(feed.wait(client, clock))
+
+
+def page_client(feed):
+    """A new page client that has been told there is no telemetry connection."""
+    client = feed.client()
+    assert owed(feed, client) == [("frame", {"v": 1, "connected": False})]
+    return client
+
+
+def seqs(batch):
+    return [e["at"]["seq"] for e in batch["events"]]
+
+
+class Clock:
+    def __init__(self, now=100.0):
+        self.now = now
+
+    def __call__(self):
+        return self.now
+
+
+def test_status_line_is_checked_field_by_field():
+    good = bridge.parse_status(status()[8:])
+    assert good["mode"] == "ACTIVE" and good["tickMs"] == 10
+    whole = json.loads(status()[8:])
+    for bad in (status(v=2), status(mode="Active"), status(mode="?"), status(run="Waiting"),
+                status(failReason="Stale"), status(source="Camera"), status(target=-1), status(tickMs=0),
+                status(held=True), "@status {not json", "@status [1]",
+                "@status " + json.dumps({**whole, "extra": 1}),
+                "@status " + json.dumps({k: v for k, v in whole.items() if k != "held"})):
+        assert bridge.parse_status(bad[8:]) is None, bad
+
+
+def test_events_line_gets_the_pages_names():
+    text = events([[7, 1, 17150, 2, 0, 12, 0], [7, 2, 17190, 1, 3, 2, 3], [7, 3, 17204, 1, 65535, 3, 0],
+                   [7, 4, 17300, 3, 1, 0, 0], [7, 5, 17400, 4, 2, 8, 0], [7, 6, 17500, 5, 0x5301, 4242, 0],
+                   [7, 7, 17600, 1, 99, 9, 0], [7, 8, 17700, 77, 5, 6, 7]], lost=[6, 40, 6, 45])
+    batch = bridge.parse_events(text[8:])
+    assert batch["lost"] == {"first": {"runId": 6, "seq": 40}, "last": {"runId": 6, "seq": 45}}
+    assert batch["events"] == [
+        {"at": at(1), "tick": 17150, "kind": "RunStarted", "code": 0, "a": 12, "b": 0},
+        {"at": at(2), "tick": 17190, "kind": "Step", "code": "RecoveryStarted", "a": "RelaxSafe", "b": "Recovering"},
+        {"at": at(3), "tick": 17204, "kind": "Step", "code": "None", "a": "Recovering", "b": "Active"},
+        {"at": at(4), "tick": 17300, "kind": "RunFailed", "code": "ForceStale", "a": 0, "b": 0},
+        {"at": at(5), "tick": 17400, "kind": "RestartRequested", "code": "Failed", "a": 8, "b": 0},
+        {"at": at(6), "tick": 17500, "kind": "Refused", "code": "kCommand", "a": 4242, "b": 0},
+        {"at": at(7), "tick": 17600, "kind": "Step", "code": 99, "a": 9, "b": "Active"},   # no name: the number
+        {"at": at(8), "tick": 17700, "kind": 77, "code": 5, "a": 6, "b": 7},
+    ]
+    assert bridge.parse_events(events([])[8:]) == {"lost": None, "events": []}
+    for bad in (events([[7, 1, 2, 1, 6, 0]]), events([step(i, i) for i in range(1, 18)]), events([], lost=[1, 2, 3]),
+                events([], more=1), events([], next=[7]), events([], v=2), events([[7, 1, 2, 1, 6, 0, -1]]),
+                events([], run="?"), "@events {", "@events " + json.dumps({"v": 1})):
+        assert bridge.parse_events(bad[8:]) is None, bad
+
+
+def test_lateness_is_measured_against_the_smallest_delay_of_the_window():
+    history = bridge.collections.deque()
+    assert bridge.late_ms(history, 10_000, 5_000) is None           # the first batch is the baseline
+    assert bridge.late_ms(history, 11_000, 5_800) == 800
+    assert bridge.late_ms(history, 12_000, 5_500) is None           # 500 is not above the limit
+    assert bridge.late_ms(history, 13_000, 5_501) == 501
+    assert bridge.late_ms(history, 14_000, 4_000) is None           # a smaller delay is the new baseline
+    assert bridge.late_ms(history, 15_000, 5_000) == 1000
+    # After 60 s the old baselines have left the window: clocks that drifted apart by 5 s make
+    # no batch late by themselves.
+    assert bridge.late_ms(history, 80_000, 9_000) is None
+    assert bridge.late_ms(history, 80_100, 9_000) is None
+    assert [arrival for arrival, _ in history] == [80_000, 80_100]
+
+
+def test_no_status_line_yet_gives_sup_null_and_a_status_line_fills_it_with_its_age():
+    clock = Clock()
+    feed = bridge.Feed("Fixture")
+    assert feed.take(line(1))
+    assert feed.frame(clock)["sup"] is None and feed.frame(clock)["source"] == "Fixture"
+    assert feed.take_launcher(status(run="Failed", failReason="ForceStale", mode="HOLD_SAFE", target=3,
+                                     refused=2, held=5), clock)
+    clock.now += 0.120
+    frame = feed.frame(clock)
+    assert frame["sup"] == {"runId": 7, "run": "Failed", "failReason": "ForceStale", "mode": "HOLD_SAFE",
+                            "target": 3, "refused": 2, "held": 5, "ageMs": 120}
+    assert frame["source"] == "RecordedEmg"                         # the launcher's, once it sent one
+    assert list(frame) == ["v", "connected", "replay", "source", "sim", "sup", "skipped", "bad"]
+    clock.now += 3.0                                                # the input ended: sup stays and ages
+    assert feed.frame(clock)["sup"]["ageMs"] == 3120
+
+
+def test_a_status_line_makes_a_frame_due_but_a_frame_still_needs_a_telemetry_line(monkeypatch):
+    monkeypatch.setattr(bridge, "IDLE_S", 0.01)
+    monkeypatch.setattr(bridge, "FRAME_MIN_S", 0.0)
+    feed = bridge.Feed("RecordedEmg")
+    feed.opened()
+    client = feed.client()
+    assert feed.take_launcher(status())
+    assert owed(feed, client) == [("comment", ": idle")]             # no telemetry line yet: no frame
+    assert feed.take(line(1))
+    (kind, frame), = owed(feed, client)
+    assert kind == "frame" and frame["sup"]["mode"] == "ACTIVE" and frame["sim"]["seq"] == 1
+    assert owed(feed, client) == [("comment", ": idle")]
+    assert feed.take_launcher(status(mode="HOLD_SAFE"))
+    (kind, frame), = owed(feed, client)                              # due without a new telemetry line
+    assert kind == "frame" and frame["sup"]["mode"] == "HOLD_SAFE" and frame["sim"]["seq"] == 1
+    feed.closed()
+    feed.opened()                                                    # a new hand-sim
+    assert owed(feed, client) == [("frame", {"v": 1, "connected": False})]
+    assert feed.take_launcher(status(mode="RELAX_SAFE"))
+    assert owed(feed, client) == [("comment", ": idle")]             # its first line has not come
+    assert feed.take(line(1))
+    assert owed(feed, client)[0][1]["sup"]["mode"] == "RELAX_SAFE"
+
+
+@pytest.mark.parametrize("text", [
+    "@status {not json", "@events {not json", "@status", "@other {}", "@", status(mode="?"),
+    events([[1, 2, 3]]), status().replace("@status ", "@status"),
+])
+def test_bad_launcher_line_is_counted_and_changes_nothing(text):
+    feed = bridge.Feed("RecordedEmg")
+    assert feed.take(line(1))
+    assert feed.take_launcher(text) is False
+    assert (feed.bad, feed.total, feed.frame()["sup"], feed.frame()["bad"]) == (1, 0, None, 1)
+
+
+def test_batch_with_a_lost_range_reaches_the_page_client_with_that_range():
+    feed = bridge.Feed("RecordedEmg")
+    client = page_client(feed)
+    assert feed.take_launcher(events([step(10, 500), step(11, 510)], lost=[7, 4, 7, 9]))
+    assert owed(feed, client) == [("events", {
+        "lost": {"first": at(4), "last": at(9)},
+        "events": [{"at": at(10), "tick": 500, "kind": "Step", "code": "TargetChanged", "a": "Active", "b": "Active"},
+                   {"at": at(11), "tick": 510, "kind": "Step", "code": "TargetChanged", "a": "Active", "b": "Active"}],
+    })]
+    assert feed.take_launcher(events([], lost=[7, 12, 8, 3]))        # a lost range and no entry
+    assert owed(feed, client) == [("events", {"lost": {"first": at(12), "last": at(3, 8)}, "events": []})]
+    # a jump in seq without a lost range is passed on as it is: no range is made up
+    assert feed.take_launcher(events([step(4, 600, 8), step(9, 610, 8)]))
+    (kind, batch), = owed(feed, client)
+    assert kind == "events" and "lost" not in batch and seqs(batch) == [4, 9]
+
+
+def test_of_two_batches_the_one_arriving_800_ms_after_its_ticks_say_is_late():
+    clock = Clock()
+    feed = bridge.Feed("RecordedEmg")
+    client = page_client(feed)
+    assert feed.take_launcher(events([step(1, 1000)]), clock)        # before any status line: no tickMs,
+    (_, batch), = owed(feed, client, clock)                          # so nothing is measured
+    assert "lateMs" not in batch
+    assert feed.take_launcher(status(), clock)                       # tickMs 10
+    assert feed.take_launcher(events([step(2, 2000), step(3, 2001)]), clock)
+    clock.now += 1.8                                                 # 100 ticks = 1000 ms later by the ticks
+    assert feed.take_launcher(events([step(4, 2100), step(5, 2150)]), clock)
+    clock.now += 0.5
+    assert feed.take_launcher(events([step(6, 2230)]), clock)        # 2300 ms by the ticks in 2.3 s: on time
+    clock.now += 0.5
+    assert feed.take_launcher(events([step(7, 2250)]), clock)        # 300 ms behind: under the limit
+    got = owed(feed, client, clock)
+    assert all(kind == "events" for kind, _ in got)
+    assert [(seqs(b), b.get("lateMs", "none")) for _, b in got] == [([2, 3], "none"), ([4, 5], 800), ([6, 7], "none")]
+
+
+def test_new_client_gets_the_held_entries_in_order_with_the_lateness_of_their_arrival():
+    clock = Clock()
+    feed = bridge.Feed("RecordedEmg")
+    assert feed.take_launcher(status(), clock)
+    assert feed.take_launcher(events([step(1, 100), step(2, 110)]), clock)
+    clock.now += 1.0
+    assert feed.take_launcher(events([step(3, 120)], lost=[6, 1, 6, 2]), clock)   # 200 ms by ticks: 800 late
+    assert feed.take_launcher(events([step(1, 200, 8)]), clock)
+    clock.now += 50.0                                                # the page connects much later
+    client = page_client(feed)
+    got = owed(feed, client, clock)
+    assert [(b.get("lost"), b.get("lateMs"), [(e["at"]["runId"], e["at"]["seq"]) for e in b["events"]])
+            for _, b in got] == [
+        (None, None, [(7, 1), (7, 2)]),
+        ({"first": at(1, 6), "last": at(2, 6)}, None, []),
+        (None, 800, [(7, 3)]),
+        (None, None, [(8, 1)]),      # same arrival, a later tick: the new baseline, not late
+    ]
+    assert all(kind == "events" for kind, _ in got)
+    assert client.pos == feed.total == 5 and len(got) == 4
+
+
+def test_store_overflow_gives_a_client_that_fell_behind_one_lost_batch_for_what_it_missed(monkeypatch):
+    monkeypatch.setattr(bridge, "EVENT_STORE", 8)
+    feed = bridge.Feed("RecordedEmg")
+    behind = page_client(feed)
+    reader = page_client(feed)
+    for first in (1, 5):
+        assert feed.take_launcher(events([step(first + i, 100 + first + i) for i in range(4)]))
+    assert [seqs(b) for _, b in owed(feed, reader)] == [[1, 2, 3, 4, 5, 6, 7, 8]]
+    assert feed.take_launcher(events([step(9 + i, 200 + i) for i in range(3)]))    # 1, 2, 3 leave the store
+    assert owed(feed, reader) == [("events", {"events": [e for e in owed_entries(feed, 9, 11)]})]
+    got = owed(feed, behind)
+    assert got[0] == ("events", {"lost": {"first": at(1), "last": at(3)}, "events": [e for e in owed_entries(feed, 4, 11)]})
+    assert len(got) == 1                                             # one lost batch, then the rest in order
+    late = page_client(feed)                                             # a new client: nothing counts as lost
+    (_, batch), = owed(feed, late)
+    assert "lost" not in batch and seqs(batch) == [4, 5, 6, 7, 8, 9, 10, 11]
+    feed.gone(behind)
+    assert behind not in feed.clients and reader in feed.clients
+
+
+def owed_entries(feed, first, last):
+    return [item["e"] for item in feed.store if "e" in item and first <= item["e"]["at"]["seq"] <= last]
+
+
+def test_a_dropped_lost_range_is_part_of_what_a_client_missed(monkeypatch):
+    monkeypatch.setattr(bridge, "EVENT_STORE", 4)
+    feed = bridge.Feed("RecordedEmg")
+    behind = page_client(feed)
+    assert feed.take_launcher(events([step(5, 100)], lost=[7, 2, 7, 4]))
+    assert feed.take_launcher(events([step(6 + i, 110 + i) for i in range(4)]))   # the range and entry 5 leave
+    (_, batch), = owed(feed, behind)
+    assert batch["lost"] == {"first": at(2), "last": at(5)} and seqs(batch) == [6, 7, 8, 9]
+
+
+def test_a_long_backlog_goes_out_in_pieces_and_stays_in_order(monkeypatch):
+    monkeypatch.setattr(bridge, "EVENTS_PER_WAIT", 5)
+    feed = bridge.Feed("RecordedEmg")
+    for first in range(1, 13, 4):
+        assert feed.take_launcher(events([step(first + i, first + i) for i in range(4)]))
+    client = page_client(feed)
+    got = []
+    while client.pos < feed.total:
+        (_, batch), = owed(feed, client)
+        assert len(batch["events"]) <= 5
+        got += seqs(batch)
+    assert got == list(range(1, 13))
+
+
+# The bridge as a process.
+
+class Page:
+    """A page client: GET /stream on a raw socket, items collected by a thread."""
+
+    def __init__(self, port, read=True):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.sock.sendall(b"GET /stream HTTP/1.1\r\nHost: test\r\nAccept: text/event-stream\r\n\r\n")
+        self.items = []     # (arrival time, frame dict) or (arrival time, comment text)
+        self.events = []    # batches of "event: events" messages, in order
+        self.head = None
+        self.lock = threading.Lock()
+        if read:
+            threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        data = b""
+        self.sock.settimeout(None)
+        while True:
+            try:
+                chunk = self.sock.recv(65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            data += chunk
+            if self.head is None:
+                if b"\r\n\r\n" not in data:
+                    continue
+                head, data = data.split(b"\r\n\r\n", 1)
+                self.head = head.decode()
+            *blocks, data = data.split(b"\n\n")
+            now = time.monotonic()
+            with self.lock:
+                for block in blocks:
+                    text = block.decode()
+                    if text.startswith("event: events\ndata: "):
+                        self.events.append(json.loads(text.split("data: ", 1)[1]))
+                        continue
+                    self.items.append((now, json.loads(text[6:]) if text.startswith("data: ") else text))
+
+    def frames(self):
+        with self.lock:
+            return [item for _, item in self.items if isinstance(item, dict)]
+
+    def batches(self):
+        with self.lock:
+            return list(self.events)
+
+    def comments(self):
+        with self.lock:
+            return [item for _, item in self.items if isinstance(item, str)]
+
+    def wait_for(self, test, seconds=5.0):
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            if test():
+                return True
+            time.sleep(0.01)
+        return test()
+
+    def close(self):
+        self.sock.close()
+
+
+class Running:
+    def __init__(self, proc, telemetry_port, http_port):
+        self.proc = proc
+        self.telemetry_port = telemetry_port
+        self.http_port = http_port
+        self.opened = []
+
+    def sender(self):
+        sock = socket.create_connection(("127.0.0.1", self.telemetry_port), timeout=5)
+        self.opened.append(sock)
+        return sock
+
+    def page(self, read=True):
+        page = Page(self.http_port, read)
+        self.opened.append(page)
+        return page
+
+
+def start(*more, **pipes):
+    return subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
+                             "--http-port", "0", *more], stdout=subprocess.PIPE, text=True, **pipes)
+
+
+@pytest.fixture
+def running(request):
+    """The bridge as a process. With the parameter "lines": started with --launcher-lines -,
+    the launcher's part played on proc.stdin, the bridge's stderr on proc.stderr."""
+    if getattr(request, "param", None) == "lines":
+        proc = start("--launcher-lines", "-", stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    else:
+        proc = start()
+    try:
+        first, second = proc.stdout.readline().split(), proc.stdout.readline().split()
+        assert first[0] == "telemetry" and second[0] == "page", (first, second)
+        assert first[1].startswith("127.0.0.1:")
+        assert second[1].startswith("http://127.0.0.1:") and second[1].endswith("/?live=1")
+        run = Running(proc, int(first[1].rsplit(":", 1)[1]), int(second[1].split(":")[2].split("/")[0]))
+        yield run
+        for thing in run.opened:
+            thing.close()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def send(sock, *lines):
+    sock.sendall("".join(text + "\n" for text in lines).encode())
+
+
+def test_burst_gives_few_frames_and_the_last_line_wins(running):
+    sender = running.sender()
+    time.sleep(0.1)                 # the bridge has taken the telemetry connection
+    page = running.page()
+    assert page.wait_for(lambda: page.head is not None)
+    time.sleep(0.1)
+    for burst in range(5):          # 100 lines in about 80 ms
+        send(sender, *(line(burst * 20 + i + 1, force=burst * 20 + i + 1) for i in range(20)))
+        if burst < 4:
+            time.sleep(0.02)
+    assert page.wait_for(lambda: any(f["sim"]["seq"] == 100 for f in page.frames() if f["connected"]))
+    time.sleep(0.2)                 # nothing more may follow
+    frames = page.frames()
+    assert all(f["connected"] for f in frames)
+    assert 1 <= len(frames) <= 3
+    assert frames[-1]["sim"]["seq"] == 100 and frames[-1]["sim"]["force"] == 100
+    assert [f["sim"]["seq"] for f in frames] == sorted(f["sim"]["seq"] for f in frames)
+    assert "text/event-stream" in page.head
+    with page.lock:
+        times = [at for at, item in page.items if isinstance(item, dict)]
+    assert all(b - a >= 0.03 for a, b in zip(times, times[1:]))    # 50 ms apart, less reader jitter
+
+
+def test_silence_gives_idle_comments_and_no_frame(running):
+    sender = running.sender()
+    time.sleep(0.1)
+    page = running.page()
+    assert page.wait_for(lambda: page.head is not None)
+    time.sleep(0.1)
+    send(sender, line(1))
+    assert page.wait_for(lambda: len(page.frames()) == 1)
+    time.sleep(2.3)
+    assert len(page.frames()) == 1
+    assert page.comments() and set(page.comments()) == {": idle"}
+    assert 1 <= len(page.comments()) <= 3
+
+
+def test_no_telemetry_is_told_to_a_new_page_client(running):
+    page = running.page()
+    assert page.wait_for(lambda: page.frames() == [{"v": 1, "connected": False}])
+    time.sleep(1.3)
+    assert page.frames() == [{"v": 1, "connected": False}]      # said once, then only idle
+    assert ": idle" in page.comments()
+
+
+def test_sender_close_then_a_second_sender(running):
+    page = running.page()
+    assert page.wait_for(lambda: len(page.frames()) == 1)       # connected: false at the start
+    first = running.sender()
+    time.sleep(0.1)
+    send(first, line(900, force=9))
+    assert page.wait_for(lambda: len(page.frames()) == 2)
+    assert page.frames()[1]["sim"]["seq"] == 900
+    first.close()
+    assert page.wait_for(lambda: len(page.frames()) == 3)
+    assert page.frames()[2] == {"v": 1, "connected": False}
+
+    second = running.sender()       # a new hand-sim: seq starts again
+    time.sleep(0.1)
+    assert len(page.frames()) == 3  # the old line is not sent again as if it were new
+    send(second, line(1, force=5))
+    assert page.wait_for(lambda: len(page.frames()) == 4)
+    last = page.frames()[3]
+    assert last["connected"] and last["sim"]["seq"] == 1 and last["sim"]["force"] == 5
+    assert (last["bad"], last["skipped"]) == (0, 0)
+
+    late = running.page()           # connects while telemetry is up: first frame with the next line
+    assert late.wait_for(lambda: late.head is not None)
+    time.sleep(0.2)
+    assert late.frames() == []
+    send(second, line(3))
+    assert late.wait_for(lambda: len(late.frames()) == 1)
+    assert late.frames()[0]["sim"]["seq"] == 3
+
+
+def test_a_new_telemetry_connection_replaces_the_old(running):
+    page = running.page()
+    first = running.sender()
+    time.sleep(0.1)
+    send(first, line(1))
+    second = running.sender()
+    time.sleep(0.1)
+    send(second, line(1, force=77))
+    assert page.wait_for(lambda: any(f.get("sim", {}).get("force") == 77 for f in page.frames()))
+    first.settimeout(2)
+    try:
+        got = first.recv(16)
+    except ConnectionResetError:    # closed while a line of ours was still unread: also nothing sent
+        got = b""
+    assert got == b""               # closed by the bridge, nothing sent first
+
+
+def test_client_that_never_reads_does_not_stop_another(running):
+    deaf = running.page(read=False)
+    page = running.page()
+    sender = running.sender()
+    time.sleep(0.1)
+    until = time.monotonic() + 0.6
+    seq = 0
+    while time.monotonic() < until:
+        seq += 1
+        send(sender, line(seq, joints=[seq % 900] * 5))
+        time.sleep(0.005)
+    assert page.wait_for(lambda: any(f.get("sim", {}).get("seq") == seq for f in page.frames()))
+    assert len([f for f in page.frames() if f["connected"]]) >= 5
+    assert deaf.sock.fileno() >= 0
+
+
+def test_bridge_sends_nothing_to_the_telemetry_socket(running):
+    page = running.page()
+    sender = running.sender()
+    time.sleep(0.1)
+    send(sender, line(1), "garbage", line(1), line(3))
+    assert page.wait_for(lambda: any(f.get("sim", {}).get("seq") == 3 for f in page.frames()))
+    assert page.frames()[-1]["bad"] == 2
+    sender.settimeout(0.5)
+    with pytest.raises(socket.timeout):
+        sender.recv(16)
+
+
+def test_only_the_page_and_the_stream_are_served(running):
+    base = f"http://127.0.0.1:{running.http_port}"
+    want = (ROOT / "host" / "dashboard.html").read_bytes()
+    for path in ("/", "/dashboard.html", "/?live=1"):
+        with urllib.request.urlopen(base + path, timeout=5) as reply:
+            assert reply.read() == want
+    for path in ("/bridge.py", "/../Makefile", "/stream/x"):
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(base + path, timeout=5)
+        assert error.value.code == 404
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(urllib.request.Request(base + "/", data=b"x", method="POST"), timeout=5)
+    assert error.value.code == 404
+
+
+def say(running, *lines):
+    """The launcher's part: whole lines on the bridge's stdin."""
+    running.proc.stdin.write("".join(text + "\n" for text in lines))
+    running.proc.stdin.flush()
+
+
+lines_only = pytest.mark.parametrize("running", ["lines"], indirect=True)
+
+
+@lines_only
+def test_launcher_lines_on_stdin_fill_sup_and_reach_the_page_as_events(running):
+    sender = running.sender()
+    time.sleep(0.1)
+    page = running.page()
+    assert page.wait_for(lambda: page.head is not None)
+    send(sender, line(1))
+    assert page.wait_for(lambda: len(page.frames()) == 1)
+    assert page.frames()[0]["sup"] is None                          # no status line yet
+
+    say(running, "launcher       12 ms  supervisor name open",
+        status(run="Failed", failReason="ForceStale", mode="HOLD_SAFE", target=2),
+        "@status {broken", "hand-sim: a line of its own",
+        events([step(10, 500)], lost=[7, 4, 7, 9]))
+    assert page.wait_for(lambda: page.frames()[-1]["sup"] is not None)   # due without a new telemetry line
+    frame = page.frames()[-1]
+    sup = frame["sup"]
+    assert 0 <= sup.pop("ageMs") < 1000
+    assert sup == {"runId": 7, "run": "Failed", "failReason": "ForceStale", "mode": "HOLD_SAFE", "target": 2,
+                   "refused": 0, "held": 0}
+    assert frame["sim"]["seq"] == 1 and frame["bad"] == 1           # the broken "@" line, nothing else
+    assert page.wait_for(lambda: len(page.batches()) == 1)
+    assert page.batches()[0]["lost"] == {"first": at(4), "last": at(9)}
+    assert seqs(page.batches()[0]) == [10] and "lateMs" not in page.batches()[0]
+
+    # Lateness on real clocks: the second batch's ticks say 200 ms later, it comes 1 s later.
+    say(running, events([step(11, 1000)]))
+    time.sleep(1.0)
+    say(running, events([step(12, 1020)]))
+    assert page.wait_for(lambda: len(page.batches()) == 3)
+    assert "lateMs" not in page.batches()[1]
+    assert 700 <= page.batches()[2]["lateMs"] <= 950
+    assert [seqs(b) for b in page.batches()] == [[10], [11], [12]]
+
+    late = running.page()                                           # a new page client gets what is held
+    assert late.wait_for(lambda: sum(len(b["events"]) for b in late.batches()) == 3)
+    assert [seq for b in late.batches() for seq in seqs(b)] == [10, 11, 12]
+    assert late.batches()[0]["lost"] == {"first": at(4), "last": at(9)}
+    assert late.batches()[-1]["lateMs"] == page.batches()[2]["lateMs"]   # as measured at its arrival
+
+    running.proc.stdin.close()                                      # the launcher is gone: sup stays and ages
+    time.sleep(0.6)
+    send(sender, line(3))
+    assert page.wait_for(lambda: page.frames()[-1]["sim"]["seq"] == 3)
+    assert page.frames()[-1]["sup"]["mode"] == "HOLD_SAFE" and page.frames()[-1]["sup"]["ageMs"] >= 1500
+    running.proc.kill()
+    other = running.proc.stderr.read()
+    assert other == "launcher       12 ms  supervisor name open\nhand-sim: a line of its own\n"
+
+
+@lines_only
+def test_events_reach_the_page_without_a_telemetry_connection(running):
+    page = running.page()
+    assert page.wait_for(lambda: page.frames() == [{"v": 1, "connected": False}])
+    say(running, status(), events([step(1, 100), step(2, 101)]))
+    assert page.wait_for(lambda: len(page.batches()) == 1)
+    assert seqs(page.batches()[0]) == [1, 2]
+    time.sleep(0.2)
+    assert page.frames() == [{"v": 1, "connected": False}]          # a frame still needs the simulator
+
+
+
+# Restart: POST /restart.
+
+FAILED = dict(runId=7, run="Failed", failReason="ForceStale", mode="HOLD_SAFE")
+
+
+def test_own_origin_is_the_address_the_request_was_sent_to_on_this_machine():
+    own = bridge.own_origin
+    assert own(None, "127.0.0.1:8600") and own(None, None)             # no Origin: not a cross-site request
+    assert own("http://127.0.0.1:8600", "127.0.0.1:8600")
+    assert own("http://127.0.0.1:8601", "127.0.0.1:8601")              # reached through a forwarded port
+    assert own("http://localhost:8601", "localhost:8601")
+    assert not own("http://127.0.0.1:8601", "127.0.0.1:8600")          # a page of another local server
+    assert not own("http://localhost:8600", "127.0.0.1:8600")
+    assert not own("http://evil.example", "127.0.0.1:8600")
+    assert not own("http://evil.example:8600", "evil.example:8600")    # a foreign name pointed at this machine
+    assert not own("https://127.0.0.1:8600", "127.0.0.1:8600")
+    assert not own("http://127.0.0.1", "127.0.0.1")                    # no port
+    assert not own("http://127.0.0.1:x", "127.0.0.1:x")
+    assert not own("http://127.0.0.1:8600", None)
+    assert not own("null", "127.0.0.1:8600")
+
+
+def test_restart_verdict_names_the_first_rule_that_fails():
+    sup = bridge.parse_status(status(**FAILED)[8:])
+    verdict = bridge.restart_verdict
+    assert verdict(sup, 0, True, 7, set()) is None
+    assert verdict(sup, bridge.RESTART_STATUS_MAX_AGE_MS, True, 7, set()) is None
+    assert verdict(sup, 0, False, 7, set()) == "launcher output ended"
+    assert verdict(None, 0, True, 7, set()) == "no fresh supervisor status"
+    assert verdict(sup, bridge.RESTART_STATUS_MAX_AGE_MS + 1, True, 7, set()) == "no fresh supervisor status"
+    assert verdict(sup, 0, True, 6, set()) == "run 6 is not the current run"
+    assert verdict(sup, 0, True, 8, {8}) == "run 8 is not the current run"
+    running_now = bridge.parse_status(status(run="Running")[8:])
+    assert verdict(running_now, 0, True, 7, set()) == "run 7 is not failed"
+    assert verdict(running_now, 0, True, 6, set()) == "run 6 is not the current run"
+    assert verdict(sup, 0, True, 7, {7}) == "restart already sent for run 7"
+    assert verdict(sup, 0, True, 7, {6}) is None
+
+
+def test_feed_restart_runs_the_command_once_per_run_id_and_forgets_a_failed_one():
+    clock = Clock()
+    ran = []
+    ok = [True]
+
+    def run(words):
+        ran.append(words)
+        return ok[0]
+
+    assert bridge.Feed("RecordedEmg").restart(7, run, clock) == (409, "no control route")
+    feed = bridge.Feed("RecordedEmg", ["cmd", "restart"])
+    assert feed.restart(7, run, clock) == (409, "launcher output ended")
+    feed.launcher(True)
+    assert feed.restart(7, run, clock) == (409, "no fresh supervisor status")
+    assert feed.take_launcher(status(**FAILED), clock)
+    clock.now += 1.2
+    assert feed.restart(7, run, clock) == (409, "no fresh supervisor status")      # stale
+    assert feed.take_launcher(status(**FAILED), clock)
+    assert ran == []
+
+    ok[0] = False
+    assert feed.restart(7, run, clock) == (502, "restart command failed")
+    ok[0] = True
+    assert feed.restart(7, run, clock) == (202, "")                                # the same id passes now
+    assert feed.restart(7, run, clock) == (409, "restart already sent for run 7")
+    assert ran == [["cmd", "restart"]] * 2
+
+    assert feed.take_launcher(status(runId=8), clock)                              # the new run, Running
+    assert feed.restart(7, run, clock) == (409, "run 7 is not the current run")
+    assert feed.restart(8, run, clock) == (409, "run 8 is not failed")
+    feed.launcher(False)
+    assert feed.restart(8, run, clock) == (409, "launcher output ended")
+    assert len(ran) == 2
+
+
+def test_two_requests_at_once_run_the_command_once():
+    feed = bridge.Feed("RecordedEmg", ["cmd"])
+    feed.launcher(True)
+    assert feed.take_launcher(status(**FAILED))
+    ran = []
+    inside = threading.Event()
+    go = threading.Event()
+
+    def slow(words):
+        ran.append(words)
+        inside.set()
+        go.wait(5)
+        return True
+
+    answers = []
+    first = threading.Thread(target=lambda: answers.append(feed.restart(7, slow)))
+    first.start()
+    assert inside.wait(5)
+    assert feed.restart(7, slow) == (409, "restart already sent for run 7")       # while the command runs
+    go.set()
+    first.join()
+    assert answers == [(202, "")] and len(ran) == 1
+
+
+def post(running, body, **headers):
+    """POST /restart: (status, answer as a dict)."""
+    request = urllib.request.Request(f"http://127.0.0.1:{running.http_port}/restart", data=body, method="POST",
+                                     headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=10) as reply:
+            return reply.status, json.loads(reply.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
+
+
+@pytest.fixture
+def restarting(tmp_path):
+    """The bridge with --launcher-lines - and a restart command that appends one line to
+    `running.ran`, or fails while the file `running.fail` exists."""
+    ran, fail = tmp_path / "ran", tmp_path / "fail"
+    script = tmp_path / "restart.py"
+    script.write_text("import os, sys\n"
+                      "if os.path.exists(sys.argv[2]): sys.exit(3)\n"
+                      "open(sys.argv[1], 'a').write('restart\\n')\n")
+    command = " ".join(f"'{part}'" for part in (sys.executable, script, ran, fail))
+    proc = start("--launcher-lines", "-", "--restart-command", command, stdin=subprocess.PIPE)
+    try:
+        first, second = proc.stdout.readline().split(), proc.stdout.readline().split()
+        run = Running(proc, int(first[1].rsplit(":", 1)[1]), int(second[1].split(":")[2].split("/")[0]))
+        run.ran, run.fail = ran, fail
+        yield run
+        for thing in run.opened:
+            thing.close()
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def runs(running):
+    return running.ran.read_text().count("\n") if running.ran.exists() else 0
+
+
+def test_post_restart_sends_once_for_the_failed_current_run(restarting):
+    assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "no fresh supervisor status"})
+    say(restarting, status(**FAILED))
+    time.sleep(0.2)
+    assert post(restarting, b'{"runId":6}') == (409, {"sent": False, "reason": "run 6 is not the current run"})
+    assert runs(restarting) == 0
+
+    restarting.fail.write_text("")
+    assert post(restarting, b'{"runId":7}') == (502, {"sent": False, "reason": "restart command failed"})
+    restarting.fail.unlink()
+    assert runs(restarting) == 0
+    own = f"http://127.0.0.1:{restarting.http_port}"
+    assert post(restarting, b'{"runId":7}', Origin=own) == (202, {"sent": True, "reason": ""})
+    assert runs(restarting) == 1
+    assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "restart already sent for run 7"})
+    assert runs(restarting) == 1
+
+    say(restarting, status(runId=8))
+    time.sleep(0.2)
+    assert post(restarting, b'{"runId":8}') == (409, {"sent": False, "reason": "run 8 is not failed"})
+    assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "run 7 is not the current run"})
+
+    say(restarting, status(**{**FAILED, "runId": 8}))
+    time.sleep(1.3)                                                 # no status line since: stale
+    assert post(restarting, b'{"runId":8}') == (409, {"sent": False, "reason": "no fresh supervisor status"})
+    say(restarting, status(**{**FAILED, "runId": 8}))
+    restarting.proc.stdin.close()                                   # the launcher is gone
+    time.sleep(0.2)
+    assert post(restarting, b'{"runId":8}') == (409, {"sent": False, "reason": "launcher output ended"})
+    assert runs(restarting) == 1
+
+
+@pytest.mark.parametrize("body", [b'{"runId":"7"}', b'{"runId":7.0}', b'{"runId":-1}', b'{"runId":true}', b'7',
+                                  b'{"runId":7,"x":1}', b'{"runId":7', b'{"runId":7}' + b" " * 60, b""])
+def test_post_restart_with_a_bad_body_or_a_foreign_origin_runs_nothing(restarting, body):
+    say(restarting, status(**FAILED))
+    time.sleep(0.2)
+    code, answer = post(restarting, body)
+    assert code == 400 and answer["sent"] is False
+    for origin in ("http://evil.example", f"http://localhost:{restarting.http_port}", "null",
+                   f"http://127.0.0.1:{restarting.http_port + 1}"):
+        assert post(restarting, b'{"runId":7}', Origin=origin) == (403, {"sent": False, "reason": "foreign origin"})
+    assert post(restarting, b'{"runId":7}', Origin="http://evil.example:8601",
+                Host="evil.example:8601") == (403, {"sent": False, "reason": "foreign origin"})
+    assert runs(restarting) == 0
+
+
+def test_post_restart_through_a_forwarded_port_of_this_machine_is_sent(restarting):
+    say(restarting, status(**FAILED))
+    time.sleep(0.2)
+    forwarded = f"127.0.0.1:{restarting.http_port + 1}"                # what the browser used; Host says so
+    assert post(restarting, b'{"runId":7}', Origin="http://" + forwarded,
+                Host=forwarded) == (202, {"sent": True, "reason": ""})
+    assert runs(restarting) == 1
+
+
+@lines_only
+def test_post_restart_without_a_restart_command_has_no_control_route(running):
+    say(running, status(**FAILED))
+    time.sleep(0.2)
+    assert post(running, b'{"runId":7}') == (409, {"sent": False, "reason": "no control route"})
+
+
+def test_restart_command_gets_none_of_the_launchers_lines(tmp_path):
+    """The command's stdin is not the bridge's: a command that reads its stdin takes nothing
+    from the launcher's stream."""
+    got = tmp_path / "got"
+    script = tmp_path / "read.py"
+    script.write_text("import sys\nopen(sys.argv[1], 'wb').write(sys.stdin.buffer.read())\n")
+    proc = start("--launcher-lines", "-", "--restart-command", f"'{sys.executable}' '{script}' '{got}'",
+                 stdin=subprocess.PIPE)
+    try:
+        first, second = proc.stdout.readline().split(), proc.stdout.readline().split()
+        run = Running(proc, int(first[1].rsplit(":", 1)[1]), int(second[1].split(":")[2].split("/")[0]))
+        say(run, status(**FAILED))
+        time.sleep(0.2)
+        assert post(run, b'{"runId":7}')[0] == 202
+        assert got.read_bytes() == b""
+        say(run, status(runId=8))
+        time.sleep(0.2)
+        assert post(run, b'{"runId":8}')[1]["reason"] == "run 8 is not failed"     # the stream is still read
+    finally:
+        proc.kill()
+        proc.wait()
