@@ -19,6 +19,13 @@ Fonts: every run waits until the page's font faces have ended loading (a virtual
 for the file:// runs, a wait on the probe for the live row), then checks that each face of
 FONT_FACES is loaded and that both families are drawn from the files in host/fonts/ (a text
 sample measures differently than in the fallback list alone).
+Accessibility (DD-10), on every row: the contrast of every text against what lies behind it
+(WCAG 2.x relative luminance, from the colours Chromium reports; opacity composed first, a hatch
+taken at its lighter stripe), the waiting outline, the tab stops with their focus ring, the one
+polite live region and the elements that have a transition. One run with ?hairline shows the
+contrast check failing. Runs with ?steps=1 read the sentences a session announces; two runs with
+reduced motion look for any duration above 0; three runs at 1279 px check the stacked layout
+(build/dashboard/narrow-<name>.png, as tall as the page) and one at 1280 px that nothing moved.
 Prints one line per check and ends with "dashboard  PASS" or "dashboard  FAIL".
 
 Chromium: the CHROME environment variable, else the newest build in the Playwright cache.
@@ -71,9 +78,9 @@ def find_chrome():
     return max(found)[1] if found else None
 
 
-def run_chrome(chrome, profile, *args):
+def run_chrome(chrome, profile, *args, size=(W, H)):
     cmd = [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run",
-           f"--user-data-dir={profile}", f"--window-size={W},{H}",
+           f"--user-data-dir={profile}", f"--window-size={size[0]},{size[1]}",
            "--force-device-scale-factor=1", f"--virtual-time-budget={FONT_WAIT_MS}", *args]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
@@ -185,6 +192,9 @@ ROWS = [
     ("6d", "running replay", "frame=5&replay=1", dict(
         source=REPLAY, replay=True, lit=5, cue=False, small=True, badge="ACTIVE", run="RUNNING",
         dim=False, hatch=False, panel=False)),
+    ("6e", "stale replay", "frame=5&replay=1&age=3", dict(
+        source="STALE · 3 s", replay=True, lit=None, cue=False, last="Last confirmed: ACTIVE, 3 s ago",
+        run="RUNNING", dim=True, hatch=True, panel=False)),
     ("11", "mode cue held", "frame=7&age=0.5", dict(
         source=FIXTURE, lit=2, cue=True, badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False,
         panel=False)),
@@ -348,6 +358,239 @@ def row_problems(p, want):
             bad.append(f"{name} leaves the hand region")
         if overlap(b, p["handBox"]):
             bad.append(f"{name} overlaps the hand")
+    return bad
+
+
+# Accessibility (DD-10).
+
+BODY_RATIO, LARGE_RATIO, RING_RATIO = 4.5, 3.0, 3.0
+# Large status text (3:1); every other text is body text (4.5:1).
+LARGE_TEXT = ("#mode-badge", "#force-value", "#incident-sentence", "#watermark", "#source-status")
+FAULT_STOPS = [f'#region-faults button "Fault {i}"' for i in range(1, 7)]
+MOVING = ["#mode-badge", "#region-hand"]     # the two 200 ms border colours of DD-11, nothing else
+SOURCE_SAID = {FIXTURE: "Source: live, fixture input", RECORDED: "Source: live, recorded EMG input",
+               REPLAY: "Telemetry replay", "DISCONNECTED": "Source: disconnected"}
+PENDING_SAID = "Run waiting: reset not yet confirmed"
+# What the scripted session announces, by script index (?steps=1 renders after every entry;
+# ?pressed=1 presses the button at 8, hence the second text there).
+SESSION_SAID = {
+    0: ["Source: live, fixture input. Mode: RELAX_SAFE. Run waiting"],
+    1: ["Mode: ACTIVE. Trial 7 started"],
+    3: ["Source: stale"],
+    5: ["Source: live, fixture input"],
+    6: ["Source: disconnected"],
+    7: ["Source: live, fixture input. Mode: HOLD_SAFE"],
+    8: ["Run failed: " + REASON, PENDING_SAID],
+    9: ["Source: disconnected"],
+    10: ["Source: live, fixture input"],
+    11: ["Source: live, recorded EMG input. Mode: RELAX_SAFE"],
+    12: ["Mode: ACTIVE. Trial 8 started"],
+}
+
+
+def session_said(last, pressed=True):
+    out = []
+    for i in range(last + 1):
+        out += SESSION_SAID.get(i, [])[:None if pressed else 1]
+    return out
+
+
+# (name, switches, expected texts in order)
+SAID_RUNS = [
+    ("whole session, restart pressed", "frame=12&pressed=1&steps=1", session_said(12)),
+    ("failed, then 3 s without a frame", "frame=8&age=3&steps=1", session_said(8, pressed=False) + ["Source: stale"]),
+    ("replay", "frame=5&replay=1&steps=1",
+     ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started", "Source: stale",
+      "Telemetry replay"]),
+]
+HAIRLINE = ("frame=1&hairline=trial", "#trial")    # the contrast check must report this element
+CALM_ROWS = [REDUCED_MOTION, "frame=8"]            # runs with reduced motion
+NARROW_W, WIDE_W, NARROW_H = 1279, 1280, 900
+NARROW_ROWS = [("running", "frame=1", dict(source=FIXTURE, run="RUNNING", panel=False)),
+               ("failed", "frame=8", dict(source=FIXTURE, run="FAILED: " + REASON, panel=True, restart_disabled=False)),
+               ("replay", "frame=5&replay=1", dict(source=REPLAY, replay=True, run="RUNNING", panel=False))]
+# Below 1280 px, top to bottom (DD-10: status, hand, incident, controls, diagnostics).
+STACK_GROUPS = [("status", ["region-source", "mode-row", "run-row"]),
+                ("hand", ["hand-stage", "gesture-block", "force-row"]),
+                ("incident", ["region-incident"]),
+                ("controls", ["fail-panel", "region-faults"]),
+                ("diagnostics", ["region-diagnostics"])]
+
+
+def colour(text):
+    """(r, g, b, alpha) of a computed colour, as Chromium prints it."""
+    m = re.fullmatch(r"rgba?\(([^)]*)\)", text.strip())
+    if not m:
+        raise ValueError(f"colour {text!r} not understood")
+    parts = [float(x) for x in re.split(r"[,/\s]+", m.group(1).strip())]
+    return (parts[0], parts[1], parts[2], parts[3] if len(parts) > 3 else 1.0)
+
+
+def paint(top, alpha, base):
+    return tuple(t * alpha + b * (1 - alpha) for t, b in zip(top[:3], base))
+
+
+def luminance(rgb):
+    """WCAG 2.x relative luminance."""
+    lin = [c / 255 for c in rgb]
+    lin = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in lin]
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+
+
+def contrast(a, b):
+    hi, lo = sorted((luminance(a), luminance(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def backdrop(layers):
+    """The colour behind an element: its layers (nearest first) painted from the canvas up. A
+    striped background counts as its lighter stripe."""
+    base = (255.0, 255.0, 255.0)
+    for layer in reversed(layers):
+        c = colour(layer["colour"])
+        base = paint(c, c[3] * layer["opacity"], base)
+        if layer["image"] != "none":
+            stops = [colour(m) for m in re.findall(r"rgba?\([^)]*\)", layer["image"])]
+            if not stops:
+                raise ValueError(f"background {layer['image']!r} not understood")
+            base = max((paint(c, c[3] * layer["opacity"], base) for c in stops), key=luminance)
+    return base
+
+
+def contrast_problems(p):
+    """Returns (problems, lowest), lowest = {"body": (ratio, element), "large": (ratio, element)}."""
+    bad, lowest = [], {}
+    for t in p["a11y"]["texts"]:
+        kind = "large" if t["element"].startswith(LARGE_TEXT) else "body"
+        need = LARGE_RATIO if kind == "large" else BODY_RATIO
+        if t["covered"]:
+            bad.append(f'{t["element"]} lies under {", ".join(t["covered"])}')
+        try:
+            ground = backdrop(t["layers"])
+            c = colour(t["colour"])
+            ratio = contrast(paint(c, c[3] * t["opacity"], ground), ground)
+        except ValueError as error:
+            bad.append(f'{t["element"]}: {error}')
+            continue
+        if kind not in lowest or ratio < lowest[kind][0]:
+            lowest[kind] = (ratio, t["element"])
+        if ratio < need:
+            bad.append(f'contrast {t["element"]} {ratio:.2f}:1 ({kind} text, {need:g}:1)')
+    return bad, lowest
+
+
+def expected_stops(want):
+    """Tab order of a row: source bar, restart when enabled, fault buttons left to right."""
+    stops = ["#source-status"]
+    if want.get("panel") and not want.get("restart_disabled", True):
+        stops.append("#restart")
+    if not want.get("replay") and not want.get("faults_disabled"):
+        stops += FAULT_STOPS
+    return stops
+
+
+def a11y_problems(p, want, wide=True):
+    """Waiting outline, tab stops and focus ring, live region and transitions against a row."""
+    a = p["a11y"]
+    bad = []
+
+    def same(name, got, exp):
+        if got != exp:
+            bad.append(f"{name} {got!r}, expected {exp!r}")
+
+    waiting = want["run"] in ("WAITING", PENDING)
+    line = a["runLineOutline"]
+    if waiting:
+        if line["style"] != "solid" or line["width"] < 2 or line["colour"] != a["mutedColour"]:
+            bad.append(f"waiting run line outline {line}, expected solid, 2 px or more, {a['mutedColour']}")
+    else:
+        same("run line outline", line["style"], "none")
+
+    stops = a["tabStops"]
+    same("tab order", [t["element"] for t in stops], expected_stops(want))
+    same("tabindex values", sorted({t["tabIndex"] for t in stops}), [0])
+    last_y = None
+    for t in stops:
+        ring, box = t["ring"], t["box"]
+        if not t["focused"]:
+            bad.append(f'{t["element"]} does not take focus')
+        if ring["style"] != "solid" or ring["width"] < 2:
+            bad.append(f'focus ring of {t["element"]}: {ring["style"]} {ring["width"]:g} px')
+        try:
+            c = colour(ring["colour"])[:3]
+            surface = backdrop(ring["surface"])
+            ground = backdrop(ring["surface"][-1:])
+            for name, under in (("ground", ground), ("its surface", surface)):
+                if contrast(c, under) < RING_RATIO:
+                    bad.append(f'focus ring of {t["element"]} {contrast(c, under):.2f}:1 against {name}')
+        except ValueError as error:
+            bad.append(f'focus ring of {t["element"]}: {error}')
+        if ring["clippedBy"]:
+            bad.append(f'focus ring of {t["element"]} clipped by {", ".join(ring["clippedBy"])}')
+        if box["x"] - ring["reach"] < 0 or box["y"] - ring["reach"] < 0 or (
+                not wide and box["x"] + box["w"] + ring["reach"] > a["clientWidth"]):
+            bad.append(f'focus ring of {t["element"]} leaves the page')
+        if last_y is not None and box["y"] + EPS < last_y and box["y"] + box["h"] <= last_y + EPS:
+            bad.append(f'{t["element"]} is drawn above the stop before it')
+        last_y = box["y"]
+
+    live = a["live"]
+    same("live regions", (live["regions"], live["politeness"]), (["#live-region"], ["polite"]))
+    if live["box"]["w"] > 1 or live["box"]["h"] > 1:
+        bad.append(f"live region is drawn: {live['box']}")
+    # One render per row (two more when the button is pressed): the last text names the source,
+    # unless the press came last.
+    said = "Source: stale" if want["source"].startswith("STALE") else SOURCE_SAID[want["source"]]
+    pressed = want["run"] == PENDING
+    if (not live["text"].startswith(said) and not (pressed and live["text"] == PENDING_SAID)
+            or live["log"][-1:] != [live["text"]] or (pressed and PENDING_SAID not in live["log"])):
+        bad.append(f"live region {live['text']!r} (log {live['log']!r}), expected to start with {said!r}"
+                   + (f", after {PENDING_SAID!r}" if pressed else ""))
+    if re.search(r"\d s\b", " ".join(live["log"])):
+        bad.append(f"an age was announced: {live['log']!r}")
+    if wide:
+        same("elements with a transition or animation", sorted(a["moving"]), MOVING)
+    return bad
+
+
+def stack_problems(p, want):
+    """The stacked layout of a run below 1280 px."""
+    a = p["a11y"]
+    bad = []
+    width = a["clientWidth"]
+    if p["innerWidth"] != NARROW_W:
+        bad.append(f"viewport {p['innerWidth']} px wide")
+    if p["scrollWidth"] > width:
+        bad.append(f"page scrolls sideways: {p['scrollWidth']} px in {width} px")
+    boxes = {b["id"]: b for b in a["stack"]}
+    floor = 0
+    for _group, ids in STACK_GROUPS:
+        for name in ids:
+            b = boxes[name]
+            shown = want["panel"] if name == "fail-panel" else True
+            if b["rendered"] != shown:
+                bad.append(f"{name} {'not ' if shown else ''}shown")
+            if not b["rendered"]:
+                continue
+            box = b["box"]
+            if box["y"] < floor - EPS:
+                bad.append(f"{name} starts at {box['y']:g}, above the end of the part before it ({floor:g})")
+            if box["x"] < -EPS or box["x"] + box["w"] > width + EPS:
+                bad.append(f"{name} leaves the page sideways")
+            floor = box["y"] + box["h"]
+    stage = boxes["hand-stage"]["box"]
+    for over in a["overStage"]:
+        if over["rendered"] and not inside(over["box"], stage):
+            bad.append(f"{over['id']} leaves the hand stage")
+    same_watermark = [o["rendered"] for o in a["overStage"] if o["id"] == "watermark"] == [bool(want.get("replay"))]
+    if not same_watermark:
+        bad.append("watermark shown or hidden wrongly")
+    small = p["smallestText"]
+    if small is None or small["px"] < 18:
+        bad.append(f"smallest text {small}")
+    st = p["status"]
+    if st["source-status"]["text"] != want["source"] or st["run-line"]["text"] != want["run"]:
+        bad.append(f"texts {st['source-status']['text']!r}, {st['run-line']['text']!r}")
     return bad
 
 
@@ -719,6 +962,25 @@ def live_problems(chrome):
                 if small is None or small["px"] < 18:
                     bad.append(f"{step}: smallest text {small}")
                 shot("state-live-sup.png")
+                # The Tab key itself, from nothing focused: source bar, restart, six faults. Between
+                # two rounds headless Chromium rests on the page itself (no element), once.
+                walk = []
+                cdp.call("Emulation.setFocusEmulationEnabled", enabled=True)
+                for _ in range(11):
+                    for kind in ("keyDown", "keyUp"):
+                        cdp.call("Input.dispatchKeyEvent", type=kind, key="Tab", code="Tab",
+                                 windowsVirtualKeyCode=9, nativeVirtualKeyCode=9)
+                    at = cdp.call("Runtime.evaluate", returnByValue=True, expression=
+                                  "document.activeElement === document.body ? '(page)' : "
+                                  "document.activeElement.id || document.activeElement.textContent.slice(0, 20)")
+                    walk.append(at["result"].get("value"))
+                stops = ["source-status", "restart"] + [f"Fault {i}" for i in range(1, 7)]
+                same(step, "Tab key order", walk, ((["(page)"] + stops) * 2)[:11])
+                cdp.call("Runtime.evaluate", expression="document.activeElement.blur()")
+                said = p["a11y"]["live"]["log"]
+                same(step, "first announcement", said[:1], ["Source: disconnected. Mode: no data"])
+                same(step, "mode and failure announced",
+                     [text for text in said if text.endswith("Mode: HOLD_SAFE. Run failed: " + REASON)] != [], True)
 
                 # The restart button on the live feed: one POST to the bridge for the run it was
                 # pressed on, none when the stream opens again, a refusal shown in words.
@@ -795,6 +1057,13 @@ def live_problems(chrome):
                 same(step, "hand dimmed", p["handOpacity"] < 1, False)
                 same(step, "lost rows kept", [r["text"] for r in p["events"] if "lost" in r["classes"]], [LOST])
                 shot("state-live-sup-stale.png")
+                said = p["a11y"]["live"]["log"]
+                same(step, "one live region", p["a11y"]["live"]["regions"], ["#live-region"])
+                same(step, "trial 5 announced", [text for text in said if "Trial 5 started" in text] != [], True)
+                same(step, "pending announced", PENDING_SAID in said, True)
+                same(step, "ages, forces or rows announced", [text for text in said if re.search(r"\d s\b|\d{3}", text)], [])
+                if len(said) > 30:
+                    bad.append(f"{step}: {len(said)} announcements in one short session: {said[-6:]!r}")
                 sender.stop()
                 sender = None
             finally:
@@ -812,7 +1081,7 @@ def live_problems(chrome):
         work.cleanup()
     shown = (f"{len(FONT_FACES)} faces loaded through the bridge, both families drawn | {RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
              f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
-             f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | restart pressed: 1 sent, WAITING, none "
+             f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | Tab key: source bar, restart, six faults | announced without ages | restart pressed: 1 sent, WAITING, none "
              f"on reopen | Trial 5 started | refused: run 5 is not failed | then status stale, last confirmed")
     return bad, shown
 
@@ -843,6 +1112,24 @@ def main():
 
         calm = read_probe(run_chrome(chrome, profile, "--force-prefers-reduced-motion", "--dump-dom",
                                      PAGE.as_uri() + "?" + REDUCED_MOTION + "&probe=1"))
+        calm_rows = [read_probe(run_chrome(chrome, profile, "--force-prefers-reduced-motion", "--dump-dom",
+                                           PAGE.as_uri() + "?" + switches + "&probe=1")) for switches in CALM_ROWS]
+        said_runs = [read_probe(run_chrome(chrome, profile, "--dump-dom", PAGE.as_uri() + "?" + switches + "&probe=1"))
+                     for _name, switches, _want in SAID_RUNS]
+        hairline = read_probe(run_chrome(chrome, profile, "--dump-dom", PAGE.as_uri() + "?" + HAIRLINE[0] + "&probe=1"))
+        narrow = []
+        for name, switches, _want in NARROW_ROWS:
+            row_url = PAGE.as_uri() + "?" + switches
+            narrow_probe = read_probe(run_chrome(chrome, profile, "--dump-dom", row_url + "&probe=1",
+                                                 size=(NARROW_W, NARROW_H)))
+            narrow_shot = OUT_DIR / f"narrow-{name}.png"
+            if narrow_shot.exists():
+                narrow_shot.unlink()
+            tall = max(NARROW_H, int(narrow_probe["scrollHeight"])) if narrow_probe else NARROW_H
+            run_chrome(chrome, profile, f"--screenshot={narrow_shot}", row_url, size=(NARROW_W, tall))
+            narrow.append((narrow_probe, narrow_shot, tall))
+        wide = read_probe(run_chrome(chrome, profile, "--dump-dom", PAGE.as_uri() + "?" + ROWS[0][2] + "&probe=1",
+                                     size=(WIDE_W, NARROW_H)))
 
     probe = read_probe(dom)
     if probe is None:
@@ -902,12 +1189,20 @@ def main():
           f"{size[0]}x{size[1]} at {SHOT.relative_to(ROOT)}" if size
           else f"not written (exit {shot.returncode})")
 
+    lowest, tab_orders, rows_ok = {}, {}, failed
     for (row, name, switches, want), (row_probe, row_shot) in zip(ROWS, rows):
         if row_probe is None:
             check(f"row {row} {name}", False, f"no probe output for ?{switches}")
             continue
         bad = (font_problems(row_probe) + row_problems(row_probe, want) + identity_problems(row_probe, want) +
-               event_problems(row_probe, want))
+               event_problems(row_probe, want) + a11y_problems(row_probe, want))
+        contrast_bad, row_lowest = contrast_problems(row_probe)
+        bad += contrast_bad
+        for kind, (ratio, element) in row_lowest.items():
+            if kind not in lowest or ratio < lowest[kind][0]:
+                lowest[kind] = (ratio, element, row)
+        if tuple(expected_stops(want)) not in tab_orders:
+            tab_orders[tuple(expected_stops(want))] = row
         if not row_shot.exists() or png_size(row_shot) != (W, H):
             bad.append(f"screenshot {row_shot.name} not written")
         shown = want["source"] + " | " + want.get("badge", want.get("last", "")) + " | " + want["run"]
@@ -934,6 +1229,59 @@ def main():
         got = (calm["badgeTransition"], calm["handRegionTransition"], "mode-cue" in calm["classes"])
         check("reduced motion", got == ("0s", "0s", True) and not font_problems(calm),
               "; ".join(font_problems(calm)) or f"badge transition {got[0]}, hand region {got[1]}, outline {'kept' if got[2] else 'missing'}")
+
+    rows_ok = failed == rows_ok
+    check("contrast", rows_ok and len(lowest) == 2, "lowest over all rows: " + "; ".join(
+        f"{kind} text {ratio:.2f}:1 at {element} in row {row} ({LARGE_RATIO if kind == 'large' else BODY_RATIO:g}:1)"
+        for kind, (ratio, element, row) in sorted(lowest.items())) if rows_ok else "see the rows above")
+    if hairline is None:
+        check("contrast check fails when it must", False, f"no probe output for ?{HAIRLINE[0]}")
+    else:
+        hairline_bad, _ = contrast_problems(hairline)
+        check("contrast check fails when it must",
+              len(hairline_bad) == 1 and hairline_bad[0].startswith(f"contrast {HAIRLINE[1]} "),
+              f"?{HAIRLINE[0]} reports: " + ("; ".join(hairline_bad) or "nothing"))
+    short = lambda stop: stop.split('"')[1] if '"' in stop else stop
+    check("tab order", rows_ok, "; ".join(
+        f"row {row}: " + " → ".join(short(stop) for stop in stops) for stops, row in tab_orders.items())
+        + "; ring 2 px solid, 3:1 or more, not clipped" if rows_ok else "see the rows above")
+
+    for (name, switches, want), said_probe in zip(SAID_RUNS, said_runs):
+        got = said_probe["a11y"]["live"]["log"] if said_probe else None
+        check(f"announced, {name}", got == want,
+              " | ".join(got) if got == want else f"?{switches}: {got!r}, expected {want!r}")
+
+    moving = [None if calm_probe is None else calm_probe["a11y"]["moving"] for calm_probe in calm_rows]
+    check("reduced motion, every element", all(m == [] for m in moving),
+          f"reduced motion: 0 elements with a duration (?{', ?'.join(CALM_ROWS)})" if all(m == [] for m in moving)
+          else f"with a duration: {moving!r}")
+
+    for (name, switches, want), (narrow_probe, narrow_shot, tall) in zip(NARROW_ROWS, narrow):
+        if narrow_probe is None:
+            check(f"{NARROW_W} px {name}", False, f"no probe output for ?{switches}")
+            continue
+        contrast_bad, _ = contrast_problems(narrow_probe)
+        bad = (font_problems(narrow_probe) + stack_problems(narrow_probe, want) +
+               a11y_problems(narrow_probe, want, wide=False) + contrast_bad)
+        if not narrow_shot.exists() or png_size(narrow_shot) != (NARROW_W, tall):
+            bad.append(f"screenshot {narrow_shot.name} not written")
+        boxes = {b["id"]: b for b in narrow_probe["a11y"]["stack"]}
+        order = " → ".join(f"{group} ({', '.join(n for n in ids if boxes[n]['rendered'])})" for group, ids in STACK_GROUPS)
+        small = narrow_probe["smallestText"]
+        check(f"{NARROW_W} px {name}", not bad,
+              f"{order}; {narrow_probe['scrollWidth']} px wide in {narrow_probe['a11y']['clientWidth']} px, no sideways "
+              f"scroll; {narrow_probe['scrollHeight']} px tall; smallest text {small['px']:g} px; "
+              f"{narrow_shot.relative_to(ROOT)}" if not bad else "; ".join(bad))
+
+    base = rows[0][0]
+    if wide is None or base is None:
+        check(f"{WIDE_W} px unchanged", False, "no probe output")
+    else:
+        moved = [key for key in ("frame", "regions", "status") if wide[key] != base[key]]
+        moved += ["stack"] if wide["a11y"]["stack"] != base["a11y"]["stack"] else []
+        check(f"{WIDE_W} px unchanged", not moved and wide["innerWidth"] == WIDE_W,
+              f"at {wide['innerWidth']} px wide the frame is {wide['frame']['w']:g}x{wide['frame']['h']:g} and every "
+              f"box is where it is at {W} px" if not moved else "differs from the 1920 px row in " + ", ".join(moved))
 
     live_bad, live_shown = live_problems(chrome)
     check("row live bridge feed", not live_bad, live_shown if not live_bad else "; ".join(live_bad))

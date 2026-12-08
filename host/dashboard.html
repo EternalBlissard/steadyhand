@@ -69,6 +69,17 @@ html, body {
 ::-webkit-scrollbar-track { background: var(--ground); }
 ::-webkit-scrollbar-thumb { background: var(--hairline); }
 :focus-visible { outline: 2px solid var(--mode-relax-safe); outline-offset: 2px; }
+/* The live region (DD-10): read out, never drawn, takes no room. */
+#live-region {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 /* Frame: one fixed 1920x1080 grid, four regions (the right column holds two). */
 #frame {
@@ -213,7 +224,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   letter-spacing: 0.08em;
   white-space: nowrap;
   color: var(--text);
-  opacity: 0.22;
+  opacity: 0.38;   /* 3:1 or more against the ground and against the stale hatch (DD-10); 0.22 gave 1.85:1 */
   transform: rotate(-12deg);
 }
 
@@ -310,7 +321,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   outline-offset: -4px;
 }
 @media (prefers-reduced-motion: reduce) {
-  #mode-badge, #region-hand { transition: none; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
 }
 
 .replay #watermark { display: flex; }
@@ -319,7 +330,8 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
 .wrist-lit #gesture-caption, .no-prediction #gesture-caption { display: block; }
 .state-recovering.source-live #mode-progress { display: block; }
 
-.run-waiting #run-line { color: var(--muted); }
+/* Waiting, and a restart not yet confirmed: the run line is outlined (DD-10: not by colour alone). */
+.run-waiting #run-line { color: var(--muted); outline: 2px solid var(--muted); outline-offset: calc(var(--s1) / 2); }
 .run-failed #run-line  { color: var(--mode-failed); }
 .run-failed #fail-panel { display: flex; }
 .restart-pending #run-line { color: var(--text); }
@@ -346,6 +358,36 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   outline-offset: -2px;
 }
 .source-disconnected #source-status { color: var(--mode-failed); }
+
+/* Below 1280 px (DD-10): one column, the page scrolls down and never sideways. Order: status
+   (source bar, mode row, run row), hand (stage, prediction, force), incident, controls (fail
+   panel, fault toolbar), diagnostics. The hand region gives up its box so that its rows can be
+   ordered around the incident; its border and the mode-change outline move to the hand stage. */
+@media (max-width: 1279px) {
+  #frame { width: 100%; height: auto; overflow: visible; display: flex; flex-direction: column; }
+  #region-hand { display: contents; }
+  #region-source      { order: 1; flex-wrap: wrap; gap: var(--s1) var(--s3); min-height: var(--source-h); padding: var(--s1) var(--s4); }
+  #mode-row           { order: 2; flex-wrap: wrap; padding: var(--s3) var(--s4) 0; }
+  #run-row            { order: 3; padding: var(--s2) var(--s4) 0; }
+  #hand-stage         { order: 4; flex: none; height: 480px; margin: var(--s3) var(--s4) 0; overflow: hidden; border: 1px solid var(--hairline); }
+  #gesture-block      { order: 5; padding: var(--s2) var(--s4) 0; }
+  #force-row          { order: 6; padding: var(--s2) var(--s4) var(--s4); border-bottom: 1px solid var(--hairline); }
+  #region-incident    { order: 7; }
+  #fail-panel         { order: 8; flex-wrap: wrap; padding: var(--s3) var(--s4); }
+  #region-faults      { order: 9; flex-wrap: wrap; min-height: var(--faults-h); padding: var(--s3) var(--s4); }
+  #region-diagnostics { order: 10; overflow: visible; }
+  .source-live #hand-stage { border-color: var(--mode-c); }
+  .mode-cue #hand-stage {
+    outline: 3px solid color-mix(in srgb, var(--mode-c) 55%, var(--text));
+    outline-offset: -4px;
+  }
+  #header-line { white-space: normal; }
+  #fixed-chips, #gesture-row { flex-wrap: wrap; }
+  .chip { white-space: normal; }
+  #region-faults button { flex: 1 1 160px; }
+  #events { margin-bottom: var(--s1); }   /* keeps the list clear of the floor renderEvents() fits it to */
+  #events li { white-space: pre-wrap; }
+}
 </style>
 </head>
 <body>
@@ -355,8 +397,8 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
     <div>
       <div id="header-line">steadyhand · prosthetic-hand safety supervisor on QNX · SIMULATION</div>
       <div class="pair">
-        <span class="label">Source</span>
-        <span id="source-status"></span>
+        <span class="label" id="source-label">Source</span>
+        <span id="source-status" tabindex="0" role="group" aria-labelledby="source-label source-status"></span>
       </div>
     </div>
     <div id="fixed-chips">
@@ -420,6 +462,7 @@ h2.label { margin: 0 0 var(--s2) 0; font-weight: 500; }
   </footer>
 
 </div>
+<div id="live-region" aria-live="polite" aria-atomic="true"></div>
 <pre id="probe" hidden></pre>
 
 <script>
@@ -769,6 +812,24 @@ function applyFrame(frame, nowMs) {
   if (view.trial === null || frame.runId > view.trial) view.trial = frame.runId;
 }
 
+// Announcements (DD-10). #live-region is the one polite live region of the page; announce() is
+// the only code that writes it and render() its only caller. One sentence per kind (source,
+// mode, run), written only when that sentence differs from the last one of its kind; kinds that
+// change in the same render go out as one text, source first. Never an age, a force or joint
+// value or an event row.
+const said = { source: "", mode: "", run: "", log: [] };
+function announce(now) {
+  const changed = [];
+  for (const kind of ["source", "mode", "run"]) {
+    if (now[kind] === said[kind]) continue;
+    said[kind] = now[kind];
+    if (now[kind]) changed.push(now[kind]);
+  }
+  if (changed.length === 0) return;
+  $("live-region").textContent = changed.join(". ");
+  if (query.get("probe") === "1") said.log.push(changed.join(". "));   // for tests/check_dashboard.py
+}
+
 function sourceState(nowMs) {
   if (!view.connected) return "disconnected";   // wins over stale
   return nowMs - view.frameAt > STALE_AFTER_MS ? "stale" : "live";
@@ -817,6 +878,18 @@ function render(nowMs) {
   for (const b of faultButtons) b.disabled = pending;
   if (LIVE_FEED) renderSim(f ? f.sim : null, source, noSup);
   renderEvents();
+  announce({
+    source: source === "stale" ? "Source: stale" : source === "disconnected" ? "Source: disconnected" :
+      replay ? "Telemetry replay" :
+      "Source: live, " + (SOURCES[f.source] ? SOURCES[f.source].replace("LIVE · ", "") : String(f.source)),
+    mode: noSup ? "Mode: no data" : f ? "Mode: " + mode.label : "",
+    // The reason without the age a stale status gives it on the page.
+    run: pending ? "Run waiting: reset not yet confirmed" :
+      failed ? "Run failed: " + (noSup ? NO_REASON : failWords) :
+      run.cls === "run-waiting" ? "Run waiting" :
+      run.cls === "run-running" ? (view.trial === null ? "" : "Trial " + view.trial + " started") :
+      run.label ? "Run: " + run.label : "",
+  });
 }
 
 // Live feed only, called by render() only: force, finger outlines and the diagnostics rows.
@@ -889,7 +962,8 @@ const feed = (entry) => (query.get("replay") === "1" ? { ...entry, replay: true 
 if (query.has("frame")) {
   // Capture: apply the script up to ?frame on a virtual clock (one entry per second) and stop.
   // ?age=<s> adds time after the last entry; ?pressed=1 presses the button on the first live
-  // FAILED frame.
+  // FAILED frame; ?steps=1 renders after every entry, as the playing page does (the
+  // announcements of a session can then be read from the probe).
   const last = Math.min(Math.max(parseInt(query.get("frame"), 10) || 0, 0), SCRIPT.length - 1);
   let now = 0;
   clock = () => now;
@@ -902,6 +976,7 @@ if (query.has("frame")) {
       requestRestart();
       press = false;
     }
+    if (query.get("steps") === "1") render(now);
   }
   now += (parseFloat(query.get("age")) || 0) * 1000;
   render(now);
@@ -993,6 +1068,111 @@ function fontProbe() {
     drawn,
   };
 }
+// Accessibility facts (DD-10) for the check: every text with its colour and what lies behind
+// it, the tab stops in order with the focus ring each one gets, the live region, the elements
+// that have a transition or animation, and the boxes that stack below 1280 px.
+function probeA11y() {
+  const box = (e) => {
+    const r = e.getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height };
+  };
+  const rendered = (e) => {
+    const r = e.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const name = (e) => {
+    if (e.id) return "#" + e.id;
+    const owner = e.parentElement ? e.parentElement.closest("[id]") : null;
+    return (owner ? "#" + owner.id + " " : "") + e.tagName.toLowerCase() +
+      (e.children.length === 0 && e.textContent.trim() ? ' "' + e.textContent.trim().slice(0, 28) + '"' : "");
+  };
+  const opacity = (e) => {   // the element's own and every ancestor's
+    let o = 1;
+    for (let n = e; n; n = n.parentElement) o *= parseFloat(getComputedStyle(n).opacity);
+    return o;
+  };
+  const layer = (e) => {
+    const s = getComputedStyle(e);
+    return { element: name(e), colour: s.backgroundColor, image: s.backgroundImage, opacity: opacity(e) };
+  };
+  const painted = (l) => l.image !== "none" || !/^rgba\(.*, 0\)$|^transparent$/.test(l.colour);
+  const positioned = (e) => getComputedStyle(e).position !== "static";
+  // Backgrounds behind an element, nearest first: its own and its ancestors', and before them
+  // any positioned box drawn under it that is not an ancestor (the hatch under the watermark).
+  // `covered` names positioned boxes drawn over it.
+  const behind = (e) => {
+    const r = e.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    const under = [], covered = [];
+    for (const x of $("frame").querySelectorAll("*")) {
+      if (x === e || x.contains(e) || e.contains(x) || !positioned(x) || !rendered(x)) continue;
+      const b = x.getBoundingClientRect();
+      if (cx < b.left || cx > b.right || cy < b.top || cy > b.bottom || !painted(layer(x))) continue;
+      let lifted = false;   // is the element, or a box around it inside x's parent, positioned too?
+      for (let n = e; n && n !== x.parentElement; n = n.parentElement) lifted = lifted || positioned(n);
+      const earlier = (x.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+      if (lifted && earlier) under.unshift(layer(x)); else covered.push(name(x));
+    }
+    const layers = under;
+    for (let n = e; n; n = n.parentElement) layers.push(layer(n));
+    return { layers, covered };
+  };
+
+  const texts = [];
+  for (const e of $("frame").querySelectorAll("*")) {
+    const ownText = [...e.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent.trim() !== "");
+    if (!ownText || !rendered(e)) continue;
+    const s = getComputedStyle(e);
+    texts.push({ element: name(e), colour: s.color, opacity: opacity(e), px: parseFloat(s.fontSize),
+                 weight: s.fontWeight, ...behind(e) });
+  }
+
+  const all = [...document.querySelectorAll("*")];
+  const was = document.activeElement;
+  const tabStops = all.filter((e) => e.tabIndex >= 0 && !e.disabled && rendered(e)).map((e) => {
+    e.focus({ preventScroll: true });
+    const s = getComputedStyle(e);
+    const r = e.getBoundingClientRect();
+    const reach = parseFloat(s.outlineWidth) + Math.max(parseFloat(s.outlineOffset), 0);
+    const clippedBy = [];
+    for (let n = e.parentElement; n; n = n.parentElement) {
+      const o = getComputedStyle(n);
+      if (o.overflowX === "visible" && o.overflowY === "visible") continue;
+      const b = n.getBoundingClientRect();
+      if (r.left - reach < b.left || r.top - reach < b.top || r.right + reach > b.right || r.bottom + reach > b.bottom) {
+        clippedBy.push(name(n));
+      }
+    }
+    return { element: name(e), tabIndex: e.tabIndex, box: box(e), focused: document.activeElement === e,
+             ring: { style: s.outlineStyle, width: parseFloat(s.outlineWidth), offset: parseFloat(s.outlineOffset),
+                     colour: s.outlineColor, reach, clippedBy, surface: behind(e.parentElement).layers } };
+  });
+  if (was && was !== document.body && was !== document.activeElement) was.focus({ preventScroll: true });
+  else if (!was || was === document.body) document.activeElement.blur();
+
+  const lasts = (value) => value.split(",").some((t) => parseFloat(t) > 0);
+  const moving = all.filter((e) => {
+    const s = getComputedStyle(e);
+    return lasts(s.transitionDuration) || lasts(s.animationDuration);
+  }).map(name);
+
+  const live = [...document.querySelectorAll("[aria-live], [role=status], [role=alert], [role=log]")];
+  const runLine = getComputedStyle($("run-line"));
+  return {
+    texts,
+    tabStops,
+    moving,
+    live: { regions: live.map(name), politeness: live.map((e) => e.getAttribute("aria-live")),
+            text: $("live-region").textContent, log: said.log.slice(), box: box($("live-region")) },
+    runLineOutline: { style: runLine.outlineStyle, width: parseFloat(runLine.outlineWidth), colour: runLine.outlineColor },
+    mutedColour: getComputedStyle($("source-label")).color,
+    clientWidth: document.documentElement.clientWidth,
+    stack: ["region-source", "mode-row", "run-row", "hand-stage", "gesture-block", "force-row", "region-incident",
+            "fail-panel", "region-faults", "region-diagnostics"].map((id) =>
+      ({ id, rendered: rendered($(id)), box: box($(id)) })),
+    overStage: ["hand-hatch", "watermark"].map((id) => ({ id, rendered: rendered($(id)), box: box($(id)) })),
+  };
+}
 function probeNow() {
   const box = (e) => {
     const r = e.getBoundingClientRect();
@@ -1066,12 +1246,15 @@ function probeNow() {
     modeBadge: { text: $("mode-badge").textContent, rendered: rendered($("mode-badge")) },
     bones: fingerBones.map((bone) => parseFloat(bone.rect.getAttribute("height"))),
     fonts: fontProbe(),
+    a11y: probeA11y(),
     diagnostics: [...document.querySelectorAll("#diag-rows .row")].map((row) =>
       [row.querySelector("dt").textContent, row.querySelector("dd").textContent]),
   };
 }
 if (query.get("probe") === "1") {
   window.probeNow = probeNow;
+  // ?hairline=<id>: that element's text in the hairline colour, to show the contrast check failing.
+  if (query.has("hairline")) $(query.get("hairline")).style.color = "var(--hairline)";
   // Every face is asked for (a face no rendered text needs yet would stay unloaded), and the
   // probe is written when all have ended, loaded or not.
   Promise.allSettled([...document.fonts].map((f) => f.load()))
