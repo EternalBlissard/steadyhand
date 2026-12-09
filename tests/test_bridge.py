@@ -992,7 +992,7 @@ def test_feed_restart_runs_the_command_once_per_run_id_and_forgets_a_failed_one(
     ok[0] = True
     assert feed.restart(7, run, clock) == (202, "")                                # the same id passes now
     assert feed.restart(7, run, clock) == (409, "restart already sent for run 7")
-    assert ran == [["cmd", "restart"]] * 2
+    assert ran == [["cmd", "restart", "7"]] * 2    # the run id as one word the bridge wrote
 
     assert feed.take_launcher(status(runId=8), clock)                              # the new run, Running
     assert feed.restart(7, run, clock) == (409, "run 7 is not the current run")
@@ -1045,7 +1045,7 @@ def restarting(tmp_path):
     script = tmp_path / "restart.py"
     script.write_text("import os, sys\n"
                       "if os.path.exists(sys.argv[2]): sys.exit(3)\n"
-                      "open(sys.argv[1], 'a').write('restart\\n')\n")
+                      "open(sys.argv[1], 'a').write('restart ' + ' '.join(sys.argv[3:]) + '\\n')\n")
     command = " ".join(f"'{part}'" for part in (sys.executable, script, ran, fail))
     proc = start("--launcher-lines", "-", "--restart-command", command, stdin=subprocess.PIPE)
     try:
@@ -1077,6 +1077,7 @@ def test_post_restart_sends_once_for_the_failed_current_run(restarting):
     assert runs(restarting) == 0
     own = f"http://127.0.0.1:{restarting.http_port}"
     assert post(restarting, b'{"runId":7}', Origin=own) == (202, {"sent": True, "reason": ""})
+    assert restarting.ran.read_text() == "restart 7\n"       # the run id is the command's one added word
     assert runs(restarting) == 1
     assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "restart already sent for run 7"})
     assert runs(restarting) == 1

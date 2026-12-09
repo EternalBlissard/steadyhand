@@ -5,9 +5,13 @@
 #   qnx/run.sh start     start the guest if needed, copy the programs and the replay segment,
 #                        start the launcher over one ssh session and the bridge reading its
 #                        "@" lines; prints the page's address. Ctrl-C stops both ends.
-#   qnx/run.sh restart   SIGUSR1 to that launcher: one restart request. This is the bridge's
-#                        --restart-command; it takes no argument, and nothing a page sends
-#                        reaches it. Exit status is ssh's.
+#   qnx/run.sh restart <runId>
+#                        `faultctl restart <runId>` in the guest: one restart request for that
+#                        run, which the launcher accepts or rejects. This is the bridge's
+#                        --restart-command; the bridge adds the run id as one word it wrote
+#                        itself from a number. The id must be 1 to 10 digits, else exit 2 and
+#                        nothing is sent. Exit status is faultctl's: 0 accepted, 1 rejected,
+#                        3 no launcher or no answer (255: ssh failed).
 #   qnx/run.sh stop      SIGTERM to that launcher: it stops the pipeline and exits. No
 #                        launcher is not an error.
 #
@@ -31,25 +35,25 @@ PID_FILE="$GUEST_DIR/launcher.pid"
 STOP_WAIT_S=10      # the launcher stops three children and waits for the supervisor
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
-if [ $# -ne 1 ]; then
-    echo "usage: run.sh start|restart|stop" >&2
+usage() {
+    echo "usage: run.sh start|restart <runId>|stop" >&2
     exit 2
-fi
+}
 
-case "$1" in
+case "${1:-}" in
 restart)
-    guest "kill -USR1 \$(cat $PID_FILE)"
+    [ $# -eq 2 ] || usage
+    [[ "$2" =~ ^[0-9]{1,10}$ ]] || usage
+    guest "cd $GUEST_DIR && ./faultctl restart $2"
     exit $?
     ;;
 stop)
+    [ $# -eq 1 ] || usage
     guest "kill -TERM \$(cat $PID_FILE 2>/dev/null) 2>/dev/null; true"
     exit $?
     ;;
-start) ;;
-*)
-    echo "usage: run.sh start|restart|stop" >&2
-    exit 2
-    ;;
+start) [ $# -eq 1 ] || usage ;;
+*) usage ;;
 esac
 
 cd "$ROOT"
@@ -68,7 +72,7 @@ fi
 guest "mkdir -p $GUEST_DIR" || exit 1
 scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-    build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher} data/sample/replay_p18.{emg,joins} \
+    build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl} data/sample/replay_p18.{emg,joins} \
     "root@127.0.0.1:$GUEST_DIR/" || { echo "run        FAILED: could not copy the programs to the guest" >&2; exit 1; }
 
 # Ctrl-C reaches every process of the terminal's foreground group. The pipeline is started

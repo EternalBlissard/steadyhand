@@ -34,16 +34,20 @@
 // everything the children print go to <file>. So a reader of the "@" lines that has stopped
 // reading holds up the writer thread and nobody else, the supervisor's output included.
 //
-// Requests, until the control interface exists: SIGUSR1 sends one restart to the supervisor;
-// SIGTERM or SIGINT stops the classifier, emg-resmgr and hand-sim, asks the supervisor to quit
-// and exits with the supervisor's status.
+// Requests. A restart or a classifier kill is asked for with a message on the launcher's own
+// name (control.h; the client is faultctl). The loop takes at most one such message per pass,
+// never waits for one longer than the pass, and replies before it acts; lifecycle.cpp decides
+// from the supervisor's newest status and the launcher's own record. Until the security policy
+// exists (T5h) any process in the guest may open that name. SIGTERM or SIGINT stops the
+// classifier, emg-resmgr and hand-sim, asks the supervisor to quit and exits with the
+// supervisor's status. SIGUSR1 is ignored: it was the restart request before the channel.
 //
 // Only the four fixed programs under -b are started, with arguments built here; nothing a
-// caller says selects a program or a pid, and only pids this process spawned are authorized.
-// Every decision is in lifecycle.cpp; this file carries the actions out. The loop does not
-// block on a child: exits are collected with WNOHANG, and every send to the supervisor has a
-// time limit. The three signals stay blocked and are taken only at the loop's own wait, so no
-// send is interrupted by one.
+// caller says selects a program or a pid, and only pids this process spawned are authorized
+// or killed. Every decision is in lifecycle.cpp; this file carries the actions out. The loop
+// does not block on a child: exits are collected with WNOHANG, and every send to the
+// supervisor has a time limit. The two stop signals stay blocked and are taken only at the
+// loop's own wait, so no send is interrupted by one.
 #include <cerrno>
 #include <csignal>
 #include <cstdarg>
@@ -64,6 +68,7 @@
 #include <unistd.h>
 
 #include "../common/messages.h"
+#include "control.h"
 #include "lifecycle.h"
 #include "status_lines.h"
 
@@ -106,6 +111,13 @@ struct Launcher {
     bool haveStatus = false;
     bool statusFailed = false;
     msg::StatusReply status{};
+    std::uint64_t statusMs = 0;      // monotonicMs() when `status` arrived
+
+    // The control channel, and the request being answered in this pass (rcvid -1: none).
+    name_attach_t* control = nullptr;
+    rcvid_t requestRcvid = -1;
+    control::Request request{};
+    int requestPid = 0;
 
     // -s only.
     bool lines = false;
@@ -169,7 +181,7 @@ void doSpawn(Launcher& l, Role role, int number) {
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
 
-    // The child starts with no signal blocked and the three request signals at their defaults.
+    // The child starts with no signal blocked and SIGUSR1, SIGTERM and SIGINT at their defaults.
     posix_spawnattr_t attr;
     posix_spawnattr_init(&attr);
     sigset_t none, defaults;
@@ -191,7 +203,11 @@ void doSpawn(Launcher& l, Role role, int number) {
     if (rc != 0) {
         c.pid = -1;
         say(l, "spawn %s FAILED: %s: %s", label(role, c).c_str(), path.c_str(), strerror(rc));
-        l.pending.push_back({launch::EventKind::SpawnFailed, sinceStart(l), role});
+        launch::Event failed;
+        failed.kind = launch::EventKind::SpawnFailed;
+        failed.nowMs = sinceStart(l);
+        failed.role = role;
+        l.pending.push_back(failed);
         return;
     }
     c.pid = pid;
@@ -259,6 +275,25 @@ void doExitWithSupervisor(Launcher& l) {
     leave(l, code, "the supervisor's status");
 }
 
+// The answer to the control request of this pass, and its log line.
+void doReply(Launcher& l, control::Reason reason) {
+    if (l.requestRcvid == -1) return;
+    const bool accepted = reason == control::Reason::None;
+    const control::Reply r{static_cast<std::uint16_t>(accepted ? 1 : 0), static_cast<std::uint16_t>(reason)};
+    MsgReply(l.requestRcvid, EOK, &r, sizeof r);
+    l.requestRcvid = -1;
+    char what[80];
+    if (!control::knownAction(l.request.action)) {
+        snprintf(what, sizeof what, "action %u run %u", static_cast<unsigned>(l.request.action), l.request.runId);
+    } else if (static_cast<control::Action>(l.request.action) == control::Action::KillClassifier) {
+        snprintf(what, sizeof what, "kill-classifier run %u classifier %u", l.request.runId, l.request.classifier);
+    } else {
+        snprintf(what, sizeof what, "restart run %u", l.request.runId);
+    }
+    if (accepted) say(l, "request: %s from pid %d: accepted", what, l.requestPid);
+    else say(l, "request: %s from pid %d: rejected: %s", what, l.requestPid, control::reasonText(reason));
+}
+
 void execute(Launcher& l, const launch::Action& a) {
     using launch::ActionKind;
     switch (a.kind) {
@@ -286,15 +321,89 @@ void execute(Launcher& l, const launch::Action& a) {
         case ActionKind::ExitWithSupervisor: doExitWithSupervisor(l); break;
         case ActionKind::Exit: leave(l, a.exitCode, "launcher's own decision"); break;
         case ActionKind::Say: say(l, "%s", a.text.c_str()); break;
+        case ActionKind::Reply: doReply(l, a.reason); break;
+        case ActionKind::Kill: {
+            const Child& c = child(l, a.role);
+            if (c.pid == -1) {
+                say(l, "kill %s: not running, nothing sent", label(a.role, c).c_str());
+            } else {
+                kill(c.pid, SIGKILL);
+                say(l, "kill %s pid %d: SIGKILL sent", label(a.role, c).c_str(), static_cast<int>(c.pid));
+            }
+            break;
+        }
     }
 }
 
-void feed(Launcher& l, launch::EventKind kind, Role role = Role::Supervisor) {
-    l.pending.push_back({kind, sinceStart(l), role});
+void feed(Launcher& l, const launch::Event& first) {
+    l.pending.push_back(first);
     while (!l.pending.empty()) {
         const launch::Event ev = l.pending.front();
         l.pending.pop_front();
         for (const launch::Action& a : launch::handle(l.lc, l.cfg, ev)) execute(l, a);
+    }
+}
+
+void feed(Launcher& l, launch::EventKind kind, Role role = Role::Supervisor) {
+    launch::Event ev;
+    ev.kind = kind;
+    ev.nowMs = sinceStart(l);
+    ev.role = role;
+    feed(l, ev);
+}
+
+// At most one message from the control channel, waited for no longer than `limitMs`. A
+// request is answered here, in this pass, before anything it leads to is carried out.
+void takeRequest(Launcher& l, std::uint64_t limitMs) {
+    union {
+        std::uint16_t type;
+        _pulse pulse;
+        control::Request request;
+        char room[64];   // more than a request, so a message that is too long is seen as such
+    } in;
+    _msg_info info;
+    sigevent unblock;
+    SIGEV_UNBLOCK_INIT(&unblock);
+    std::uint64_t limitNs = limitMs * 1000000ull;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_RECEIVE, &unblock, &limitNs, nullptr);
+    const rcvid_t rcvid = MsgReceive(l.control->chid, &in, sizeof in, &info);
+    if (rcvid == -1) return;   // nothing came in time
+    if (rcvid == 0) {
+        if (in.pulse.code == _PULSE_CODE_DISCONNECT) ConnectDetach(in.pulse.scoid);
+        return;   // every other pulse: nothing is held for a client, so nothing to release
+    }
+    if (in.type == _IO_CONNECT) {   // name_open
+        MsgReply(rcvid, EOK, nullptr, 0);
+        return;
+    }
+    if (static_cast<std::size_t>(info.msglen) != sizeof(control::Request) || in.type != control::kRequestType) {
+        say(l, "request: rejected: not a control request (%d byte(s), type 0x%04x) from pid %d",
+            static_cast<int>(info.msglen), static_cast<unsigned>(in.type), static_cast<int>(info.pid));
+        MsgError(rcvid, EINVAL);
+        return;
+    }
+    l.requestRcvid = rcvid;
+    l.request = in.request;
+    l.requestPid = static_cast<int>(info.pid);
+    if (!control::knownAction(in.request.action)) {
+        doReply(l, control::Reason::UnknownAction);
+        return;
+    }
+    launch::Event ev;
+    ev.kind = launch::EventKind::ControlRequest;
+    ev.nowMs = sinceStart(l);
+    ev.action = static_cast<control::Action>(in.request.action);
+    ev.runId = in.request.runId;
+    ev.classifier = in.request.classifier;
+    ev.view.haveStatus = l.haveStatus;
+    ev.view.ageMs = monotonicMs() - l.statusMs;
+    ev.view.runId = l.status.runId;
+    ev.view.run = l.status.run;
+    feed(l, ev);
+    if (l.requestRcvid != -1) {   // lifecycle.cpp answers every request; never leave a caller waiting
+        say(l, "request: no verdict was given");
+        MsgError(l.requestRcvid, EAGAIN);
+        l.requestRcvid = -1;
     }
 }
 
@@ -330,6 +439,7 @@ bool pollStatus(Launcher& l) {
     l.statusFailed = false;
     const bool changed = !l.haveStatus || r.run != l.status.run || r.runId != l.status.runId || r.mode != l.status.mode;
     l.status = r;
+    l.statusMs = monotonicMs();
     l.haveStatus = true;
     if (!changed) return true;
     const unsigned run = static_cast<unsigned>(r.run);
@@ -521,10 +631,19 @@ int main(int argc, char** argv) {
     say(l, "classifier respawn delay %llu ms, start step limit %llu ms", static_cast<unsigned long long>(l.cfg.respawnMs),
         static_cast<unsigned long long>(l.cfg.startTimeoutMs));
 
-    // Requests arrive as signals. They stay blocked and are taken at the end of each loop.
+    // The control channel, before anything is started: a second launcher cannot take the name.
+    l.control = name_attach(nullptr, control::kLauncherName, 0);
+    if (l.control == nullptr) {
+        say(l, "control: cannot attach the name %s: %s", control::kLauncherName, strerror(errno));
+        leave(l, 1, "no control channel");
+    }
+    say(l, "control: requests on the name %s; any guest process may open this name until T5h", control::kLauncherName);
+    signal(SIGUSR1, SIG_IGN);
+    say(l, "SIGUSR1 is ignored");
+
+    // Stop requests arrive as signals. They stay blocked and are taken at the end of each loop.
     sigset_t requests;
     sigemptyset(&requests);
-    sigaddset(&requests, SIGUSR1);
     sigaddset(&requests, SIGTERM);
     sigaddset(&requests, SIGINT);
     sigprocmask(SIG_BLOCK, &requests, nullptr);
@@ -552,12 +671,15 @@ int main(int argc, char** argv) {
         checkAwait(l);
         feed(l, launch::EventKind::Tick);
 
-        const timespec wait{0, kLoopMs * 1000000L};
+        // The pass's wait is the wait for a request; what is left of it after one came is
+        // spent on the stop signals, so requests cannot make the loop run faster.
+        const std::uint64_t waitFrom = monotonicMs();
+        takeRequest(l, kLoopMs);
+        const std::uint64_t spent = monotonicMs() - waitFrom;
+        const long leftMs = spent >= static_cast<std::uint64_t>(kLoopMs) ? 0 : kLoopMs - static_cast<long>(spent);
+        const timespec wait{0, leftMs * 1000000L};
         const int sig = sigtimedwait(&requests, nullptr, &wait);
-        if (sig == SIGUSR1) {
-            say(l, "request: restart (SIGUSR1)");
-            feed(l, launch::EventKind::RestartRequest);
-        } else if (sig == SIGTERM || sig == SIGINT) {
+        if (sig == SIGTERM || sig == SIGINT) {
             say(l, "request: stop (%s)", sig == SIGTERM ? "SIGTERM" : "SIGINT");
             feed(l, launch::EventKind::StopRequest);
         }

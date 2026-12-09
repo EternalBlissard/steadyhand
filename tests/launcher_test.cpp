@@ -50,6 +50,12 @@ std::string show(const std::vector<Action>& actions) {
             case ActionKind::ExitWithSupervisor: one = "exit with supervisor"; break;
             case ActionKind::Exit: one = "exit " + std::to_string(a.exitCode); break;
             case ActionKind::Say: continue;
+            case ActionKind::Reply:
+                one = a.reason == steadyhand::control::Reason::None
+                          ? "accepted"
+                          : std::string("rejected: ") + steadyhand::control::reasonText(a.reason);
+                break;
+            case ActionKind::Kill: one = std::string("kill ") + program(a.role); break;
         }
         s += (s.empty() ? "" : "; ") + one;
     }
@@ -67,6 +73,37 @@ Event at(EventKind kind, std::uint64_t nowMs, Role role = Role::Supervisor) {
     e.kind = kind;
     e.nowMs = nowMs;
     e.role = role;
+    return e;
+}
+
+using steadyhand::msg::Run;
+
+// The launcher's view of the supervisor's status: run `runId` in state `run`, reply `ageMs` old.
+StatusView view(std::uint32_t runId, Run run, std::uint64_t ageMs = 5) {
+    StatusView v;
+    v.haveStatus = true;
+    v.ageMs = ageMs;
+    v.runId = runId;
+    v.run = run;
+    return v;
+}
+StatusView failed(std::uint32_t runId, std::uint64_t ageMs = 5) { return view(runId, Run::Failed, ageMs); }
+StatusView running(std::uint32_t runId, std::uint64_t ageMs = 5) { return view(runId, Run::Running, ageMs); }
+
+Event restartOf(std::uint32_t runId, std::uint64_t nowMs, const StatusView& v) {
+    Event e;
+    e.kind = EventKind::ControlRequest;
+    e.nowMs = nowMs;
+    e.action = steadyhand::control::Action::Restart;
+    e.runId = runId;
+    e.view = v;
+    return e;
+}
+
+Event killOf(std::uint32_t runId, std::uint32_t classifier, std::uint64_t nowMs, const StatusView& v) {
+    Event e = restartOf(runId, nowMs, v);
+    e.action = steadyhand::control::Action::KillClassifier;
+    e.classifier = classifier;
     return e;
 }
 
@@ -157,7 +194,10 @@ void failuresDuringStart() {
     {
         Lifecycle lc;
         react(lc, c, at(EventKind::Begin, 0));
-        expect(react(lc, c, at(EventKind::RestartRequest, 5)).empty(), "a restart request during the start sends nothing");
+        expect(react(lc, c, restartOf(1, 5, failed(1))) == "rejected: start not complete",
+               "a restart request during the start is rejected and sends nothing");
+        expect(react(lc, c, killOf(1, 0, 6, running(1))) == "rejected: start not complete",
+               "a kill request during the start is rejected");
         expect(lc.phase == Phase::AwaitName, "and the start goes on");
     }
 }
@@ -209,18 +249,67 @@ void restartRequests() {
     const Config c = audit();
     gRestartAllowed = true;
     Lifecycle lc = up(c);
-    expect(show(handle(lc, c, at(EventKind::RestartRequest, 1000))) == "restart", "one request, one restart");
-    expect(show(handle(lc, c, at(EventKind::Tick, 1010))).empty(), "and nothing after it");
-    // FAILED is the supervisor's state after force loss; the launcher holds no copy of it and
-    // passes the request on all the same.
-    handle(lc, c, at(EventKind::ChildExited, 2000, Role::HandSim));
-    expect(show(handle(lc, c, at(EventKind::RestartRequest, 3000))) == "restart", "also after hand-sim ended (run FAILED): one restart");
-    expect(show(handle(lc, c, at(EventKind::RestartRequest, 3001))) == "restart", "a second request, a second restart");
+    auto ask = [&](const Event& e) { return show(handle(lc, c, e)); };
+
+    // The rules in order; the first that fails names the reason.
+    expect(ask(restartOf(1, 1000, StatusView{})) == "rejected: no fresh status", "no status yet: rejected");
+    expect(ask(restartOf(1, 1000, failed(1, 501))) == "rejected: no fresh status", "a status 501 ms old: rejected");
+    expect(ask(restartOf(2, 1000, failed(1, 501))) == "rejected: no fresh status", "the status age is judged before the run id");
+    expect(ask(restartOf(2, 1000, failed(1))) == "rejected: not the current run", "another run id: rejected");
+    expect(ask(restartOf(0, 1000, failed(1))) == "rejected: not the current run", "run id 0: rejected");
+    expect(ask(restartOf(1, 1000, running(1))) == "rejected: run not failed", "a Running run is not restarted");
+    expect(ask(restartOf(1, 1000, view(1, Run::WaitingForForce))) == "rejected: run not failed", "nor a waiting one");
+    expect(ask(restartOf(2, 1000, running(1))) == "rejected: not the current run", "the run id is judged before the run state");
+    expect(!lc.restartSent, "no rejected request is remembered");
+
+    expect(ask(restartOf(1, 2000, failed(1, 500))) == "accepted; restart", "Failed, status exactly 500 ms old: reply, then one restart");
+    expect(ask(at(EventKind::Tick, 2010)).empty(), "and nothing after it");
+    expect(ask(restartOf(1, 2020, failed(1))) == "rejected: already sent", "the same run id again: no second restart");
+    expect(ask(restartOf(1, 9000, failed(1))) == "rejected: already sent", "nor later");
+
+    // The run changed: the old id is refused, the new one passes once it has Failed.
+    expect(ask(restartOf(1, 3000, running(2))) == "rejected: not the current run", "run 2 is on: run 1 is no longer the current run");
+    expect(ask(restartOf(2, 3000, running(2))) == "rejected: run not failed", "run 2 Running: not restarted");
+    expect(ask(restartOf(2, 3100, failed(2))) == "accepted; restart", "run 2 Failed: one restart");
+    expect(ask(restartOf(2, 3101, failed(2))) == "rejected: already sent", "and only one");
+
+    // hand-sim's end does not change the rule; the launcher holds no copy of the run state.
+    handle(lc, c, at(EventKind::ChildExited, 4000, Role::HandSim));
+    expect(ask(restartOf(3, 4100, failed(3))) == "accepted; restart", "after hand-sim ended, run 3 Failed: one restart");
     // A restart request does not cut a pending respawn short or cancel it.
-    handle(lc, c, at(EventKind::ChildExited, 4000, Role::Classifier));
-    expect(show(handle(lc, c, at(EventKind::RestartRequest, 4100))) == "restart", "restart while a respawn is pending");
-    expect(show(handle(lc, c, at(EventKind::Tick, 4300))) == "spawn classifier 2; authorize classifier", "the respawn still comes on time");
+    handle(lc, c, at(EventKind::ChildExited, 5000, Role::Classifier));
+    expect(ask(restartOf(4, 5100, failed(4))) == "accepted; restart", "restart while a respawn is pending");
+    expect(ask(at(EventKind::Tick, 5300)) == "spawn classifier 2; authorize classifier", "the respawn still comes on time");
+
+    // After a stop a request is still answered, and nothing is done.
+    handle(lc, c, at(EventKind::StopRequest, 6000));
+    expect(ask(restartOf(5, 6100, failed(5))) == "rejected: start not complete", "after stop: answered, rejected");
     gRestartAllowed = false;
+}
+
+void killRequests() {
+    const Config c = audit();
+    Lifecycle lc = up(c);
+    expect(react(lc, c, killOf(1, 1, 1000, StatusView{})) == "rejected: no fresh status", "kill: no status, rejected");
+    expect(react(lc, c, killOf(1, 1, 1000, running(1, 501))) == "rejected: no fresh status", "kill: status 501 ms old, rejected");
+    expect(react(lc, c, killOf(2, 1, 1000, running(1))) == "rejected: not the current run", "kill: another run id, rejected");
+    expect(react(lc, c, killOf(1, 2, 1000, running(1))) == "rejected: not the current classifier", "kill: a number not yet used");
+    expect(react(lc, c, killOf(1, 0, 1000, running(1))) == "rejected: not the current classifier", "kill: number 0");
+    expect(react(lc, c, killOf(1, 1, 1000, running(1, 500))) == "accepted; kill classifier",
+           "kill of classifier 1 in run 1: reply, then the kill");
+    expect(lc.classifiers == 1 && !lc.respawnPending, "the kill itself changes no record; the end is seen like any other");
+
+    // The classifier's end is seen: until the next one runs there is none to kill.
+    react(lc, c, at(EventKind::ChildExited, 1010, Role::Classifier));
+    expect(react(lc, c, killOf(1, 1, 1020, running(1))) == "rejected: no classifier", "kill during a pending respawn");
+    expect(react(lc, c, at(EventKind::Tick, 1310)) == "spawn classifier 2; authorize classifier", "the respawn is as always");
+    expect(react(lc, c, killOf(1, 1, 1400, running(1))) == "rejected: not the current classifier", "kill with the old number");
+    expect(react(lc, c, killOf(1, 2, 1400, running(1))) == "accepted; kill classifier", "kill with the new number");
+    // The run state does not matter for a kill: a Failed run's classifier may be ended too.
+    react(lc, c, at(EventKind::ChildExited, 1410, Role::Classifier));
+    react(lc, c, at(EventKind::Tick, 1710));
+    expect(react(lc, c, killOf(1, 3, 1800, failed(1))) == "accepted; kill classifier", "kill in a Failed run");
+    expect(react(lc, c, at(EventKind::Tick, 1810)).empty(), "a kill starts nothing by itself");
 }
 
 void stopRequests() {
@@ -299,6 +388,7 @@ int main() {
     classifierRespawn();
     otherChildren();
     restartRequests();
+    killRequests();
     stopRequests();
     argumentLists();
     // Outside restartRequests() no reaction held a restart; say so once more over the whole record.

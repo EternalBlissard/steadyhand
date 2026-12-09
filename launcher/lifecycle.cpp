@@ -77,6 +77,32 @@ void scheduleRespawn(Lifecycle& lc, const Config& cfg, std::uint64_t nowMs) {
     lc.respawnAtMs = nowMs + cfg.respawnMs;
 }
 
+Action reply(control::Reason reason) {
+    Action a;
+    a.kind = ActionKind::Reply;
+    a.reason = reason;
+    return a;
+}
+
+// The first rule a control request fails, or None. Changes nothing.
+control::Reason verdict(const Lifecycle& lc, const Event& ev) {
+    using control::Reason;
+    if (lc.phase != Phase::Up) return Reason::StartNotComplete;
+    if (!ev.view.haveStatus || ev.view.ageMs > control::kControlStatusMaxAgeMs) return Reason::NoFreshStatus;
+    if (ev.runId != ev.view.runId) return Reason::NotCurrentRun;
+    switch (ev.action) {
+        case control::Action::Restart:
+            if (ev.view.run != msg::Run::Failed) return Reason::RunNotFailed;
+            if (lc.restartSent && lc.restartSentFor == ev.runId) return Reason::AlreadySent;
+            return Reason::None;
+        case control::Action::KillClassifier:
+            if (ev.classifier != static_cast<std::uint32_t>(lc.classifiers)) return Reason::NotCurrentClassifier;
+            if (lc.respawnPending) return Reason::NoClassifier;
+            return Reason::None;
+    }
+    return Reason::UnknownAction;
+}
+
 bool starting(Phase p) { return p == Phase::AwaitName || p == Phase::AwaitRunning || p == Phase::AwaitEmg; }
 
 const char* stepName(Phase p) {
@@ -126,7 +152,11 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
 
 std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
     std::vector<Action> out;
-    if (lc.phase == Phase::Stopped) return out;
+    if (lc.phase == Phase::Stopped) {
+        // Every control request gets its answer, also one that arrives after a stop.
+        if (ev.kind == EventKind::ControlRequest) out.push_back(reply(verdict(lc, ev)));
+        return out;
+    }
 
     switch (ev.kind) {
         case EventKind::Begin:
@@ -185,10 +215,21 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
             break;
         }
 
-        case EventKind::RestartRequest:
-            if (lc.phase == Phase::Up) out.push_back(plain(ActionKind::SendRestart));
-            else out.push_back(say("restart request ignored: the start is not complete"));
+        case EventKind::ControlRequest: {
+            const control::Reason reason = verdict(lc, ev);
+            out.push_back(reply(reason));
+            if (reason != control::Reason::None) break;
+            if (ev.action == control::Action::Restart) {
+                lc.restartSent = true;
+                lc.restartSentFor = ev.runId;
+                out.push_back(plain(ActionKind::SendRestart));
+            } else {
+                Action kill = plain(ActionKind::Kill);
+                kill.role = Role::Classifier;
+                out.push_back(kill);
+            }
             break;
+        }
 
         case EventKind::StopRequest:
             lc.phase = Phase::Stopped;

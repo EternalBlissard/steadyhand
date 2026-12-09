@@ -75,7 +75,7 @@ build/classifier_test: tests/classifier_test.cpp classifier/window.cpp classifie
 classifier: build/classifier_test           ## host tests for the classifier's window
 	./build/classifier_test
 
-build/launcher_test: tests/launcher_test.cpp launcher/lifecycle.cpp launcher/lifecycle.h
+build/launcher_test: tests/launcher_test.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/control.h common/messages.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ tests/launcher_test.cpp launcher/lifecycle.cpp
 
@@ -143,7 +143,8 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 	@head -1 build/qnx/replay.out; echo "guest report identical to host report"
 
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
-           build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/scenario
+           build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/faultctl \
+           build/qnx/scenario
 QNX_DEPS = common/messages.h common/params.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
@@ -165,14 +166,18 @@ build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/windo
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ classifier/main.cpp classifier/window.cpp
 
 build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/status_lines.cpp \
-                    launcher/status_lines.h common/messages.h common/params.h
+                    launcher/status_lines.h launcher/control.h common/messages.h common/params.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp
+
+build/qnx/faultctl: faultctl/main.cpp launcher/control.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp
 
 build/qnx/emg_reader: common/emg_stream.h
 
 # The scenario runner listens on a TCP port for hand-sim's telemetry.
-build/qnx/scenario: fixtures/scenario.cpp $(QNX_DEPS)
+build/qnx/scenario: fixtures/scenario.cpp launcher/control.h $(QNX_DEPS)
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket
 

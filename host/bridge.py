@@ -52,15 +52,19 @@ browser reached it through a forwarded port of this machine. The answer is JSON,
        "run N is not failed", "restart already sent for run N". Nothing is run.
   400  the body is not as above; 403 a foreign Origin. Nothing is run.
   502  the command could not be started, exited non-zero or took longer than 5 s ("restart
-       command failed"); N may be asked for again.
+       command failed"); N may be asked for again. A request the launcher rejected ends here
+       too: the command's exit status is then 1.
 
 N is only ever compared as a number. The command is the text of --restart-command split into
-words once, at the start, and run as it is, without a shell and with nothing of the request
-added; qnx/run.sh gives "<path>/qnx/run.sh restart", which signals the launcher over an ssh
+words once, at the start, and run without a shell, with one word added at its end: N written
+again by the bridge from the number (str(int)), never text copied from the request. qnx/run.sh
+gives "<path>/qnx/run.sh restart", which runs `faultctl restart N` in the guest over an ssh
 session of its own. The bridge still writes nothing to the telemetry socket or to the
 launcher's stream. The run ids a restart was sent for are kept as long as the bridge lives, so
 a page that connects again, or a second page, cannot send a second restart for the same run.
-The rule lives here, in code that is not trusted: the launcher itself restarts on any SIGUSR1.
+The rules above are a first filter in code that is not trusted. The launcher decides: it
+checks the run id and that the run is Failed against the supervisor's status itself
+(launcher/lifecycle.cpp), and sends at most one restart per run id.
 
 Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
 
@@ -815,7 +819,7 @@ class Feed:
             if reason is not None:
                 return 409, reason
             self.restarted.add(asked)    # before the command runs: a second request cannot pass
-        if run(self.restart_command):
+        if run(self.restart_command + [str(int(asked))]):
             return 202, ""
         with self.changed:
             self.restarted.discard(asked)
