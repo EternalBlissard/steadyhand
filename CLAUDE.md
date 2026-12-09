@@ -87,14 +87,20 @@ silently into a longer command.
 
 When the state file says every task of the gate is done:
 
-1. Run `make check` and keep the report.
-2. Start one helper agent on Opus 5.5 to build the gate report page (an Artifact). It reads only:
+1. Before the gate's check: the laptop was restarted that day, no other agent session or editor
+   window is working, and `free -m` shows swap nearly empty and more than 2 GB available. Start
+   the guest fresh (`make guest-down`, `make guest-up`). Reason: with memory exhausted the whole
+   guest was seen to stand still for 0.1 to 1.5 s, which fails runs on `forceMaxAgeMs`
+   (suspected cause, Dec 9; write the `free -m` line into the gate log row).
+2. Run `make check` and keep the report. A red whose supervisor log shows the ticks themselves
+   stopping is a guest stall: keep the logs, say so, rerun. It never counts as a pass.
+3. Start one helper agent on Opus 5.5 to build the gate report page (an Artifact). It reads only:
    the state file, the gate log row, the check report and transcript header, `git log` since the
    previous gate tag in both checkouts, and the briefs closed in this gate. Page sections:
    verdict; what now works; evidence with sources; not verified and known limits; decisions made;
    what the owner must do; next gate. Never on the page: licence keys, QNX file contents, the
    owner's name, email or handle.
-3. Record the page's address in the state file. The owner runs the gate checks personally, then
+4. Record the page's address in the state file. The owner runs the gate checks personally, then
    decides on the merge to `main`.
 
 ## Reporting
