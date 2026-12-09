@@ -29,7 +29,11 @@ mkdir -p "$OUT"
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
       "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/transcript.txt
 
-"$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR/logs" || exit 2
+# The logs and the fixtures' records go to the guest's memory file system: a fixture writes its
+# record before every send, and a write to the guest's emulated disk was measured to take
+# 100 ms and more at times, which made a sender late and failed runs. Deleted in the guest: the
+# binaries' directory and the plain files of /dev/shmem (the previous run's logs).
+"$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR; rm -f /dev/shmem/* 2>/dev/null; true" || exit 2
 "${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,scenario} \
     "$ROOT"/data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
@@ -46,10 +50,10 @@ rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pid
     echo
 } > "$OUT/transcript.txt"
 
-"$ROOT/qnx/run-guest.sh" ssh "cd $GUEST_DIR && ./scenario -b . -o logs $WHICH" 2>&1 | tee -a "$OUT/transcript.txt"
+"$ROOT/qnx/run-guest.sh" ssh "cd $GUEST_DIR && ./scenario -b . -o /dev/shmem $WHICH" 2>&1 | tee -a "$OUT/transcript.txt"
 rc=${PIPESTATUS[0]}
 
-"${SCP[@]}" "root@127.0.0.1:$GUEST_DIR/logs/*" "$OUT/" 2>/dev/null
+"${SCP[@]}" "root@127.0.0.1:/dev/shmem/*" "$OUT/" 2>/dev/null
 
 # Every input the supervisor processed on the target, replayed through the Lean model.
 # log-full is the one scenario whose log must be refused: its step log holds
