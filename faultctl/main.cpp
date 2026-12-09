@@ -2,10 +2,11 @@
 //
 //   faultctl restart <runId>
 //   faultctl kill-classifier <runId> <classifier>
+//   faultctl freeze-classifier <runId> <classifier>
 //
 // It sends one request to the launcher's name and prints the launcher's answer: "accepted", or
 // "rejected: <reason>". The launcher decides; this program holds no authority of its own and
-// names no program, pid or signal. The action comes from the fixed table below, and a number
+// names no program, pid, signal or duration: how long a freeze lasts is the launcher's. The action comes from the fixed table below, and a number
 // is at most 10 decimal digits and fits 32 bits. Anything else: usage, exit 2.
 //
 // Exit status: 0 accepted, 1 rejected, 2 usage, 3 no launcher or no answer within 1 s.
@@ -34,11 +35,13 @@ struct Entry {
 const Entry kActions[] = {
     {"restart", control::Action::Restart, 1},
     {"kill-classifier", control::Action::KillClassifier, 2},
+    {"freeze-classifier", control::Action::FreezeClassifier, 2},
 };
 
 int usage() {
     fprintf(stderr, "usage: faultctl restart <runId>\n"
-                    "       faultctl kill-classifier <runId> <classifier>\n");
+                    "       faultctl kill-classifier <runId> <classifier>\n"
+                    "       faultctl freeze-classifier <runId> <classifier>\n");
     return 2;
 }
 

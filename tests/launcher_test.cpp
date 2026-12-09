@@ -1,5 +1,5 @@
 // Host tests for the launcher's policy (launcher/lifecycle.cpp): start order, start
-// timeouts, which child is started again and when, restart and stop requests, and the
+// timeouts, which child is started again and when, restart, kill, freeze and stop requests, the
 // argument lists of an audit run and a demo run; and the record of started children with the
 // verdict on each of its lines (parseRecord, orphanVerdict).
 //
@@ -57,6 +57,8 @@ std::string show(const std::vector<Action>& actions) {
                           : std::string("rejected: ") + steadyhand::control::reasonText(a.reason);
                 break;
             case ActionKind::Kill: one = std::string("kill ") + program(a.role); break;
+            case ActionKind::Freeze: one = std::string("freeze ") + program(a.role); break;
+            case ActionKind::Thaw: one = std::string("thaw ") + program(a.role); break;
         }
         s += (s.empty() ? "" : "; ") + one;
     }
@@ -105,6 +107,12 @@ Event killOf(std::uint32_t runId, std::uint32_t classifier, std::uint64_t nowMs,
     Event e = restartOf(runId, nowMs, v);
     e.action = steadyhand::control::Action::KillClassifier;
     e.classifier = classifier;
+    return e;
+}
+
+Event freezeOf(std::uint32_t runId, std::uint32_t classifier, std::uint64_t nowMs, const StatusView& v) {
+    Event e = killOf(runId, classifier, nowMs, v);
+    e.action = steadyhand::control::Action::FreezeClassifier;
     return e;
 }
 
@@ -313,6 +321,79 @@ void killRequests() {
     expect(react(lc, c, at(EventKind::Tick, 1810)).empty(), "a kill starts nothing by itself");
 }
 
+void freezeRequests() {
+    const Config c = audit();
+    expect(c.freezeMs == 1000, "the freeze lasts 1000 ms unless -z says otherwise");
+    {
+        Lifecycle idle;
+        expect(react(idle, c, freezeOf(1, 1, 10, running(1))) == "rejected: start not complete", "freeze before the start is complete");
+        Lifecycle lc = up(c);
+        expect(react(lc, c, freezeOf(1, 1, 1000, StatusView{})) == "rejected: no fresh status", "freeze: no status, rejected");
+        expect(react(lc, c, freezeOf(1, 1, 1000, running(1, 501))) == "rejected: no fresh status", "freeze: status 501 ms old");
+        expect(react(lc, c, freezeOf(2, 1, 1000, running(1))) == "rejected: not the current run", "freeze: another run id");
+        expect(react(lc, c, freezeOf(1, 2, 1000, running(1))) == "rejected: not the current classifier", "freeze: a number not yet used");
+        expect(react(lc, c, freezeOf(1, 0, 1000, running(1))) == "rejected: not the current classifier", "freeze: number 0");
+        expect(!lc.frozen, "a rejected freeze changes nothing");
+        expect(react(lc, c, freezeOf(1, 1, 1000, running(1, 500))) == "accepted; freeze classifier",
+               "freeze of classifier 1 in run 1: reply first, then the stop");
+        expect(lc.frozen && lc.thawAtMs == 2000, "the continue is due freezeMs after the request");
+        expect(react(lc, c, freezeOf(1, 1, 1010, running(1))) == "rejected: already frozen", "a second freeze during the first");
+        expect(lc.thawAtMs == 2000, "and it does not move the continue");
+        expect(react(lc, c, at(EventKind::Tick, 1010)).empty() && react(lc, c, at(EventKind::Tick, 1999)).empty(),
+               "ticks before the time: nothing");
+        expect(react(lc, c, at(EventKind::Tick, 2000)) == "thaw classifier", "the tick at the time: one continue");
+        expect(!lc.frozen && react(lc, c, at(EventKind::Tick, 2010)).empty() && react(lc, c, at(EventKind::Tick, 9000)).empty(),
+               "and no second continue");
+        expect(lc.classifiers == 1 && !lc.respawnPending, "over the whole freeze: same classifier, no respawn, no authorization");
+        expect(react(lc, c, freezeOf(1, 1, 2100, running(1))) == "accepted; freeze classifier", "after the continue a freeze is accepted again");
+        expect(lc.thawAtMs == 3100, "with its own time");
+        // The run's state is not a rule, as for the kill.
+        react(lc, c, at(EventKind::Tick, 3100));
+        expect(react(lc, c, freezeOf(1, 1, 3200, failed(1))) == "accepted; freeze classifier", "freeze in a Failed run");
+    }
+    {   // A kill is accepted during a freeze; the classifier's end ends the freeze without a continue.
+        Lifecycle lc = up(c);
+        react(lc, c, freezeOf(1, 1, 1000, running(1)));
+        expect(react(lc, c, killOf(1, 1, 1100, running(1))) == "accepted; kill classifier", "kill of a frozen classifier");
+        expect(lc.frozen, "the kill request itself does not end the freeze: the end of the process does");
+        react(lc, c, at(EventKind::ChildExited, 1110, Role::Classifier));
+        expect(!lc.frozen && lc.respawnPending, "the classifier ended while frozen: freeze over, respawn scheduled");
+        expect(react(lc, c, freezeOf(1, 1, 1200, running(1))) == "rejected: no classifier", "freeze during a pending respawn");
+        expect(react(lc, c, at(EventKind::Tick, 1410)) == "spawn classifier 2; authorize classifier", "the respawn is as always");
+        expect(react(lc, c, at(EventKind::Tick, 2000)).empty() && react(lc, c, at(EventKind::Tick, 2010)).empty(),
+               "no continue at the old freeze's time: classifier 2 was never stopped");
+        expect(react(lc, c, freezeOf(1, 1, 2100, running(1))) == "rejected: not the current classifier", "freeze with the old number");
+        expect(react(lc, c, freezeOf(1, 2, 2100, running(1))) == "accepted; freeze classifier", "freeze with the new number");
+    }
+    {   // A stop request during a freeze: SIGKILL with the others, no continue.
+        Lifecycle lc = up(c);
+        react(lc, c, freezeOf(1, 1, 1000, running(1)));
+        expect(react(lc, c, at(EventKind::StopRequest, 1500)) == kCleanStop, "stop during a freeze: the clean stop");
+        expect(!lc.frozen && react(lc, c, at(EventKind::Tick, 2000)).empty() && react(lc, c, at(EventKind::Tick, 9000)).empty(),
+               "and no continue afterwards");
+        expect(react(lc, c, freezeOf(1, 1, 2100, running(1))) == "rejected: start not complete", "after stop: freeze answered, rejected");
+    }
+    {   // A fatal end during a freeze.
+        Lifecycle lc = up(c);
+        react(lc, c, freezeOf(1, 1, 1000, running(1)));
+        expect(react(lc, c, at(EventKind::ChildExited, 1500, Role::Supervisor)) == kStopAllExit1, "the supervisor ends during a freeze");
+        expect(!lc.frozen && react(lc, c, at(EventKind::Tick, 2000)).empty(), "and no continue afterwards");
+    }
+    {   // -z
+        Config z = audit();
+        z.freezeMs = 100;
+        Lifecycle lc = up(z);
+        react(lc, z, freezeOf(1, 1, 1000, running(1)));
+        expect(react(lc, z, at(EventKind::Tick, 1099)).empty() && react(lc, z, at(EventKind::Tick, 1100)) == "thaw classifier",
+               "the continue follows cfg.freezeMs");
+    }
+    namespace ctl = steadyhand::control;
+    expect(ctl::knownAction(3) && !ctl::knownAction(4) && !ctl::knownAction(0) &&
+               std::string(ctl::actionName(ctl::Action::FreezeClassifier)) == "freeze-classifier" &&
+               static_cast<int>(ctl::Reason::AlreadyFrozen) == 9,
+           "control.h: action 3 is freeze-classifier, 4 is unknown, reason 9 is already frozen");
+}
+
 void stopRequests() {
     const Config c = audit();
     {
@@ -510,6 +591,7 @@ int main() {
     otherChildren();
     restartRequests();
     killRequests();
+    freezeRequests();
     stopRequests();
     argumentLists();
     orphanRecords();

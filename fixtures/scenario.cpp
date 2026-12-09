@@ -1890,7 +1890,7 @@ void clfFlatline() {
 //
 // In launch-* scenarios this program is not the supervisor's parent and never opens the
 // supervisor's name. It starts `launcher`, reads the launcher's own log file, asks the
-// launcher for a restart or a classifier kill through `faultctl`, and sends the launcher its
+// launcher for a restart, a classifier kill or a classifier freeze through `faultctl`, and sends the launcher its
 // stop signal. A fault that no launcher request covers yet is the scenario's own act on a pid
 // from the launcher's spawn line.
 
@@ -2419,6 +2419,165 @@ void launchOrphanCleanup() {
     check(spawns == 4, "four spawns in the second launcher's log", num(spawns) + " spawn line(s)");
 }
 
+// The real pipeline under the launcher: classifier 1 is frozen on request (stopped by the
+// launcher, continued by the launcher 1000 ms later). The supervisor leaves ACTIVE by its
+// deadline while run 1 goes on, and is ACTIVE again with the same classifier process: no end,
+// no second classifier, no second authorization. Then two freezes that end without a continue:
+// a kill request during a freeze of classifier 1 (classifier 2 follows as always), and a stop
+// request during a freeze of classifier 2.
+void launchFreezeRecover() {
+    const std::string name = "launch-freeze-recover";
+    const long kFreezeMs = 1000;         // the launcher's default (-z is not given)
+    const long kContinueMarginMs = 150;  // the launcher's 10 ms loop and its status request, in a QEMU guest
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s"});
+    const std::string& log = l.logFile;
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0, "the pipeline the launcher started reaches ACTIVE", active1 > 0 ? lineText(line) : "no such line");
+    std::string spawnLine;
+    waitForLine(log, "spawn classifier 1 pid ", 0, &spawnLine);
+    const long clf1 = numberAfter(spawnLine, "spawn classifier 1 pid ");
+    if (active1 < 0 || clf1 <= 0) {
+        check(false, "classifier 1's pid is in the launcher's log", spawnLine);
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    const bool timeSaid = waitForLine(log, "classifier freeze " + num(kFreezeMs) + " ms", 0, &line) > 0;
+    check(timeSaid, "the launcher's start line gives the freeze time", timeSaid ? lineText(line) : "no such line");
+    const std::string who1 = "classifier 1 pid " + num(clf1);
+
+    printf("scenario   -- 500 ms later: freeze requests for run 1\n");
+    sleepMs(500);
+    expectFaultctl({"freeze-classifier", "1", "2"}, "rejected: not the current classifier", 1,
+                   "a freeze that names classifier 2 is rejected: classifier 1 is the current one");
+    expectFaultctl({"freeze-classifier", "1", "1"}, "accepted", 0, "the launcher accepts the freeze of classifier 1 in run 1");
+    expectFaultctl({"freeze-classifier", "1", "1"}, "rejected: already frozen", 1, "a second freeze at once is rejected");
+
+    std::string askedLine, stopLine, contLine, leftLine, backLine;
+    const long asked = waitForLine(log, "request: freeze-classifier run 1 classifier 1 from pid ", 1000, &askedLine, active1, "rejected");
+    const long stopped = waitForLine(log, "freeze " + who1 + ": SIGSTOP sent", 1000, &stopLine, asked);
+    check(asked > 0 && askedLine.find(": accepted") != std::string::npos && stopped > asked,
+          "the launcher's log has the request with its outcome, then the stop of classifier 1 with the pid of its spawn line",
+          stopped > 0 ? lineText(askedLine) + "; " + lineText(stopLine) : "no such lines");
+    const long cont = waitForLine(log, "continue " + who1 + ": SIGCONT sent", kFreezeMs + 1500, &contLine, stopped);
+    const long frozenFor = cont > 0 && stopped > 0 ? stampMs(contLine) - stampMs(stopLine) : -1;
+    check(cont > 0 && frozenFor >= kFreezeMs && frozenFor <= kFreezeMs + kContinueMarginMs,
+          "the launcher itself continues classifier 1, same pid, 1000 ms to 1150 ms after the stop",
+          cont > 0 ? lineText(contLine) + ", " + num(frozenFor) + " ms after the stop (launcher's stamps)" : "no continue line");
+
+    const long left = waitForLine(log, "status ", 0, &leftLine, stopped, "mode=ACTIVE");
+    check(left > stopped && cont > 0 && left < cont && leftLine.find("run=Running runId=1") != std::string::npos,
+          "between stop and continue the supervisor leaves ACTIVE by its deadline, and run 1 goes on",
+          left > 0 ? lineText(leftLine) : "no status line without ACTIVE after the stop");
+    const long back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 4000, &backLine, cont);
+    check(back > 0, "after the continue the supervisor is ACTIVE again in run 1", back > 0 ? lineText(backLine) : "not ACTIVE again in 4 s");
+    if (left > 0 && cont > 0 && back > 0) {
+        printf("scenario   info  launch-freeze-recover: stop -> fallback seen %ld ms; continue -> ACTIVE again %ld ms"
+               " (launcher's stamps, 10 ms loop; QEMU guest times)\n",
+               stampMs(leftLine) - stampMs(stopLine), stampMs(backLine) - stampMs(contLine));
+    }
+    long authorized = 0;
+    for (const std::string& one : readLines(log))
+        if (one.find("authorize producer: ") != std::string::npos) ++authorized;
+    const bool ended1 = waitForLine(log, who1 + " ended", 0) > 0;
+    const bool second = waitForLine(log, "spawn classifier 2", 0) > 0;
+    check(!ended1 && !second && authorized == 1 && kill(static_cast<pid_t>(clf1), 0) == 0,
+          "it is the same classifier: no end of classifier 1, no classifier 2, one producer authorization, the pid is alive",
+          std::string(ended1 ? "classifier 1 ended" : "not ended") + (second ? ", classifier 2 spawned" : ", no classifier 2") + ", " +
+              num(authorized) + " authorization(s)");
+
+    // A freeze that ends with the classifier: no continue for the dead pid.
+    printf("scenario   -- 300 ms later: freeze classifier 1 again, and 200 ms into it a kill request\n");
+    sleepMs(300);
+    expectFaultctl({"freeze-classifier", "1", "1"}, "accepted", 0, "after the continue a freeze of classifier 1 is accepted again");
+    const std::uint64_t secondFreezeAt = nowMs();
+    std::string stop2Line, endedLine, spawn2Line, auth2Line, active2Line;
+    const long stopped2 = waitForLine(log, "freeze " + who1 + ": SIGSTOP sent", 1000, &stop2Line, back);
+    sleepMs(200);
+    expectFaultctl({"kill-classifier", "1", "1"}, "accepted", 0, "a kill of the frozen classifier 1 is accepted");
+    const long ended = waitForLine(log, who1 + " ended (signal 9)", 1000, &endedLine, stopped2);
+    check(stopped2 > 0 && ended > 0, "the stopped classifier 1 ends by the kill", ended > 0 ? lineText(endedLine) : "no such line");
+    const long spawn2 = waitForLine(log, "spawn classifier 2 pid ", 2000, &spawn2Line, ended);
+    const long clf2 = numberAfter(spawn2Line, "spawn classifier 2 pid ");
+    const std::string who2 = "classifier 2 pid " + num(clf2);
+    const long auth2 = waitForLine(log, "authorize producer: " + who2 + ": ok", 1000, &auth2Line, spawn2);
+    const long active2 = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 4000, &active2Line, auth2);
+    check(spawn2 > 0 && auth2 > 0 && clf2 > 0 && clf2 != clf1 && active2 > 0,
+          "the launcher starts and authorizes classifier 2, and run 1 is ACTIVE with it",
+          active2 > 0 ? lineText(auth2Line) + "; " + lineText(active2Line) : "spawn: " + lineText(spawn2Line));
+    if (clf2 <= 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    // Until the second freeze's time is well over, whatever the lines above took.
+    while (nowMs() < secondFreezeAt + static_cast<std::uint64_t>(kFreezeMs + 400)) sleepMs(10);
+    long continues = 0;
+    for (const std::string& one : readLines(log))
+        if (one.find("  continue ") != std::string::npos) ++continues;
+    check(continues == 1 && kill(static_cast<pid_t>(clf2), 0) == 0 && waitForLine(log, who2 + " ended", 0) == -1,
+          "no continue was sent for the dead classifier 1 (one continue line in the whole log), and classifier 2 runs on",
+          num(continues) + " continue line(s), " + num(static_cast<long>(nowMs() - secondFreezeAt)) + " ms after the second freeze");
+
+    // A freeze that ends with a stop request: the stopped classifier is collected like the others.
+    expectFaultctl({"freeze-classifier", "1", "1"}, "rejected: not the current classifier", 1, "a freeze that names classifier 1 is rejected now");
+    expectFaultctl({"freeze-classifier", "1", "2"}, "accepted", 0, "the launcher accepts the freeze of classifier 2");
+    std::string stop3Line;
+    const long stopped3 = waitForLine(log, "freeze " + who2 + ": SIGSTOP sent", 1000, &stop3Line, active2);
+    check(stopped3 > 0, "the launcher's log has the stop of classifier 2", stopped3 > 0 ? lineText(stop3Line) : "no such line");
+    sleepMs(100);
+    printf("scenario   -- SIGTERM to the launcher while classifier 2 is frozen: stop request\n");
+    const std::uint64_t stopAt = nowMs();
+    const int rc = finishLauncher(l, SIGTERM, 2000);
+    check(rc == 0, "the launcher exits 0 within 2 s", "exit " + num(rc) + " after " + num(static_cast<long>(nowMs() - stopAt)) + " ms");
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+
+    // The whole log, now complete.
+    long spawns = 0, freezes = 0, runs2 = 0, restarts = 0;
+    continues = 0;
+    std::string collected;
+    for (const std::string& one : readLines(log)) {
+        if (one.find("  spawn ") != std::string::npos) ++spawns;
+        if (one.find("  freeze ") != std::string::npos) ++freezes;
+        if (one.find("  continue ") != std::string::npos) ++continues;
+        if (one.find("runId=2") != std::string::npos) ++runs2;
+        if (one.find("restart sent") != std::string::npos) ++restarts;
+        if (one.find("stop " + who2 + ": ") != std::string::npos) collected = one;
+    }
+    const bool gone2 = kill(static_cast<pid_t>(clf2), 0) == -1 && errno == ESRCH;
+    const long collectedAfter = collected.empty() || stopped3 <= 0 ? -1 : stampMs(collected) - stampMs(stop3Line);
+    check(collected.find(": ended") != std::string::npos && gone2 && collectedAfter >= 0 && collectedAfter < kFreezeMs,
+          "the stopped classifier 2 was ended and collected by the stop, before its freeze time was over; its pid is gone",
+          collected.empty() ? "no stop line" : lineText(collected) + ", " + num(collectedAfter) + " ms after its freeze");
+    check(freezes == 3 && continues == 1 && spawns == 5 && runs2 == 0 && restarts == 0,
+          "whole log: three stops, one continue, five spawns (two classifiers), no restart and no run 2",
+          num(freezes) + " freeze line(s), " + num(continues) + " continue line(s), " + num(spawns) + " spawn line(s)");
+
+    // The supervisor's step log: one run. Under classifier 1's session (the first replacement,
+    // input kind 4) it was ACTIVE, then not, then ACTIVE again; classifier 2 brings the second.
+    const std::vector<TraceLine> trace = readTrace(gOut + "/" + name + ".trace");
+    long runs = 0, replacements = 0;
+    int phase = 0;   // 1: ACTIVE; 2: then not ACTIVE; 3: then ACTIVE again
+    for (const TraceLine& t : trace) {
+        if (t.kind == -1) {
+            ++runs;
+            continue;
+        }
+        if (t.kind == 4) {
+            ++replacements;
+            continue;
+        }
+        if (replacements != 1) continue;
+        const bool active = t.mode == kActive;
+        if ((phase == 0 && active) || (phase == 1 && !active) || (phase == 2 && active)) ++phase;
+    }
+    check(runs == 1 && replacements == 2 && phase == 3,
+          "step log: one run; with classifier 1's session it was ACTIVE, not ACTIVE and ACTIVE again; two session replacements in all",
+          num(runs) + " run(s), " + num(replacements) + " session replacement(s), phase " + num(phase) + " of 3");
+}
+
 // ---- hand-sim telemetry -----------------------------------------------------------
 
 // One telemetry line as hand-sim/telemetry.h describes it.
@@ -2725,6 +2884,7 @@ const Entry kScenarios[] = {
     {"clf-flatline", clfFlatline},
     {"launch-kill-recover", launchKillRecover},
     {"launch-orphan-cleanup", launchOrphanCleanup},
+    {"launch-freeze-recover", launchFreezeRecover},
 };
 
 }  // namespace

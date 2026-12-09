@@ -60,6 +60,7 @@ std::vector<Action> fail(Lifecycle& lc, const std::string& why) {
     std::vector<Action> out;
     lc.phase = Phase::Stopped;
     lc.respawnPending = false;
+    lc.frozen = false;   // the stop below is SIGKILL, which ends a stopped process too
     out.push_back(say(why + ": stopping everything"));
     stopSenders(out);
     out.push_back(stop(Role::Supervisor));
@@ -77,6 +78,13 @@ void startClassifier(Lifecycle& lc, std::vector<Action>& out) {
 void scheduleRespawn(Lifecycle& lc, const Config& cfg, std::uint64_t nowMs) {
     lc.respawnPending = true;
     lc.respawnAtMs = nowMs + cfg.respawnMs;
+}
+
+Action onClassifier(ActionKind kind) {
+    Action a;
+    a.kind = kind;
+    a.role = Role::Classifier;
+    return a;
 }
 
 Action reply(control::Reason reason) {
@@ -100,6 +108,11 @@ control::Reason verdict(const Lifecycle& lc, const Event& ev) {
         case control::Action::KillClassifier:
             if (ev.classifier != static_cast<std::uint32_t>(lc.classifiers)) return Reason::NotCurrentClassifier;
             if (lc.respawnPending) return Reason::NoClassifier;
+            return Reason::None;
+        case control::Action::FreezeClassifier:
+            if (ev.classifier != static_cast<std::uint32_t>(lc.classifiers)) return Reason::NotCurrentClassifier;
+            if (lc.respawnPending) return Reason::NoClassifier;
+            if (lc.frozen) return Reason::AlreadyFrozen;
             return Reason::None;
     }
     return Reason::UnknownAction;
@@ -253,6 +266,10 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
                 lc.respawnPending = false;
                 startClassifier(lc, out);
             }
+            if (lc.phase == Phase::Up && lc.frozen && ev.nowMs >= lc.thawAtMs) {
+                lc.frozen = false;
+                out.push_back(onClassifier(ActionKind::Thaw));
+            }
             break;
 
         case EventKind::ChildExited:
@@ -263,7 +280,9 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
             }
             if (ev.role == Role::Classifier) {
                 // The only child that is started again. The run goes on meanwhile; the
-                // supervisor's deadline covers the gap.
+                // supervisor's deadline covers the gap. A freeze ends with the classifier:
+                // nothing is continued, the next classifier starts unfrozen.
+                lc.frozen = false;
                 if (lc.phase == Phase::Up) scheduleRespawn(lc, cfg, ev.nowMs);
                 break;
             }
@@ -283,10 +302,12 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
                 lc.restartSent = true;
                 lc.restartSentFor = ev.runId;
                 out.push_back(plain(ActionKind::SendRestart));
+            } else if (ev.action == control::Action::KillClassifier) {
+                out.push_back(onClassifier(ActionKind::Kill));
             } else {
-                Action kill = plain(ActionKind::Kill);
-                kill.role = Role::Classifier;
-                out.push_back(kill);
+                lc.frozen = true;
+                lc.thawAtMs = ev.nowMs + cfg.freezeMs;
+                out.push_back(onClassifier(ActionKind::Freeze));
             }
             break;
         }
@@ -294,6 +315,7 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
         case EventKind::StopRequest:
             lc.phase = Phase::Stopped;
             lc.respawnPending = false;
+            lc.frozen = false;   // no continue: the stop is SIGKILL
             stopSenders(out);
             out.push_back(plain(ActionKind::SendQuit));
             out.push_back(plain(ActionKind::ExitWithSupervisor));

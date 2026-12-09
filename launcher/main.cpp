@@ -1,7 +1,7 @@
 // launcher: the trusted process that starts the pipeline and owns the sender sessions.
 //
-//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>]
-//            [-s [-l <file>]] [-k <record>]
+//   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-z <ms>]
+//            [-t <ipv4>:<port>] [-s [-l <file>]] [-k <record>]
 //   launcher -K <record>
 //
 // It starts the supervisor (and so is the parent the supervisor takes its launcher requests
@@ -35,11 +35,17 @@
 // everything the children print go to <file>. So a reader of the "@" lines that has stopped
 // reading holds up the writer thread and nobody else, the supervisor's output included.
 //
-// Requests. A restart or a classifier kill is asked for with a message on the launcher's own
-// name (control.h; the client is faultctl). The loop takes at most one such message per pass,
-// never waits for one longer than the pass, and replies before it acts; lifecycle.cpp decides
-// from the supervisor's newest status and the launcher's own record. Until the security policy
-// exists (T5h) any process in the guest may open that name. SIGTERM or SIGINT stops the
+// Requests. A restart, a classifier kill or a classifier freeze is asked for with a message on
+// the launcher's own name (control.h; the client is faultctl). The loop takes at most one such
+// message per pass, never waits for one longer than the pass, and replies before it acts;
+// lifecycle.cpp decides from the supervisor's newest status and the launcher's own record.
+// Until the security policy exists (T5h) any process in the guest may open that name.
+//
+// Freeze: the launcher sends SIGSTOP to the classifier it spawned and, -z ms later (default
+// 1000, 100..10000), SIGCONT to the same pid. The loop does not wait in between: the continue
+// is decided on a later pass, so status, requests and collected exits go on. A classifier that
+// ends while stopped gets no SIGCONT. A launcher killed during a freeze leaves the classifier
+// stopped until the next launcher with -k ends it (control.h). SIGTERM or SIGINT stops the
 // classifier, emg-resmgr and hand-sim, asks the supervisor to quit and exits with the
 // supervisor's status. SIGUSR1 is ignored: it was the restart request before the channel.
 //
@@ -371,8 +377,9 @@ void doReply(Launcher& l, control::Reason reason) {
     char what[80];
     if (!control::knownAction(l.request.action)) {
         snprintf(what, sizeof what, "action %u run %u", static_cast<unsigned>(l.request.action), l.request.runId);
-    } else if (static_cast<control::Action>(l.request.action) == control::Action::KillClassifier) {
-        snprintf(what, sizeof what, "kill-classifier run %u classifier %u", l.request.runId, l.request.classifier);
+    } else if (static_cast<control::Action>(l.request.action) != control::Action::Restart) {
+        snprintf(what, sizeof what, "%s run %u classifier %u", control::actionName(static_cast<control::Action>(l.request.action)),
+                 l.request.runId, l.request.classifier);
     } else {
         snprintf(what, sizeof what, "restart run %u", l.request.runId);
     }
@@ -415,6 +422,24 @@ void execute(Launcher& l, const launch::Action& a) {
             } else {
                 kill(c.pid, SIGKILL);
                 say(l, "kill %s pid %d: SIGKILL sent", label(a.role, c).c_str(), static_cast<int>(c.pid));
+            }
+            break;
+        }
+        case ActionKind::Freeze:
+        case ActionKind::Thaw: {
+            const bool stop = a.kind == ActionKind::Freeze;
+            const char* what = stop ? "freeze" : "continue";
+            const char* sig = stop ? "SIGSTOP" : "SIGCONT";
+            const Child& c = child(l, a.role);
+            if (c.pid == -1) {
+                say(l, "%s %s: not running, nothing sent", what, label(a.role, c).c_str());
+            } else if (kill(c.pid, stop ? SIGSTOP : SIGCONT) == -1) {
+                say(l, "%s %s pid %d: %s FAILED: %s", what, label(a.role, c).c_str(), static_cast<int>(c.pid), sig, strerror(errno));
+            } else if (stop) {
+                say(l, "freeze %s pid %d: SIGSTOP sent, continue in %llu ms", label(a.role, c).c_str(), static_cast<int>(c.pid),
+                    static_cast<unsigned long long>(l.cfg.freezeMs));
+            } else {
+                say(l, "continue %s pid %d: SIGCONT sent", label(a.role, c).c_str(), static_cast<int>(c.pid));
             }
             break;
         }
@@ -633,7 +658,7 @@ void checkAwait(Launcher& l) {
 }
 
 int usage() {
-    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>] "
+    fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-z <ms>] [-t <ipv4>:<port>] "
                     "[-s [-l <file>]] [-k <record>]\n"
                     "       launcher -K <record>\n");
     return 2;
@@ -731,7 +756,7 @@ int main(int argc, char** argv) {
     static Launcher l;   // static: the writer thread keeps using its hand-over
     bool haveBin = false;
     std::string outputFile, cleanupOnly;
-    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:sl:k:K:")) != -1;) {
+    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:z:t:sl:k:K:")) != -1;) {
         if (opt == 'k') {
             l.recordPath = optarg;
         } else if (opt == 'K') {
@@ -759,6 +784,14 @@ int main(int argc, char** argv) {
                 return 2;
             }
             l.cfg.respawnMs = static_cast<std::uint64_t>(ms);
+        } else if (opt == 'z') {
+            char* end = nullptr;
+            const long ms = strtol(optarg, &end, 10);
+            if (end == optarg || *end != '\0' || ms < 100 || ms > 10000) {
+                fprintf(stderr, "launcher: -z wants a freeze time of 100..10000 ms\n");
+                return 2;
+            }
+            l.cfg.freezeMs = static_cast<std::uint64_t>(ms);
         } else {
             return usage();
         }
@@ -800,7 +833,8 @@ int main(int argc, char** argv) {
     } else {
         say(l, "demo run, not model-checked: no step log, no records; launcher pid %d", static_cast<int>(getpid()));
     }
-    say(l, "classifier respawn delay %llu ms, start step limit %llu ms", static_cast<unsigned long long>(l.cfg.respawnMs),
+    say(l, "classifier respawn delay %llu ms, classifier freeze %llu ms, start step limit %llu ms",
+        static_cast<unsigned long long>(l.cfg.respawnMs), static_cast<unsigned long long>(l.cfg.freezeMs),
         static_cast<unsigned long long>(l.cfg.startTimeoutMs));
 
     // The control channel, before anything is started: a second launcher cannot take the name.

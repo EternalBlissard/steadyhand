@@ -4,7 +4,8 @@
 //
 // Decided here: the start order and when each sender is authorized, what a start step that
 // does not complete leads to, which child is started again after it ends and when, what a
-// stop request becomes, the verdict on every control request (restart, classifier kill), the
+// stop request becomes, the verdict on every control request (restart, classifier kill,
+// classifier freeze) and when a frozen classifier is continued, the
 // argument list of every child, the text of the record of started children (launcher -k) and
 // what a later launcher does with each line of such a record (orphanVerdict).
 // Not done here: spawning, message I/O, signals, waiting and the log (launcher/main.cpp).
@@ -16,6 +17,9 @@
 //     old, and no restart was sent for that run id before;
 //   - a kill goes only to the classifier this launcher spawned, and only when the request
 //     names the current run and the newest classifier's number;
+//   - a freeze (stop, then continue after cfg.freezeMs) goes only to that same classifier under
+//     the same two conditions, one at a time; the continue is this code's own, on a Tick, and
+//     is never sent for a classifier that has ended or after a stop request;
 //   - only the classifier is started again. hand-sim, emg-resmgr and the supervisor are not;
 //   - after a stop request nothing is started;
 //   - a signal goes only to a pid this launcher spawned, with one more case: a pid that an
@@ -47,6 +51,7 @@ struct Config {
     std::string prefix;              // -o; empty: demo run, no child gets a record option
     std::string telemetry;           // -t; handed to hand-sim as it is, may be empty
     std::uint64_t respawnMs = 300;   // -c: from the classifier's end to the next one's start
+    std::uint64_t freezeMs = 1000;   // -z: from a freeze's stop to its continue
     std::uint64_t startTimeoutMs = 5000;  // for each start step
 };
 
@@ -108,6 +113,8 @@ enum class ActionKind : std::uint8_t {
                      // Always the first action of a ControlRequest's reaction.
     Kill,            // role (the classifier only): SIGKILL to the pid the launcher spawned.
                      // Its end is then seen like any other (ChildExited).
+    Freeze,          // role (the classifier only): SIGSTOP to the pid the launcher spawned
+    Thaw,            // role (the classifier only): SIGCONT to that same pid
 };
 
 struct Action {
@@ -135,6 +142,8 @@ struct Lifecycle {
     int classifiers = 0;               // classifiers started so far; the newest has this number
     bool respawnPending = false;
     std::uint64_t respawnAtMs = 0;
+    bool frozen = false;               // the newest classifier was stopped and not yet continued
+    std::uint64_t thawAtMs = 0;
     bool restartSent = false;          // a restart was sent for run id restartSentFor
     std::uint32_t restartSentFor = 0;
 };
