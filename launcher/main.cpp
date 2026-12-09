@@ -1,7 +1,8 @@
 // launcher: the trusted process that starts the pipeline and owns the sender sessions.
 //
 //   launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>]
-//            [-s [-l <file>]]
+//            [-s [-l <file>]] [-k <record>]
+//   launcher -K <record>
 //
 // It starts the supervisor (and so is the parent the supervisor takes its launcher requests
 // from), then hand-sim, emg-resmgr and the classifier, and authorizes hand-sim as the force
@@ -42,9 +43,27 @@
 // classifier, emg-resmgr and hand-sim, asks the supervisor to quit and exits with the
 // supervisor's status. SIGUSR1 is ignored: it was the restart request before the channel.
 //
+// With -k <record>: the launcher keeps a record of the children it started (lifecycle.h): one
+// line after every start, one after every child it collected, and the header alone after a
+// stop that collected them all. A launcher that is killed leaves its four children running,
+// with no parent that could ask the supervisor to quit and with the supervisor's name taken.
+// So before it starts anything, and holding its own name (no other launcher is alive), a
+// launcher with -k reads the record an earlier one left and ends, with SIGKILL, every listed
+// process that is still the recorded one: alive, with the start time the record gives. The
+// supervisor is ended last and like the others; what an audit run had not yet written is lost.
+// A listed pid that is gone or belongs to another process now is left alone and said so. If a
+// process does not go, or the record is not well formed, nothing is started: exit 1. Until
+// then nothing ends an orphaned pipeline: its supervisor goes on without a launcher. The
+// record is a file any process that can write there could forge, to have a process ended
+// whose pid and start time it knows (until T5h). Without -k: no record, no cleanup.
+//
+// With -K <record> and nothing else: that cleanup alone, then exit 0 (nothing listed, or
+// every listed process ended, gone or not the recorded one) or 1. Nothing is started.
+//
 // Only the four fixed programs under -b are started, with arguments built here; nothing a
-// caller says selects a program or a pid, and only pids this process spawned are authorized
-// or killed. Every decision is in lifecycle.cpp; this file carries the actions out. The loop
+// caller says selects a program or a pid. Only pids this process spawned are authorized or
+// killed, with the one case above: a pid from the record, checked against its start time
+// (orphanVerdict). Every decision is in lifecycle.cpp; this file carries the actions out. The loop
 // does not block on a child: exits are collected with WNOHANG, and every send to the
 // supervisor has a time limit. The two stop signals stay blocked and are taken only at the
 // loop's own wait, so no send is interrupted by one.
@@ -61,9 +80,11 @@
 #include <vector>
 
 #include <pthread.h>
+#include <devctl.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/procfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -85,6 +106,7 @@ constexpr std::uint64_t kStopLimitMs = 1000;  // a killed child to be gone
 constexpr std::uint64_t kQuitLimitMs = 2000;  // the supervisor to write its logs and exit
 constexpr std::uint64_t kStatusLineMs = 250;  // -s: a status line at least this often
 constexpr useconds_t kWriterPeriodUs = 5000;  // -s: the writer looks at the hand-over this often
+constexpr std::size_t kRecordReadMax = 8192;  // -k, -K: more bytes than a record can have
 const char* const kEmgPath = "/dev/emg";
 
 int linesFd = STDOUT_FILENO;   // where the writer thread writes; with -l the kept stdout
@@ -95,6 +117,7 @@ const char* const kRunNames[] = {"WaitingForForce", "Running", "Failed"};
 struct Child {
     pid_t pid = -1;
     int number = 0;  // classifier only
+    bool recorded = false;  // -k: its line is in the record and no gone line yet
 };
 
 struct Launcher {
@@ -107,6 +130,11 @@ struct Launcher {
     std::deque<launch::Event> pending;
     std::uint64_t startMs = 0;
     FILE* log = nullptr;
+
+    // -k only.
+    std::string recordPath;
+    int recordFd = -1;
+    bool recordFailed = false;
 
     bool haveStatus = false;
     bool statusFailed = false;
@@ -161,6 +189,50 @@ std::string label(Role role, const Child& c) {
     return s;
 }
 
+// -k: one line to the record, in one write. A failure is said once; the run goes on.
+bool recordWrite(Launcher& l, const std::string& text) {
+    if (l.recordFd == -1) return false;
+    if (write(l.recordFd, text.data(), text.size()) == static_cast<ssize_t>(text.size())) return true;
+    if (!l.recordFailed) say(l, "record %s: write FAILED: %s; children may be missing from it", l.recordPath.c_str(), strerror(errno));
+    l.recordFailed = true;
+    return false;
+}
+
+// -k: the record becomes its header line alone.
+bool recordReset(Launcher& l) {
+    if (l.recordFd == -1) return false;
+    if (ftruncate(l.recordFd, 0) == -1) {
+        say(l, "record %s: cannot empty it: %s", l.recordPath.c_str(), strerror(errno));
+        return false;
+    }
+    return recordWrite(l, std::string(launch::kRecordHeader) + "\n");
+}
+
+// -k: this launcher collected the child.
+void recordGone(Launcher& l, Child& c) {
+    if (c.recorded) recordWrite(l, launch::goneLine(static_cast<std::int32_t>(c.pid)));
+    c.recorded = false;
+}
+
+// What the kernel has for `pid`: whether there is such a process and, if so, its start time.
+launch::Observed observe(pid_t pid) {
+    launch::Observed o;
+    o.pid = static_cast<std::int32_t>(pid);
+    o.alive = kill(pid, 0) == 0 || errno != ESRCH;
+    if (!o.alive) return o;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/%d/as", static_cast<int>(pid));
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) return o;
+    procfs_info info;
+    if (devctl(fd, DCMD_PROC_INFO, &info, sizeof info, nullptr) == EOK) {
+        o.haveStartTime = true;
+        o.startTime = info.start_time;
+    }
+    close(fd);
+    return o;
+}
+
 // One request to the supervisor, given up after kSendLimitMs.
 bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr, std::size_t replySize = 0) {
     if (l.coid == -1) {
@@ -211,6 +283,15 @@ void doSpawn(Launcher& l, Role role, int number) {
         return;
     }
     c.pid = pid;
+    c.recorded = false;
+    if (l.recordFd != -1) {   // before anything else is done with the child
+        const launch::Observed o = observe(pid);
+        if (o.alive && o.haveStartTime) {
+            c.recorded = recordWrite(l, launch::recordLine({role, role == Role::Classifier ? number : 0, o.pid, o.startTime}));
+        } else {
+            say(l, "record: no start time for %s pid %d; it is not in the record", label(role, c).c_str(), static_cast<int>(pid));
+        }
+    }
     std::string line;
     for (std::size_t i = 1; i < args.size(); ++i) line += " " + args[i];
     say(l, "spawn %s pid %d:%s", label(role, c).c_str(), static_cast<int>(pid), line.empty() ? " (no arguments)" : line.c_str());
@@ -253,6 +334,7 @@ void doStop(Launcher& l, Role role) {
     const bool gone = collect(c.pid, kStopLimitMs, &st);
     say(l, "stop %s pid %d: %s", label(role, c).c_str(), static_cast<int>(c.pid),
         gone ? "ended" : "NOT collected after the limit");
+    if (gone) recordGone(l, c);   // not collected: its line stays, for the next launcher
     c.pid = -1;
 }
 
@@ -268,9 +350,13 @@ void doExitWithSupervisor(Launcher& l) {
     int st = 0;
     if (!collect(sup.pid, kQuitLimitMs, &st)) {
         kill(sup.pid, SIGKILL);
-        collect(sup.pid, kStopLimitMs, &st);
+        if (collect(sup.pid, kStopLimitMs, &st)) recordGone(l, sup);
         leave(l, 1, "the supervisor did not exit after the quit request and was killed");
     }
+    recordGone(l, sup);
+    bool anyLeft = false;
+    for (const Child& c : l.children) anyLeft = anyLeft || c.recorded;
+    if (!anyLeft) recordReset(l);   // every child this launcher recorded was collected
     const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
     leave(l, code, "the supervisor's status");
 }
@@ -418,6 +504,7 @@ void reap(Launcher& l) {
             Child& c = l.children[i];
             if (c.pid != pid) continue;
             say(l, "%s pid %d ended (%s)", label(role, c).c_str(), static_cast<int>(pid), describeEnd(st).c_str());
+            recordGone(l, c);
             c.pid = -1;
             feed(l, launch::EventKind::ChildExited, role);
             break;
@@ -547,8 +634,72 @@ void checkAwait(Launcher& l) {
 
 int usage() {
     fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-t <ipv4>:<port>] "
-                    "[-s [-l <file>]]\n");
+                    "[-s [-l <file>]] [-k <record>]\n"
+                    "       launcher -K <record>\n");
     return 2;
+}
+
+// -k, -K: ends what the record at `path` lists and is still the recorded process. Called with
+// the launcher's name held and before anything is started. False: the launcher must not start
+// (a process did not go, or the record cannot be read or is not well formed).
+bool endOrphans(Launcher& l, const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        if (errno == ENOENT) {
+            say(l, "orphan: record %s: no such file, nothing listed", path.c_str());
+            return true;
+        }
+        say(l, "orphan: record %s: cannot be read: %s; nothing ended", path.c_str(), strerror(errno));
+        return false;
+    }
+    std::string text;
+    char buf[1024];
+    ssize_t n = 0;
+    while (text.size() <= kRecordReadMax && (n = read(fd, buf, sizeof buf)) > 0) text.append(buf, static_cast<std::size_t>(n));
+    const int readErrno = errno;
+    close(fd);
+    if (n == -1) {
+        say(l, "orphan: record %s: cannot be read: %s; nothing ended", path.c_str(), strerror(readErrno));
+        return false;
+    }
+    if (text.size() > kRecordReadMax) {
+        say(l, "orphan: record %s: BAD RECORD (more than %zu bytes); nothing ended", path.c_str(), kRecordReadMax);
+        return false;
+    }
+    const launch::Record record = launch::parseRecord(text);
+    std::vector<launch::Observed> observed;
+    for (const launch::Recorded& r : record.listed) observed.push_back(observe(static_cast<pid_t>(r.pid)));
+    const launch::OrphanPlan plan = launch::orphanVerdict(record, observed, static_cast<std::int32_t>(getpid()));
+    if (plan.badRecord) {
+        say(l, "orphan: record %s: BAD RECORD (%s); nothing ended", path.c_str(), plan.why.c_str());
+        return false;
+    }
+    say(l, "orphan: record %s: %zu listed", path.c_str(), plan.lines.size());
+    bool allGone = true;
+    for (const launch::Orphan& o : plan.lines) {
+        const pid_t pid = static_cast<pid_t>(o.rec.pid);
+        const std::string who = launch::orphanLabel(o.rec);
+        if (o.verdict == launch::OrphanVerdict::AlreadyGone) {
+            say(l, "orphan %s pid %d: already gone", who.c_str(), static_cast<int>(pid));
+            continue;
+        }
+        if (o.verdict == launch::OrphanVerdict::NotThatProcess) {
+            say(l, "orphan %s pid %d: not that process, left alone", who.c_str(), static_cast<int>(pid));
+            continue;
+        }
+        // Not a child of this process: nothing to collect, so ask until the pid is gone.
+        kill(pid, SIGKILL);
+        const std::uint64_t from = monotonicMs();
+        bool gone = false;
+        for (;;) {
+            gone = kill(pid, 0) == -1 && errno == ESRCH;
+            if (gone || monotonicMs() - from > kStopLimitMs) break;
+            usleep(2000);
+        }
+        say(l, "orphan %s pid %d: %s", who.c_str(), static_cast<int>(pid), gone ? "ended" : "NOT gone after the limit");
+        allGone = allGone && gone;
+    }
+    return allGone;
 }
 
 // -l: keeps the given stdout for the "@" lines and puts `path` in the place of stdout and
@@ -579,9 +730,13 @@ bool moveOutput(const char* path) {
 int main(int argc, char** argv) {
     static Launcher l;   // static: the writer thread keeps using its hand-over
     bool haveBin = false;
-    std::string outputFile;
-    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:sl:")) != -1;) {
-        if (opt == 'b') {
+    std::string outputFile, cleanupOnly;
+    for (int opt; (opt = getopt(argc, argv, "b:f:j:o:c:t:sl:k:K:")) != -1;) {
+        if (opt == 'k') {
+            l.recordPath = optarg;
+        } else if (opt == 'K') {
+            cleanupOnly = optarg;
+        } else if (opt == 'b') {
             l.bin = optarg;
             haveBin = true;
         } else if (opt == 'f') {
@@ -607,6 +762,23 @@ int main(int argc, char** argv) {
         } else {
             return usage();
         }
+    }
+    if (!cleanupOnly.empty()) {   // -K <record> and nothing else
+        if (argc != 3 || optind != argc) return usage();
+        setvbuf(stdout, nullptr, _IOLBF, 0);
+        l.startMs = monotonicMs();
+        say(l, "cleanup only (-K), nothing will be started; launcher pid %d", static_cast<int>(getpid()));
+        l.control = name_attach(nullptr, control::kLauncherName, 0);
+        if (l.control == nullptr) {
+            say(l, "control: cannot attach the name %s: %s", control::kLauncherName, strerror(errno));
+            leave(l, 1, "a launcher may be alive: nothing ended");
+        }
+        if (!endOrphans(l, cleanupOnly)) leave(l, 1, "orphaned pipeline not ended");
+        // What was listed is dealt with: an existing record becomes its header alone.
+        l.recordPath = cleanupOnly;
+        l.recordFd = open(cleanupOnly.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+        if (l.recordFd != -1 && !recordReset(l)) leave(l, 1, "the record could not be emptied");
+        leave(l, 0, "cleanup only");
     }
     if (!haveBin || l.cfg.emgFile.empty() || optind != argc) return usage();
     if (!outputFile.empty() && !l.lines) {
@@ -640,6 +812,19 @@ int main(int argc, char** argv) {
     say(l, "control: requests on the name %s; any guest process may open this name until T5h", control::kLauncherName);
     signal(SIGUSR1, SIG_IGN);
     say(l, "SIGUSR1 is ignored");
+
+    // -k: holding the name, so no other launcher is alive. First end what an earlier launcher
+    // left, then start this launcher's own record.
+    if (!l.recordPath.empty()) {
+        if (!endOrphans(l, l.recordPath)) leave(l, 1, "orphaned pipeline not ended");
+        l.recordFd = open(l.recordPath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (l.recordFd == -1) {
+            say(l, "record %s: %s", l.recordPath.c_str(), strerror(errno));
+            leave(l, 1, "no record of the children");
+        }
+        if (!recordReset(l)) leave(l, 1, "no record of the children");
+        say(l, "record of started children: %s", l.recordPath.c_str());
+    }
 
     // Stop requests arrive as signals. They stay blocked and are taken at the end of each loop.
     sigset_t requests;

@@ -1,6 +1,7 @@
 // Host tests for the launcher's policy (launcher/lifecycle.cpp): start order, start
 // timeouts, which child is started again and when, restart and stop requests, and the
-// argument lists of an audit run and a demo run.
+// argument lists of an audit run and a demo run; and the record of started children with the
+// verdict on each of its lines (parseRecord, orphanVerdict).
 //
 //   launcher_test
 //
@@ -379,6 +380,126 @@ void argumentLists() {
     expect(react(lc, d, at(EventKind::Tick, 1300)) == "spawn classifier 2; authorize classifier", "demo: same respawn");
 }
 
+// The plan as one string: "<label> <pid>: end|gone|left", in the order of the plan.
+std::string show(const OrphanPlan& plan) {
+    if (plan.badRecord) return "BAD";
+    std::string s;
+    for (const Orphan& o : plan.lines) {
+        const char* v = o.verdict == OrphanVerdict::End ? "end" : o.verdict == OrphanVerdict::AlreadyGone ? "gone" : "left";
+        s += (s.empty() ? "" : "; ") + orphanLabel(o.rec) + " " + std::to_string(o.rec.pid) + ": " + v;
+    }
+    return s;
+}
+
+Observed seen(std::int32_t pid, std::uint64_t startTime) {
+    Observed o;
+    o.pid = pid;
+    o.alive = true;
+    o.haveStartTime = true;
+    o.startTime = startTime;
+    return o;
+}
+
+Observed absent(std::int32_t pid) {
+    Observed o;
+    o.pid = pid;
+    return o;
+}
+
+void orphanRecords() {
+    const std::string header = std::string(kRecordHeader) + "\n";
+    // The four lines a launcher writes, in its start order.
+    const std::string four = header + recordLine({Role::Supervisor, 0, 101, 5000}) + recordLine({Role::HandSim, 0, 102, 5001}) +
+                             recordLine({Role::Resmgr, 0, 103, 5002}) + recordLine({Role::Classifier, 1, 104, 5003});
+    expect(four == "steadyhand-children 1\nsupervisor 0 101 5000\nhand-sim 0 102 5001\nemg-resmgr 0 103 5002\nclassifier 1 104 5003\n",
+           "record: the text of four started children");
+    const std::vector<Observed> all = {seen(101, 5000), seen(102, 5001), seen(103, 5002), seen(104, 5003)};
+    const std::int32_t self = 900;
+
+    const Record r4 = parseRecord(four);
+    expect(!r4.bad && r4.listed.size() == 4, "record: four lines are four listed children");
+    expect(show(orphanVerdict(r4, all, self)) == "classifier 1 104: end; emg-resmgr 103: end; hand-sim 102: end; supervisor 101: end",
+           "orphans: all four are ended, senders first and the supervisor last");
+
+    // A classifier that was collected and its successor.
+    const Record respawned = parseRecord(four + goneLine(104) + recordLine({Role::Classifier, 2, 105, 6000}));
+    expect(!respawned.bad && respawned.listed.size() == 4, "record: a gone line cancels its child");
+    expect(show(orphanVerdict(respawned, {seen(101, 5000), seen(102, 5001), seen(103, 5002), seen(104, 7777), seen(105, 6000)}, self)) ==
+               "classifier 2 105: end; emg-resmgr 103: end; hand-sim 102: end; supervisor 101: end",
+           "orphans: the collected classifier is not in the plan, whatever has its pid now");
+    // The same pid given out again by the kernel to a later child of the same launcher.
+    const Record again = parseRecord(four + goneLine(104) + recordLine({Role::Classifier, 2, 104, 6000}));
+    expect(!again.bad && again.listed.size() == 4 && again.listed[3].startTime == 6000, "record: a pid may be listed again after its gone line");
+
+    // One process is no longer there.
+    expect(show(orphanVerdict(r4, {seen(101, 5000), absent(102), seen(103, 5002), seen(104, 5003)}, self)) ==
+               "classifier 1 104: end; emg-resmgr 103: end; hand-sim 102: gone; supervisor 101: end",
+           "orphans: a pid with no process is already gone");
+    // The pid is in use by another process.
+    expect(show(orphanVerdict(r4, {seen(101, 5000), seen(102, 5001), seen(103, 9999), seen(104, 5003)}, self)) ==
+               "classifier 1 104: end; emg-resmgr 103: left; hand-sim 102: end; supervisor 101: end",
+           "orphans: a pid whose start time differs is not that process and is left alone");
+    Observed unread = seen(101, 5000);
+    unread.haveStartTime = false;
+    expect(show(orphanVerdict(r4, {unread, seen(102, 5001), seen(103, 5002)}, self)) ==
+               "classifier 1 104: left; emg-resmgr 103: end; hand-sim 102: end; supervisor 101: left",
+           "orphans: no start time read, or no observation at all: left alone");
+    expect(show(orphanVerdict(r4, all, 103)) == "classifier 1 104: end; emg-resmgr 103: left; hand-sim 102: end; supervisor 101: end",
+           "orphans: the asking launcher's own pid is left alone even when the start time agrees");
+
+    // Records that list nothing.
+    expect(!parseRecord("").bad && parseRecord("").listed.empty(), "record: no bytes at all lists nothing");
+    expect(!parseRecord(header).bad && parseRecord(header).listed.empty(), "record: the header alone lists nothing");
+    expect(show(orphanVerdict(parseRecord(header), all, self)).empty(), "orphans: nothing listed, nothing in the plan");
+    const Record allGone = parseRecord(four + goneLine(104) + goneLine(103) + goneLine(102) + goneLine(101));
+    expect(!allGone.bad && allGone.listed.empty(), "record: every child collected lists nothing");
+
+    // Bad records: nothing is ended, also not the lines that are well formed.
+    struct Bad {
+        const char* what;
+        std::string text;
+    };
+    std::string many = header;
+    for (int i = 0; i < 65; ++i) many += recordLine({Role::Classifier, i + 1, 200 + i, 1});
+    std::string most = header;
+    for (int i = 0; i < 64; ++i) most += recordLine({Role::Classifier, i + 1, 200 + i, 1});
+    const Bad bad[] = {
+        {"another header", "steadyhand-children 2\n" + four.substr(header.size())},
+        {"no header", four.substr(header.size())},
+        {"an unknown role", four + "producer 0 106 1\n"},
+        {"a torn last line", four.substr(0, four.size() - 3)},
+        {"a last line without its newline", four.substr(0, four.size() - 1)},
+        {"65 lines", many},
+        {"three fields", four + "classifier 2 105\n"},
+        {"five fields", four + "classifier 2 105 1 1\n"},
+        {"two spaces", header + "supervisor 0  101 5000\n"},
+        {"an empty line", four + "\n"},
+        {"a signed pid", header + "supervisor 0 -101 5000\n"},
+        {"pid 1", header + "supervisor 0 1 5000\n"},
+        {"pid 0", header + "supervisor 0 0 5000\n"},
+        {"a pid beyond 31 bits", header + "supervisor 0 2147483648 5000\n"},
+        {"a start time beyond 64 bits", header + "supervisor 0 101 18446744073709551616\n"},
+        {"letters in a number", header + "supervisor 0 101 5000x\n"},
+        {"a classifier without a number", header + "classifier 0 104 5003\n"},
+        {"a numbered supervisor", header + "supervisor 1 101 5000\n"},
+        {"a pid listed twice", four + "classifier 2 104 6000\n"},
+        {"gone for an unlisted pid", four + "gone 555\n"},
+        {"gone twice", four + "gone 104\ngone 104\n"},
+        {"gone with a third field", four + "gone 104 1\n"},
+        {"a carriage return", header + "supervisor 0 101 5000\r\n"},
+    };
+    for (const Bad& b : bad) {
+        const Record r = parseRecord(b.text);
+        const OrphanPlan plan = orphanVerdict(r, all, self);
+        expect(r.bad && r.listed.empty() && !r.why.empty() && plan.badRecord && plan.lines.empty(),
+               std::string("bad record, nothing ended: ") + b.what);
+    }
+    expect(!parseRecord(most).bad && parseRecord(most).listed.size() == 64, "record: 64 lines are still a record");
+    expect(!parseRecord(header + "supervisor 0 101 18446744073709551615\n").bad, "record: the largest start time is read");
+    expect(orphanLabel({Role::Classifier, 3, 9, 0}) == "classifier 3" && orphanLabel({Role::Resmgr, 0, 9, 0}) == "emg-resmgr",
+           "orphans: the label names the classifier's number");
+}
+
 }  // namespace
 
 int main() {
@@ -391,6 +512,7 @@ int main() {
     killRequests();
     stopRequests();
     argumentLists();
+    orphanRecords();
     // Outside restartRequests() no reaction held a restart; say so once more over the whole record.
     expect(gAll.find("restart") == std::string::npos, "no restart in any reaction without a request");
     if (failures != 0) {

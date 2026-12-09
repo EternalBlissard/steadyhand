@@ -4,8 +4,9 @@
 //
 // Decided here: the start order and when each sender is authorized, what a start step that
 // does not complete leads to, which child is started again after it ends and when, what a
-// stop request becomes, the verdict on every control request (restart, classifier kill), and
-// the argument list of every child.
+// stop request becomes, the verdict on every control request (restart, classifier kill), the
+// argument list of every child, the text of the record of started children (launcher -k) and
+// what a later launcher does with each line of such a record (orphanVerdict).
 // Not done here: spawning, message I/O, signals, waiting and the log (launcher/main.cpp).
 //
 // Rules this code keeps:
@@ -16,7 +17,12 @@
 //   - a kill goes only to the classifier this launcher spawned, and only when the request
 //     names the current run and the newest classifier's number;
 //   - only the classifier is started again. hand-sim, emg-resmgr and the supervisor are not;
-//   - after a stop request nothing is started.
+//   - after a stop request nothing is started;
+//   - a signal goes only to a pid this launcher spawned, with one more case: a pid that an
+//     earlier launcher spawned and wrote into the record, when the process that has that pid
+//     now has the start time the record gives. A pid whose process is gone, or is another
+//     process (start time differs), or is this launcher itself, is left alone; a record that
+//     is not well formed in every line ends nothing.
 //
 // Plain C++ with no operating-system calls, so it builds and is tested on the host
 // (tests/launcher_test.cpp).
@@ -135,5 +141,74 @@ struct Lifecycle {
 
 // Advances `lc` in place and returns what main must do, in order.
 std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev);
+
+// ---- The record of started children (launcher -k) ---------------------------------------
+//
+// A text file. First line kRecordHeader. Then, in the order things happened:
+//
+//   <role> <number> <pid> <start time>    a child was started. Role: the program's name;
+//                                         number: the classifier's, 0 for the others; start
+//                                         time: the kernel's for that process, nanoseconds.
+//   gone <pid>                            the launcher collected that child.
+//
+// Unsigned decimals, one space between fields, every line ended by a newline. A file of no
+// bytes at all is a record that lists nothing: it is what an emptied record looks like for
+// the moment before its header is written again.
+inline constexpr char kRecordHeader[] = "steadyhand-children 1";
+inline constexpr std::size_t kRecordMaxLines = 64;   // after the header; more: not a record
+
+struct Recorded {
+    Role role = Role::Supervisor;
+    int number = 0;
+    std::int32_t pid = 0;
+    std::uint64_t startTime = 0;
+};
+
+std::string recordLine(const Recorded& r);   // with the newline
+std::string goneLine(std::int32_t pid);      // with the newline
+std::string orphanLabel(const Recorded& r);  // "supervisor", "classifier 2"
+
+struct Record {
+    bool bad = false;
+    std::string why;                // for the log, when bad
+    std::vector<Recorded> listed;   // started and not cancelled by a `gone` line, in file order
+};
+
+// Bad: the header is not kRecordHeader, a line is not one of the two forms, the last line has
+// no newline, a role is not one of the four, a number does not fit its role, a pid is below 2,
+// a pid is listed twice at once, a `gone` names a pid that is not listed, or there are more
+// than kRecordMaxLines lines. A bad record lists nothing.
+Record parseRecord(const std::string& text);
+
+// What the kernel says now about one recorded pid.
+struct Observed {
+    std::int32_t pid = 0;
+    bool alive = false;
+    bool haveStartTime = false;     // alive, and the start time could be read
+    std::uint64_t startTime = 0;
+};
+
+enum class OrphanVerdict : std::uint8_t {
+    End,             // alive with the recorded start time: it is the recorded process
+    AlreadyGone,     // no such process
+    NotThatProcess,  // alive, but not shown to be the recorded process: left alone
+};
+
+struct Orphan {
+    Recorded rec;
+    OrphanVerdict verdict = OrphanVerdict::NotThatProcess;
+};
+
+struct OrphanPlan {
+    bool badRecord = false;         // then `lines` is empty: nothing is ended
+    std::string why;
+    std::vector<Orphan> lines;      // classifiers, emg-resmgr, hand-sim, supervisor: senders
+                                    // first, the supervisor last
+};
+
+// End only for a listed pid whose observation says alive with the recorded start time. A pid
+// with no observation, with an unreadable start time, or equal to `self` (the launcher that
+// asks) is NotThatProcess.
+OrphanPlan orphanVerdict(const Record& recorded, const std::vector<Observed>& observed, std::int32_t self);
 
 }  // namespace steadyhand::launch

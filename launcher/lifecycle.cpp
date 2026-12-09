@@ -1,5 +1,7 @@
 #include "lifecycle.h"
 
+#include <algorithm>
+
 namespace steadyhand::launch {
 
 namespace {
@@ -104,6 +106,64 @@ control::Reason verdict(const Lifecycle& lc, const Event& ev) {
 }
 
 bool starting(Phase p) { return p == Phase::AwaitName || p == Phase::AwaitRunning || p == Phase::AwaitEmg; }
+
+// An unsigned decimal of digits only that fits 64 bits.
+bool parseNumber(const std::string& s, std::uint64_t& out) {
+    if (s.empty() || s.size() > 20) return false;
+    std::uint64_t v = 0;
+    for (const char ch : s) {
+        if (ch < '0' || ch > '9') return false;
+        const std::uint64_t digit = static_cast<std::uint64_t>(ch - '0');
+        if (v > (UINT64_MAX - digit) / 10) return false;
+        v = v * 10 + digit;
+    }
+    out = v;
+    return true;
+}
+
+bool parsePid(const std::string& s, std::int32_t& out) {
+    std::uint64_t v = 0;
+    if (!parseNumber(s, v) || v < 2 || v > static_cast<std::uint64_t>(INT32_MAX)) return false;
+    out = static_cast<std::int32_t>(v);
+    return true;
+}
+
+bool parseRole(const std::string& s, Role& out) {
+    for (const Role r : {Role::Supervisor, Role::HandSim, Role::Resmgr, Role::Classifier}) {
+        if (s == program(r)) {
+            out = r;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> fields(const std::string& line) {
+    std::vector<std::string> out(1);
+    for (const char ch : line) {
+        if (ch == ' ') out.emplace_back();
+        else out.back() += ch;
+    }
+    return out;
+}
+
+Record badRecord(const std::string& why) {
+    Record r;
+    r.bad = true;
+    r.why = why;
+    return r;
+}
+
+// Senders first, the supervisor last.
+int endRank(Role role) {
+    switch (role) {
+        case Role::Classifier: return 0;
+        case Role::Resmgr: return 1;
+        case Role::HandSim: return 2;
+        case Role::Supervisor: return 3;
+    }
+    return 3;
+}
 
 const char* stepName(Phase p) {
     switch (p) {
@@ -240,6 +300,84 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
             break;
     }
     return out;
+}
+
+std::string recordLine(const Recorded& r) {
+    return std::string(program(r.role)) + " " + std::to_string(r.number) + " " + std::to_string(r.pid) + " " +
+           std::to_string(r.startTime) + "\n";
+}
+
+std::string goneLine(std::int32_t pid) { return "gone " + std::to_string(pid) + "\n"; }
+
+std::string orphanLabel(const Recorded& r) {
+    std::string s = program(r.role);
+    if (r.role == Role::Classifier) s += " " + std::to_string(r.number);
+    return s;
+}
+
+Record parseRecord(const std::string& text) {
+    Record rec;
+    if (text.empty()) return rec;
+    if (text.back() != '\n') return badRecord("the last line is not complete");
+    std::vector<std::string> lines;
+    for (std::size_t at = 0; at < text.size();) {
+        const std::size_t end = text.find('\n', at);
+        lines.push_back(text.substr(at, end - at));
+        at = end + 1;
+    }
+    if (lines[0] != kRecordHeader) return badRecord("line 1 is not the header");
+    if (lines.size() - 1 > kRecordMaxLines) return badRecord("more than " + std::to_string(kRecordMaxLines) + " lines");
+    for (std::size_t i = 1; i < lines.size(); ++i) {
+        const std::string at = "line " + std::to_string(i + 1);
+        const std::vector<std::string> f = fields(lines[i]);
+        if (f.size() == 2 && f[0] == "gone") {
+            std::int32_t pid = 0;
+            if (!parsePid(f[1], pid)) return badRecord(at + ": not a pid");
+            const auto it = std::find_if(rec.listed.begin(), rec.listed.end(), [pid](const Recorded& r) { return r.pid == pid; });
+            if (it == rec.listed.end()) return badRecord(at + ": gone for a pid that is not listed");
+            rec.listed.erase(it);
+            continue;
+        }
+        Recorded r;
+        std::uint64_t number = 0;
+        if (f.size() != 4) return badRecord(at + ": not a record line");
+        if (!parseRole(f[0], r.role)) return badRecord(at + ": not one of the four roles");
+        if (!parseNumber(f[1], number) || number > 1000000 || (r.role == Role::Classifier) != (number != 0)) {
+            return badRecord(at + ": the number does not fit the role");
+        }
+        r.number = static_cast<int>(number);
+        if (!parsePid(f[2], r.pid)) return badRecord(at + ": not a pid");
+        if (!parseNumber(f[3], r.startTime)) return badRecord(at + ": not a start time");
+        for (const Recorded& other : rec.listed) {
+            if (other.pid == r.pid) return badRecord(at + ": pid listed twice");
+        }
+        rec.listed.push_back(r);
+    }
+    return rec;
+}
+
+OrphanPlan orphanVerdict(const Record& recorded, const std::vector<Observed>& observed, std::int32_t self) {
+    OrphanPlan plan;
+    if (recorded.bad) {
+        plan.badRecord = true;
+        plan.why = recorded.why;
+        return plan;
+    }
+    for (const Recorded& r : recorded.listed) {
+        Orphan o;
+        o.rec = r;
+        o.verdict = OrphanVerdict::NotThatProcess;
+        for (const Observed& seen : observed) {
+            if (seen.pid != r.pid) continue;
+            if (!seen.alive) o.verdict = OrphanVerdict::AlreadyGone;
+            else if (seen.haveStartTime && seen.startTime == r.startTime && r.pid != self) o.verdict = OrphanVerdict::End;
+            break;
+        }
+        plan.lines.push_back(o);
+    }
+    std::stable_sort(plan.lines.begin(), plan.lines.end(),
+                     [](const Orphan& a, const Orphan& b) { return endRank(a.rec.role) < endRank(b.rec.role); });
+    return plan;
 }
 
 }  // namespace steadyhand::launch

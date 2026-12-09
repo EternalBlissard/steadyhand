@@ -19,7 +19,9 @@
 // The classifier's send record is <name>.producer.<n>.sent, its windows record
 // <name>.producer.<n>.windows (tests/check_classifier.py).
 // The launch-* scenarios start `launcher`, which starts and owns that pipeline; the scenario is
-// then not the supervisor's parent. The launcher's log is <name>.launcher.
+// then not the supervisor's parent. The launcher's log is <name>.launcher. launch-orphan-cleanup
+// runs two launchers one after the other; the first one's files are <name>-a.*, and
+// <name>.children is the record of started children both are given (launcher -k).
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
 #include <cerrno>
@@ -2314,6 +2316,109 @@ void launchKillRecover() {
     printf("scenario   info  launch-kill-recover classifier 2: %s\n", firstCommandTimes(lb, 0).c_str());
 }
 
+// A launcher killed with SIGKILL leaves its four children running. The next launcher, given
+// the same record of started children (-k), ends exactly those four before it starts its own
+// pipeline, and that pipeline reaches ACTIVE. Launcher A's files are <name>-a.*, B's <name>.*.
+void launchOrphanCleanup() {
+    const std::string name = "launch-orphan-cleanup";
+    const std::string record = gOut + "/" + name + ".children";
+    const char* const labels[4] = {"supervisor", "hand-sim", "emg-resmgr", "classifier 1"};
+    std::string line;
+
+    Launched a;
+    startLauncher(a, name + "-a", {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name + "-a", "-s", "-k", record});
+    const long activeA = waitForLine(a.logFile, "mode=ACTIVE", 8000, &line);
+    check(activeA > 0, "the first launcher's pipeline reaches ACTIVE", activeA > 0 ? lineText(line) : "no such line");
+    long pids[4] = {-1, -1, -1, -1};
+    bool havePids = true;
+    std::string pidText;
+    for (int i = 0; i < 4; ++i) {
+        const std::string key = std::string("spawn ") + labels[i] + " pid ";
+        if (waitForLine(a.logFile, key, 0, &line) > 0) pids[i] = numberAfter(line, key);
+        havePids = havePids && pids[i] > 1;
+        pidText += (i == 0 ? "" : ", ") + std::string(labels[i]) + " " + num(pids[i]);
+    }
+    if (activeA < 0 || !havePids) {
+        check(false, "the four pids are in the first launcher's spawn lines", pidText);
+        finishLauncher(a, SIGTERM, 3000);
+        return;
+    }
+    const std::vector<std::string> recordA = readLines(record);
+    check(recordA.size() == 5 && recordA[0] == "steadyhand-children 1" && waitForLine(record, "gone", 0) == -1,
+          "the record lists the four children: header and four lines", num(static_cast<long>(recordA.size())) + " line(s)");
+
+    printf("scenario   -- SIGKILL to the first launcher (pid %d)\n", static_cast<int>(a.pid));
+    kill(a.pid, SIGKILL);
+    const int rcA = waitExit(a.pid, 1000);
+    sleepMs(300);
+    int alive = 0;
+    for (const long pid : pids) alive += kill(static_cast<pid_t>(pid), 0) == 0 ? 1 : 0;
+    check(rcA == 128 + SIGKILL && alive == 4, "the four processes outlive the killed launcher",
+          "launcher ended with " + num(rcA) + "; " + num(alive) + " of 4 alive 300 ms later: " + pidText);
+    std::string said;
+    const int noLauncher = faultctl({"restart", "1"}, said);
+    check(noLauncher == 3, "faultctl finds no launcher: nobody can be asked for a restart", said + ", exit " + num(noLauncher));
+
+    printf("scenario   -- a second launcher with the same record\n");
+    Launched b;
+    startLauncher(b, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s", "-k", record});
+    const std::string& log = b.logFile;
+    std::string activeLine, spawnLine, listedLine;
+    const long activeB = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 10000, &activeLine);
+    const long firstSpawn = waitForLine(log, "  spawn ", 0, &spawnLine);
+    const long listed = waitForLine(log, "orphan: record " + record + ": 4 listed", 0, &listedLine);
+    int ended = 0;
+    long lastEnded = -1;
+    std::string endedText;
+    for (int i = 0; i < 4; ++i) {
+        const long at = waitForLine(log, std::string("orphan ") + labels[i] + " pid " + num(pids[i]) + ": ended", 0, &line);
+        if (at > 0 && firstSpawn > 0 && at < firstSpawn) ++ended;
+        if (at > lastEnded) lastEnded = at;
+        endedText += (i == 0 ? "" : "; ") + (at > 0 ? lineText(line) : std::string(labels[i]) + ": no such line");
+    }
+    check(listed > 0 && ended == 4, "the second launcher ends each recorded process before it starts its own",
+          endedText + "; first spawn on line " + num(firstSpawn));
+    const long supEnded = waitForLine(log, "orphan supervisor pid " + num(pids[0]) + ": ended", 0);
+    check(supEnded > 0 && supEnded == lastEnded, "the orphaned supervisor is ended last, after the three senders",
+          "supervisor on line " + num(supEnded) + ", last of the four on line " + num(lastEnded));
+    alive = 0;
+    for (const long pid : pids) alive += kill(static_cast<pid_t>(pid), 0) == 0 ? 1 : 0;
+    check(alive == 0, "none of the first launcher's four pids answers any more", num(alive) + " of 4 alive");
+    check(activeB > 0, "the second pipeline reaches ACTIVE", activeB > 0 ? lineText(activeLine) : "not ACTIVE in run 1 in 10 s");
+    if (listed > 0 && firstSpawn > 0) {
+        printf("scenario   info  launch-orphan-cleanup: second launcher's start -> record read %ld ms -> its first spawn %ld ms"
+               " (launcher's stamps; QEMU guest times)\n",
+               stampMs(listedLine), stampMs(spawnLine));
+    }
+    // If the cleanup did not happen: end the first launcher's children here, so that the next
+    // scenario starts clean. The checks above have already failed in that case.
+    for (const long pid : pids)
+        if (kill(static_cast<pid_t>(pid), 0) == 0) kill(static_cast<pid_t>(pid), SIGKILL);
+    pthread_join(a.reader, nullptr);   // ends with the last process that held A's pipe
+    close(a.readFd);
+
+    const std::vector<std::string> recordB = readLines(record);
+    bool ownOnly = recordB.size() == 5;
+    for (const long pid : pids)
+        for (const std::string& r : recordB) ownOnly = ownOnly && r.find(" " + num(pid) + " ") == std::string::npos;
+    check(ownOnly, "the record now lists the second launcher's four children and none of the first's",
+          num(static_cast<long>(recordB.size())) + " line(s)");
+    sleepMs(300);
+
+    printf("scenario   -- SIGTERM to the second launcher: stop request\n");
+    const int rc = finishLauncher(b, SIGTERM, 2000);
+    check(rc == 0, "the second launcher exits 0 within 2 s", "exit " + num(rc));
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+    const std::vector<std::string> recordEnd = readLines(record);
+    check(recordEnd.size() == 1 && recordEnd[0] == "steadyhand-children 1", "after the stop the record is its header line only",
+          num(static_cast<long>(recordEnd.size())) + " line(s)" + (recordEnd.empty() ? "" : ", first: " + recordEnd[0]));
+    long spawns = 0;
+    for (const std::string& l : readLines(log))
+        if (l.find("  spawn ") != std::string::npos) ++spawns;
+    check(spawns == 4, "four spawns in the second launcher's log", num(spawns) + " spawn line(s)");
+}
+
 // ---- hand-sim telemetry -----------------------------------------------------------
 
 // One telemetry line as hand-sim/telemetry.h describes it.
@@ -2619,6 +2724,7 @@ const Entry kScenarios[] = {
     {"clf-restart", clfRestart},
     {"clf-flatline", clfFlatline},
     {"launch-kill-recover", launchKillRecover},
+    {"launch-orphan-cleanup", launchOrphanCleanup},
 };
 
 }  // namespace
