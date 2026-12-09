@@ -8,6 +8,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sched.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -114,12 +115,14 @@ int connectTo(const Target& t) {
     if (fd == -1) return -1;
     const timeval limit{kSendTimeoutMs / 1000, static_cast<suseconds_t>((kSendTimeoutMs % 1000) * 1000)};
     const int space = kSendBufferBytes;
+    const int now = 1;  // each line leaves at once: no waiting for the listener's acknowledgement
     sockaddr_in to{};
     to.sin_family = AF_INET;
     to.sin_port = htons(t.port);
     std::memcpy(&to.sin_addr, t.ip, 4);
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) == -1 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &space, sizeof space) == -1 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &now, sizeof now) == -1 ||
         connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof to) == -1 || shutdown(fd, SHUT_RD) == -1) {
         const int error = errno;
         close(fd);

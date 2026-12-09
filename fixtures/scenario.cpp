@@ -2238,7 +2238,18 @@ struct Stream {
     std::vector<std::string> lines;  // complete lines, without the '\n'
     std::string partial;
     bool ended = false;  // the other side closed, or the connection failed
+    std::vector<std::uint64_t> at;  // nowMs() when each line's last byte was read
 };
+
+// When the lines came, for a check's detail text: the first, and the longest silence.
+std::string arrivals(const Stream& st, std::uint64_t from) {
+    if (st.at.empty()) return "no line";
+    std::uint64_t gap = st.at[0] - from, end = st.at[0];
+    for (std::size_t i = 1; i < st.at.size(); ++i)
+        if (st.at[i] - st.at[i - 1] > gap) gap = st.at[i] - st.at[i - 1], end = st.at[i];
+    return "first after " + num(static_cast<long>(st.at[0] - from)) + " ms, longest silence " +
+           num(static_cast<long>(gap)) + " ms ending at " + num(static_cast<long>(end - from)) + " ms";
+}
 
 // Read whatever arrives on `fd` for `ms`.
 void receiveFor(int fd, long ms, Stream& st) {
@@ -2258,6 +2269,7 @@ void receiveFor(int fd, long ms, Stream& st) {
             if (buf[i] == '\n') {
                 st.lines.push_back(st.partial);
                 st.partial.clear();
+                st.at.push_back(nowMs());
             } else {
                 st.partial.push_back(buf[i]);
             }
@@ -2303,6 +2315,7 @@ void simTelemetry() {
     int fd = acceptWithin(l, 2000);
     check(fd != -1, "hand-sim connects within 2 s", fd != -1 ? num(static_cast<long>(nowMs() - t)) + " ms" : "no connection");
     Stream st;
+    const std::uint64_t opened = nowMs();
     if (fd != -1) receiveFor(fd, 1000, st);
     long bad = 0, outOfOrder = 0, otherRun = 0, overLimit = 0, jointRange = 0;
     unsigned largestJoint = 0, largestLimit = 0;
@@ -2325,7 +2338,8 @@ void simTelemetry() {
         prev = cur;
         havePrev = true;
     }
-    check(st.lines.size() >= 25, "at least 25 lines in 1 s", num(static_cast<long>(st.lines.size())) + " lines");
+    check(st.lines.size() >= 25, "at least 25 lines in 1 s",
+          num(static_cast<long>(st.lines.size())) + " lines, " + arrivals(st, opened));
     check(bad == 0 && havePrev, "every line has the documented keys in order", bad == 0 ? "0 bad" : num(bad) + " bad, first: " + firstBad);
     check(outOfOrder == 0, "seq strictly increasing", num(outOfOrder) + " out of order, last seq " + num(prev.seq));
     check(otherRun == 0, "every line says run 1, Running", num(otherRun) + " other");
