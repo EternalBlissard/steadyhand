@@ -35,7 +35,8 @@
 // everything the children print go to <file>. So a reader of the "@" lines that has stopped
 // reading holds up the writer thread and nobody else, the supervisor's output included.
 //
-// Requests. A restart, a classifier kill or a classifier freeze is asked for with a message on
+// Requests. A restart, a classifier kill, a classifier freeze or a sensor fault (noise,
+// flatline) is asked for with a message on
 // the launcher's own name (control.h; the client is faultctl). The loop takes at most one such
 // message per pass, never waits for one longer than the pass, and replies before it acts;
 // lifecycle.cpp decides from the supervisor's newest status and the launcher's own record.
@@ -48,6 +49,12 @@
 // stopped until the next launcher with -k ends it (control.h). SIGTERM or SIGINT stops the
 // classifier, emg-resmgr and hand-sim, asks the supervisor to quit and exits with the
 // supervisor's status. SIGUSR1 is ignored: it was the restart request before the channel.
+//
+// Sensor fault: for an accepted noise or flatline request the launcher opens /dev/emg, sends
+// one devctl (DCMD_EMG_FAULT, 40 hops) and closes it. It never reads the stream, and it does
+// not end the fault: emg-resmgr does, after those hops, whatever becomes of the launcher. The
+// devctl has the time limit of every other send (200 ms); the open has none (control.h). The
+// line after the request line gives the hops emg-resmgr named, or why it was refused.
 //
 // With -k <record>: the launcher keeps a record of the children it started (lifecycle.h): one
 // line after every start, one after every child it collected, and the header alone after a
@@ -94,6 +101,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "../common/emg_stream.h"
 #include "../common/messages.h"
 #include "control.h"
 #include "lifecycle.h"
@@ -114,6 +122,10 @@ constexpr std::uint64_t kStatusLineMs = 250;  // -s: a status line at least this
 constexpr useconds_t kWriterPeriodUs = 5000;  // -s: the writer looks at the hand-over this often
 constexpr std::size_t kRecordReadMax = 8192;  // -k, -K: more bytes than a record can have
 const char* const kEmgPath = "/dev/emg";
+
+static_assert(control::kSensorFaultHopMs == emg::kHopMs && control::kSensorFaultHops <= emg::kFaultMaxHops &&
+                  control::kSensorModeNoise == emg::kFaultNoise && control::kSensorModeFlatline == emg::kFaultFlatline,
+              "control.h's sensor fault numbers are those of common/emg_stream.h");
 
 int linesFd = STDOUT_FILENO;   // where the writer thread writes; with -l the kept stdout
 
@@ -377,14 +389,38 @@ void doReply(Launcher& l, control::Reason reason) {
     char what[80];
     if (!control::knownAction(l.request.action)) {
         snprintf(what, sizeof what, "action %u run %u", static_cast<unsigned>(l.request.action), l.request.runId);
-    } else if (static_cast<control::Action>(l.request.action) != control::Action::Restart) {
-        snprintf(what, sizeof what, "%s run %u classifier %u", control::actionName(static_cast<control::Action>(l.request.action)),
-                 l.request.runId, l.request.classifier);
+    } else if (const control::Action action = static_cast<control::Action>(l.request.action);
+               action == control::Action::Restart || control::sensorAction(action)) {
+        snprintf(what, sizeof what, "%s run %u", control::actionName(action), l.request.runId);   // the run only
     } else {
-        snprintf(what, sizeof what, "restart run %u", l.request.runId);
+        snprintf(what, sizeof what, "%s run %u classifier %u", control::actionName(action), l.request.runId, l.request.classifier);
     }
     if (accepted) say(l, "request: %s from pid %d: accepted", what, l.requestPid);
     else say(l, "request: %s from pid %d: rejected: %s", what, l.requestPid, control::reasonText(reason));
+}
+
+// One open, one devctl, one close on /dev/emg; never a read. The outcome is one line.
+void doSensorFault(Launcher& l, std::uint32_t mode) {
+    const char* name = emg::faultName(mode);
+    const int fd = open(kEmgPath, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        say(l, "sensor fault %s: refused: %s: %s", name, kEmgPath, strerror(errno));
+        return;
+    }
+    emg::FaultIo io{};
+    io.request = emg::FaultRequest{mode, control::kSensorFaultHops};
+    sigevent unblock;
+    SIGEV_UNBLOCK_INIT(&unblock);
+    std::uint64_t limitNs = kSendLimitMs * 1000000ull;
+    TimerTimeout(CLOCK_MONOTONIC, _NTO_TIMEOUT_SEND | _NTO_TIMEOUT_REPLY, &unblock, &limitNs, nullptr);
+    const int rc = devctl(fd, DCMD_EMG_FAULT, &io, sizeof io, nullptr);
+    close(fd);
+    if (rc != EOK) {
+        say(l, "sensor fault %s: refused: %s", name, strerror(rc));
+        return;
+    }
+    say(l, "sensor fault %s: hops %llu to %llu", name, static_cast<unsigned long long>(io.reply.firstHop),
+        static_cast<unsigned long long>(io.reply.lastHop));
 }
 
 void execute(Launcher& l, const launch::Action& a) {
@@ -443,6 +479,7 @@ void execute(Launcher& l, const launch::Action& a) {
             }
             break;
         }
+        case ActionKind::SensorFault: doSensorFault(l, static_cast<std::uint32_t>(a.number)); break;
     }
 }
 
@@ -836,6 +873,8 @@ int main(int argc, char** argv) {
     say(l, "classifier respawn delay %llu ms, classifier freeze %llu ms, start step limit %llu ms",
         static_cast<unsigned long long>(l.cfg.respawnMs), static_cast<unsigned long long>(l.cfg.freezeMs),
         static_cast<unsigned long long>(l.cfg.startTimeoutMs));
+    say(l, "sensor fault %u hops, counted as running for %llu ms", control::kSensorFaultHops,
+        static_cast<unsigned long long>(control::kSensorFaultCountedMs));
 
     // The control channel, before anything is started: a second launcher cannot take the name.
     l.control = name_attach(nullptr, control::kLauncherName, 0);

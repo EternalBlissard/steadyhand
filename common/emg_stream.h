@@ -84,6 +84,52 @@ struct Info {
 };
 static_assert(sizeof(Info) == 48, "Info layout");
 
+// DCMD_EMG_FAULT: for `hops` hops, starting with the next hop to complete, every reader gets
+// altered samples in place of the file's. emg-resmgr ends the fault itself; there is no call
+// that ends or extends one. Hop numbers, lengths, sourceIndex, flags, joins, wrap and rewind go
+// on as without a fault, and nothing in HopHeader or Info marks a faulted hop: a reader is not
+// told. Hops complete before the call stay as in the file.
+//
+//   kFaultNoise     file sample plus an integer in [-kNoiseCounts, +kNoiseCounts], saturated to
+//                   int16: a pure function of a fixed seed, the sample's global index and the
+//                   channel (noiseAt() in emg-resmgr/replay.h), so every reader, and a test on
+//                   the host, gets the same value for the same sample.
+//   kFaultFlatline  every frame is the first frame of the fault's first hop as in the file:
+//                   each channel constant, at its own value.
+//
+// Refused: EINVAL for another mode, 0 hops or more than kFaultMaxHops; EBUSY until an earlier
+// fault's last hop has left the ring (so a reader that lags inside the ring never sees a hop
+// change between two faults).
+//
+// KNOWN LIMIT until the security policy exists (task T5h): any process that can open /dev/emg
+// can send this devctl, and so alter what every reader gets, one bounded fault after another.
+inline constexpr std::uint32_t kFaultNoise = 1;
+inline constexpr std::uint32_t kFaultFlatline = 2;
+inline constexpr std::uint32_t kFaultMaxHops = 200;
+
+inline const char* faultName(std::uint32_t mode) {
+    return mode == kFaultNoise ? "noise" : mode == kFaultFlatline ? "flatline" : "?";
+}
+
+struct FaultRequest {
+    std::uint32_t mode;  // kFaultNoise, kFaultFlatline
+    std::uint32_t hops;  // 1..kFaultMaxHops
+};
+static_assert(sizeof(FaultRequest) == 8, "FaultRequest layout");
+
+struct FaultReply {
+    std::uint64_t firstHop;  // the first and the last hop that carry the fault
+    std::uint64_t lastHop;
+};
+static_assert(sizeof(FaultReply) == 16, "FaultReply layout");
+
+// The devctl's buffer: the request on the way in, the reply on the way out.
+union FaultIo {
+    FaultRequest request;
+    FaultReply reply;
+};
+static_assert(sizeof(FaultIo) == 16, "FaultIo layout");
+
 }  // namespace steadyhand::emg
 
 #ifdef __QNX__
@@ -91,4 +137,5 @@ static_assert(sizeof(Info) == 48, "Info layout");
 // index is a multiple of alignSamples(rate); global sample and hop numbers continue.
 #define DCMD_EMG_REWIND __DION(_DCMD_MISC, 0x45)
 #define DCMD_EMG_INFO __DIOF(_DCMD_MISC, 0x46, steadyhand::emg::Info)
+#define DCMD_EMG_FAULT __DIOTF(_DCMD_MISC, 0x47, steadyhand::emg::FaultIo)
 #endif

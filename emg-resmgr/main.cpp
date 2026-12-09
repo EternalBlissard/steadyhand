@@ -8,7 +8,14 @@
 //
 // One thread. A timer pulse about every 10 ms moves the head to
 // elapsed_ns * rate / 1e9 samples since the start, so pacing errors do not add up.
-// The decisions (hops, cursors, joins, rewind) are in replay.cpp and run in the host tests.
+// The decisions (hops, cursors, joins, rewind, sensor faults) are in replay.cpp and run in the
+// host tests.
+//
+// Sensor fault (DCMD_EMG_FAULT, common/emg_stream.h): for a number of hops every reader gets
+// noisy or flat samples in place of the file's. The hop is altered when it is handed to a
+// reader, into one buffer made at the start; a hop without a fault still goes out straight
+// from the file. The fault ends by itself; one line on stderr when it is set, one when its
+// last hop is complete. Until T5h any process that can open /dev/emg can send the devctl.
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +56,8 @@ std::vector<std::int16_t> gSamples;
 std::vector<Waiter> gWaiters;
 std::uint64_t gStartNs = 0;
 emg::HopHeader gHeader;  // reply buffer; one thread, one reply at a time
+std::vector<std::int16_t> gFaulted;  // the samples of a faulted hop, same rule; sized in main()
+bool gFaultEndSaid = true;           // the newest fault's end line was printed
 
 std::uint64_t nowNs() {
     timespec ts;
@@ -63,14 +72,22 @@ void produce() {
     const std::uint64_t rate = gReplay.file.rate;
     const std::uint64_t due = elapsed / 1000000000ull * rate + elapsed % 1000000000ull * rate / 1000000000ull;
     emg::advance(gReplay, due, now);
+    if (!gFaultEndSaid && gReplay.hopsDone >= gReplay.fault.lastHop) {
+        gFaultEndSaid = true;
+        fprintf(stderr, "emg-resmgr: sensor fault %s ended: hop %llu is complete, the file's samples again\n",
+                emg::faultName(gReplay.fault.mode), static_cast<unsigned long long>(gReplay.fault.lastHop));
+    }
 }
 
-// Point two reply parts at the header and the hop's samples in the file. Returns the bytes.
+// Point two reply parts at the header and the hop's samples: in the file, or, for a hop that
+// carries a sensor fault, in gFaulted. Returns the bytes.
 std::size_t record(iov_t* iov, const emg::HopMeta& m, const emg::Cursor& c) {
     gHeader = emg::makeHeader(gReplay, m, c);
     const std::size_t bytes = static_cast<std::size_t>(m.nSamples) * gReplay.file.nChannels * sizeof(std::int16_t);
+    std::int16_t* samples = gSamples.data() + m.sourceIndex * gReplay.file.nChannels;   // only read by the reply
+    if (emg::applyFault(gReplay, m, gSamples.data(), gFaulted.data())) samples = gFaulted.data();
     SETIOV(&iov[0], &gHeader, sizeof gHeader);
-    SETIOV(&iov[1], gSamples.data() + m.sourceIndex * gReplay.file.nChannels, bytes);
+    SETIOV(&iov[1], samples, bytes);
     return sizeof gHeader + bytes;
 }
 
@@ -138,6 +155,24 @@ int ioDevctl(resmgr_context_t* ctp, io_devctl_t* msg, void* vocb) {
             std::memcpy(_DEVCTL_DATA(msg->o), &info, sizeof info);
             return _RESMGR_PTR(ctp, &msg->o, sizeof msg->o + sizeof info);
         }
+        case DCMD_EMG_FAULT: {
+            if (static_cast<std::size_t>(msg->i.nbytes) < sizeof(emg::FaultIo)) return EINVAL;
+            emg::FaultRequest want;
+            std::memcpy(&want, _DEVCTL_DATA(msg->i), sizeof want);
+            produce();
+            emg::FaultReply got{};
+            const emg::FaultResult result = emg::setFault(gReplay, want.mode, want.hops, got);
+            if (result == emg::FaultResult::Invalid) return EINVAL;
+            if (result == emg::FaultResult::Busy) return EBUSY;
+            gFaultEndSaid = false;
+            fprintf(stderr, "emg-resmgr: sensor fault %s: hops %llu to %llu (asked by pid %d)\n", emg::faultName(want.mode),
+                    static_cast<unsigned long long>(got.firstHop), static_cast<unsigned long long>(got.lastHop),
+                    static_cast<int>(ctp->info.pid));
+            std::memset(&msg->o, 0, sizeof msg->o);
+            msg->o.nbytes = sizeof got;
+            std::memcpy(_DEVCTL_DATA(msg->o), &got, sizeof got);
+            return _RESMGR_PTR(ctp, &msg->o, sizeof msg->o + sizeof got);
+        }
         default:
             return ENOTTY;
     }
@@ -202,6 +237,7 @@ int main(int argc, char** argv) {
     if (!joinsFile.empty() && !(err = emg::loadJoins(joinsFile, joins)).empty()) die(err);
     const std::size_t nJoins = joins.size();
     if (!(err = emg::init(gReplay, header, std::move(joins), ringHops)).empty()) die(file + ": " + err);
+    gFaulted.assign(static_cast<std::size_t>(emg::maxHopSamples(header.rate)) * header.nChannels, 0);
 
     dispatch_t* dpp = dispatch_create();
     if (dpp == nullptr) die(std::string("dispatch_create: ") + strerror(errno));

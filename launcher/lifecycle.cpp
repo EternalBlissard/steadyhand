@@ -114,6 +114,10 @@ control::Reason verdict(const Lifecycle& lc, const Event& ev) {
             if (lc.respawnPending) return Reason::NoClassifier;
             if (lc.frozen) return Reason::AlreadyFrozen;
             return Reason::None;
+        case control::Action::SensorNoise:
+        case control::Action::SensorFlatline:
+            if (ev.nowMs < lc.sensorFaultUntilMs) return Reason::SensorFaultActive;
+            return Reason::None;
     }
     return Reason::UnknownAction;
 }
@@ -304,6 +308,12 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
                 out.push_back(plain(ActionKind::SendRestart));
             } else if (ev.action == control::Action::KillClassifier) {
                 out.push_back(onClassifier(ActionKind::Kill));
+            } else if (control::sensorAction(ev.action)) {
+                lc.sensorFaultUntilMs = ev.nowMs + control::kSensorFaultCountedMs;
+                Action fault = plain(ActionKind::SensorFault);
+                fault.role = Role::Resmgr;
+                fault.number = static_cast<int>(control::sensorMode(ev.action));
+                out.push_back(fault);
             } else {
                 lc.frozen = true;
                 lc.thawAtMs = ev.nowMs + cfg.freezeMs;

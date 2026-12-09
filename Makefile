@@ -166,7 +166,7 @@ build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/windo
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ classifier/main.cpp classifier/window.cpp
 
 build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/status_lines.cpp \
-                    launcher/status_lines.h launcher/control.h common/messages.h common/params.h
+                    launcher/status_lines.h launcher/control.h common/messages.h common/params.h common/emg_stream.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp
 
@@ -174,7 +174,7 @@ build/qnx/faultctl: faultctl/main.cpp launcher/control.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp
 
-build/qnx/emg_reader: common/emg_stream.h
+build/qnx/emg_reader: common/emg_stream.h emg-resmgr/replay.h
 
 # The scenario runner listens on a TCP port for hand-sim's telemetry.
 build/qnx/scenario: fixtures/scenario.cpp launcher/control.h $(QNX_DEPS)

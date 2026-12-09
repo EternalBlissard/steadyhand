@@ -5,7 +5,7 @@
 // Decided here: the start order and when each sender is authorized, what a start step that
 // does not complete leads to, which child is started again after it ends and when, what a
 // stop request becomes, the verdict on every control request (restart, classifier kill,
-// classifier freeze) and when a frozen classifier is continued, the
+// classifier freeze, sensor noise, sensor flatline) and when a frozen classifier is continued, the
 // argument list of every child, the text of the record of started children (launcher -k) and
 // what a later launcher does with each line of such a record (orphanVerdict).
 // Not done here: spawning, message I/O, signals, waiting and the log (launcher/main.cpp).
@@ -20,6 +20,9 @@
 //   - a freeze (stop, then continue after cfg.freezeMs) goes only to that same classifier under
 //     the same two conditions, one at a time; the continue is this code's own, on a Tick, and
 //     is never sent for a classifier that has ended or after a stop request;
+//   - a sensor fault is passed on to emg-resmgr only when the request names the current run
+//     and no sensor fault this launcher passed on is still counted as running
+//     (control::kSensorFaultCountedMs after it was accepted); its length is fixed here;
 //   - only the classifier is started again. hand-sim, emg-resmgr and the supervisor are not;
 //   - after a stop request nothing is started;
 //   - a signal goes only to a pid this launcher spawned, with one more case: a pid that an
@@ -115,6 +118,8 @@ enum class ActionKind : std::uint8_t {
                      // Its end is then seen like any other (ChildExited).
     Freeze,          // role (the classifier only): SIGSTOP to the pid the launcher spawned
     Thaw,            // role (the classifier only): SIGCONT to that same pid
+    SensorFault,     // number: the mode (control::kSensorModeNoise or kSensorModeFlatline). One
+                     // devctl to /dev/emg for control::kSensorFaultHops hops; emg-resmgr ends it.
 };
 
 struct Action {
@@ -144,6 +149,7 @@ struct Lifecycle {
     std::uint64_t respawnAtMs = 0;
     bool frozen = false;               // the newest classifier was stopped and not yet continued
     std::uint64_t thawAtMs = 0;
+    std::uint64_t sensorFaultUntilMs = 0;  // a sensor fault counts as running before this time; 0: none yet
     bool restartSent = false;          // a restart was sent for run id restartSentFor
     std::uint32_t restartSentFor = 0;
 };

@@ -107,6 +107,9 @@ if compgen -G "$OUT/*.hops" >/dev/null; then
         flags=(--emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins" --synthetic)
         case "$(basename "$f")" in
             emg-overrun.*) flags+=(--min-gaps 1) ;;
+            # Hops that carry a sensor fault are not the file's samples: the scenario itself checks
+            # each hop's samples against its rule (dataOk 1, 2 or 3); here the numbers only.
+            emg-fault.*) flags=(--emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins") ;;
             # The reader that sends the rewind in clf-replay reads the curated replay, not the synthetic file.
             clf-replay.*) flags=(--emg "$ROOT/data/sample/replay_p18.emg" --joins "$ROOT/data/sample/replay_p18.joins" --hops 2) ;;
         esac
@@ -125,14 +128,22 @@ if compgen -G "$OUT/*.windows" >/dev/null; then
             clf-replay.*) flags+=(--min-segments 5) ;;
             clf-overrun.*) flags+=(--min-overruns 1) ;;
             clf-flatline.*) flags+=(--flat-range 5120:7680 --flat-range 7680:10240) ;;
+            # The flat samples are the hops of the flatline fault, as the launcher logged them
+            # from emg-resmgr's reply. Hop k is samples [b(k-1), b(k)), and the stream has not
+            # wrapped or rewound by then, so these are file positions too.
+            launch-sensor-faults.*)
+                read -r fa fb <<<"$(sed -n 's/.*sensor fault flatline: hops \([0-9]*\) to \([0-9]*\)$/\1 \2/p' "$OUT/launch-sensor-faults.launcher" | head -1)"
+                [ -n "${fb:-}" ] && flags+=(--flat-range "$(( (fa - 1) * 2048 * 50 / 1000 )):$(( fb * 2048 * 50 / 1000 ))") ;;
         esac
         result="$(python3 "$ROOT/tests/check_classifier.py" "${flags[@]}" "$f" 2>&1)" || rc=1
         printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
         # Every window against the training schedule of its trial and Python's class. Not for
-        # clf-flatline: its file is built by the scenario and has no sidecar.
+        # clf-flatline: its file is built by the scenario and has no sidecar. Not for
+        # launch-sensor-faults: under the faults the classifier's samples are not the file's.
         flags=(--emg "$ROOT/data/sample/replay_p18.emg" --sidecar "$ROOT/data/sample/replay_p18.json")
         case "$(basename "$f")" in
             clf-flatline.*) continue ;;
+            launch-sensor-faults.*) continue ;;
             clf-replay.*) flags+=(--require-wrap --require-rewind) ;;
         esac
         result="$(python3 "$ROOT/tests/check_classifier_windows.py" "${flags[@]}" "$f" 2>&1)" || rc=1

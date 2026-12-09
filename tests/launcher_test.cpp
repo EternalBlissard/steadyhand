@@ -1,5 +1,5 @@
 // Host tests for the launcher's policy (launcher/lifecycle.cpp): start order, start
-// timeouts, which child is started again and when, restart, kill, freeze and stop requests, the
+// timeouts, which child is started again and when, restart, kill, freeze, sensor fault and stop requests, the
 // argument lists of an audit run and a demo run; and the record of started children with the
 // verdict on each of its lines (parseRecord, orphanVerdict).
 //
@@ -59,6 +59,7 @@ std::string show(const std::vector<Action>& actions) {
             case ActionKind::Kill: one = std::string("kill ") + program(a.role); break;
             case ActionKind::Freeze: one = std::string("freeze ") + program(a.role); break;
             case ActionKind::Thaw: one = std::string("thaw ") + program(a.role); break;
+            case ActionKind::SensorFault: one = "sensor fault " + std::to_string(a.number); break;
         }
         s += (s.empty() ? "" : "; ") + one;
     }
@@ -113,6 +114,12 @@ Event killOf(std::uint32_t runId, std::uint32_t classifier, std::uint64_t nowMs,
 Event freezeOf(std::uint32_t runId, std::uint32_t classifier, std::uint64_t nowMs, const StatusView& v) {
     Event e = killOf(runId, classifier, nowMs, v);
     e.action = steadyhand::control::Action::FreezeClassifier;
+    return e;
+}
+
+Event sensorOf(steadyhand::control::Action action, std::uint32_t runId, std::uint64_t nowMs, const StatusView& v) {
+    Event e = restartOf(runId, nowMs, v);
+    e.action = action;
     return e;
 }
 
@@ -388,10 +395,72 @@ void freezeRequests() {
                "the continue follows cfg.freezeMs");
     }
     namespace ctl = steadyhand::control;
-    expect(ctl::knownAction(3) && !ctl::knownAction(4) && !ctl::knownAction(0) &&
+    expect(ctl::knownAction(3) && !ctl::knownAction(0) &&
                std::string(ctl::actionName(ctl::Action::FreezeClassifier)) == "freeze-classifier" &&
                static_cast<int>(ctl::Reason::AlreadyFrozen) == 9,
-           "control.h: action 3 is freeze-classifier, 4 is unknown, reason 9 is already frozen");
+           "control.h: action 3 is freeze-classifier, reason 9 is already frozen");
+}
+
+void sensorRequests() {
+    namespace ctl = steadyhand::control;
+    const ctl::Action noise = ctl::Action::SensorNoise, flat = ctl::Action::SensorFlatline;
+    const Config c = audit();
+    expect(ctl::kSensorFaultHops == 40 && ctl::kSensorFaultCountedMs == 2500, "a sensor fault is 40 hops and counts as running for 2500 ms");
+    {
+        Lifecycle idle;
+        expect(react(idle, c, sensorOf(noise, 1, 10, running(1))) == "rejected: start not complete", "noise before the start is complete");
+        Lifecycle lc = up(c);
+        expect(react(lc, c, sensorOf(flat, 1, 1000, StatusView{})) == "rejected: no fresh status", "flatline: no status, rejected");
+        expect(react(lc, c, sensorOf(flat, 1, 1000, running(1, 501))) == "rejected: no fresh status", "flatline: status 501 ms old");
+        expect(react(lc, c, sensorOf(flat, 2, 1000, running(1))) == "rejected: not the current run", "flatline: another run id");
+        expect(react(lc, c, sensorOf(noise, 0, 1000, running(1))) == "rejected: not the current run", "noise: run id 0");
+        expect(lc.sensorFaultUntilMs == 0, "a rejected sensor fault changes nothing");
+        expect(react(lc, c, sensorOf(flat, 1, 1000, running(1, 500))) == "accepted; sensor fault 2",
+               "flatline in run 1: reply first, then the one action, mode 2");
+        expect(lc.sensorFaultUntilMs == 3500, "it counts as running for 2500 ms from the request");
+        expect(react(lc, c, sensorOf(noise, 1, 1000, running(1))) == "rejected: sensor fault active", "noise at once: one sensor fault at a time");
+        expect(react(lc, c, sensorOf(flat, 1, 3499, running(1))) == "rejected: sensor fault active", "flatline 2499 ms later: still counted");
+        expect(lc.sensorFaultUntilMs == 3500, "a rejected one does not move the time");
+        expect(react(lc, c, sensorOf(flat, 2, 2000, running(1))) == "rejected: not the current run",
+               "the run rule comes before the sensor fault rule");
+        expect(react(lc, c, at(EventKind::Tick, 2000)).empty() && react(lc, c, at(EventKind::Tick, 3500)).empty() &&
+                   react(lc, c, at(EventKind::Tick, 9000)).empty(),
+               "the launcher does nothing to end a sensor fault: no action on any tick");
+        expect(react(lc, c, sensorOf(noise, 1, 3500, running(1))) == "accepted; sensor fault 1", "noise 2500 ms later: accepted, mode 1");
+        expect(lc.sensorFaultUntilMs == 6000, "with its own time");
+        // The run's state is not a rule.
+        expect(react(lc, c, sensorOf(flat, 1, 6000, failed(1))) == "accepted; sensor fault 2", "flatline in a Failed run");
+        expect(lc.classifiers == 1 && !lc.respawnPending && !lc.frozen && !lc.restartSent,
+               "a sensor fault touches no classifier and sends no restart");
+    }
+    {   // A freeze and a pending respawn are not rules, and a sensor fault is none for them.
+        Lifecycle lc = up(c);
+        react(lc, c, freezeOf(1, 1, 1000, running(1)));
+        expect(react(lc, c, sensorOf(flat, 1, 1100, running(1))) == "accepted; sensor fault 2", "flatline during a freeze");
+        expect(lc.frozen && lc.thawAtMs == 2000 && react(lc, c, at(EventKind::Tick, 2000)) == "thaw classifier",
+               "the freeze goes on and ends as always");
+        expect(react(lc, c, killOf(1, 1, 2100, running(1))) == "accepted; kill classifier" &&
+                   react(lc, c, freezeOf(1, 1, 2100, running(1))) == "accepted; freeze classifier",
+               "kill and freeze are accepted while a sensor fault counts as running");
+        react(lc, c, at(EventKind::ChildExited, 2110, Role::Classifier));
+        expect(lc.respawnPending && react(lc, c, sensorOf(noise, 1, 3600, running(1))) == "accepted; sensor fault 1",
+               "noise during a pending respawn (the classifier field is not looked at)");
+        Event withNumber = sensorOf(noise, 1, 6100, running(1));
+        withNumber.classifier = 77;
+        expect(react(lc, c, withNumber) == "accepted; sensor fault 1", "a classifier number in a sensor request is ignored");
+    }
+    {   // After a stop: answered, rejected, nothing done.
+        Lifecycle lc = up(c);
+        react(lc, c, at(EventKind::StopRequest, 1500));
+        expect(react(lc, c, sensorOf(flat, 1, 1600, running(1))) == "rejected: start not complete", "after stop: flatline answered, rejected");
+    }
+    expect(ctl::knownAction(4) && ctl::knownAction(5) && !ctl::knownAction(6) &&
+               std::string(ctl::actionName(noise)) == "noise" && std::string(ctl::actionName(flat)) == "flatline" &&
+               static_cast<int>(ctl::Reason::SensorFaultActive) == 10 &&
+               std::string(ctl::reasonText(ctl::Reason::SensorFaultActive)) == "sensor fault active" &&
+               ctl::sensorMode(noise) == 1 && ctl::sensorMode(flat) == 2 && ctl::sensorMode(ctl::Action::Restart) == 0 &&
+               sizeof(ctl::Request) == 12 && sizeof(ctl::Reply) == 4,
+           "control.h: actions 4 noise and 5 flatline, 6 unknown, reason 10 is sensor fault active; request 12 bytes, reply 4");
 }
 
 void stopRequests() {
@@ -592,6 +661,7 @@ int main() {
     restartRequests();
     killRequests();
     freezeRequests();
+    sensorRequests();
     stopRequests();
     argumentLists();
     orphanRecords();

@@ -2,9 +2,9 @@
 //
 // The launcher attaches kLauncherName (name_attach) and takes at most one request per pass of
 // its loop. A request names an action, the run it is meant for and, for a classifier kill or
-// freeze, the classifier's number. The launcher checks it against the supervisor's newest
+// freeze, the classifier's number (a sensor fault names the run only). The launcher checks it against the supervisor's newest
 // status and its own record (launcher/lifecycle.cpp), replies, and only then acts. A caller
-// never names a program, a pid, a signal or a duration. faultctl (faultctl/main.cpp) is the
+// never names a program, a pid, a signal, a duration, a seed or an amplitude. faultctl (faultctl/main.cpp) is the
 // client.
 //
 // Freeze. The launcher stops the current classifier (SIGSTOP) and itself continues it (SIGCONT)
@@ -20,12 +20,28 @@
 //     stopped until the next launcher started with -k ends it (SIGKILL, from the record of
 //     started children). Nothing else continues or ends it.
 //
+// Sensor fault (noise, flatline). The launcher opens /dev/emg, sends emg-resmgr one devctl
+// (DCMD_EMG_FAULT, common/emg_stream.h) that asks for kSensorFaultHops altered hops, and closes
+// it; it never reads the stream. emg-resmgr ends the fault itself after that many hops, so a
+// launcher that is killed, stopped or asked to stop leaves nothing to undo. The launcher counts
+// its own fault as running for kSensorFaultCountedMs after it accepted the request and rejects
+// another sensor fault in that time (`sensor fault active`): one at a time. The run's state, a
+// freeze and a pending respawn are not rules: a sensor fault is accepted in a Failed run and
+// while the classifier is stopped or absent. The outcome is the launcher's line after the
+// request line: `sensor fault <mode>: hops A to B`, or `sensor fault <mode>: refused: <why>`
+// (emg-resmgr gone, or busy with a fault some other process set). A refused one still counts
+// as running for the same time. KNOWN LIMIT: the open of /dev/emg has no time limit of the
+// launcher's own; an emg-resmgr that some other process has stopped would hold the launcher's
+// loop there. Nothing in this pipeline stops emg-resmgr.
+//
 // KNOWN LIMIT until the security policy exists (task T5h): any process in the guest may open
 // this name and send a request. The launcher does not check who the caller is; it only logs
 // the caller's pid. What a caller can cause is bounded by the rules below: one restart of a
 // run that has already Failed, the end of the current classifier, which is started again, and
 // one freeze of the current classifier at a time, each of the launcher's fixed length (so a
-// caller that asks again and again can keep the classifier stopped most of the time).
+// caller that asks again and again can keep the classifier stopped most of the time), and one
+// sensor fault at a time of the fixed length below (asked again and again: altered samples
+// for 2000 ms of every 2500 ms).
 //
 // A message of another size or type, or with an action not listed here, is rejected: one log
 // line, nothing done.
@@ -46,19 +62,40 @@ inline constexpr std::uint16_t kRequestType = 0x5401;
 // Launcher-only, so it is not in common/params.toml.
 inline constexpr std::uint64_t kControlStatusMaxAgeMs = 500;
 
+// A sensor fault: its length in hops, the same for noise and flatline, and how long the
+// launcher counts it as running: the hops at 50 ms each (emg::kHopMs) plus 500 ms.
+// Launcher-only, so not in common/params.toml. launcher/main.cpp checks the three numbers
+// below against common/emg_stream.h when it is compiled.
+inline constexpr std::uint32_t kSensorFaultHops = 40;
+inline constexpr std::uint64_t kSensorFaultHopMs = 50;
+inline constexpr std::uint64_t kSensorFaultCountedMs = kSensorFaultHops * kSensorFaultHopMs + 500;
+inline constexpr std::uint32_t kSensorModeNoise = 1;     // emg::kFaultNoise
+inline constexpr std::uint32_t kSensorModeFlatline = 2;  // emg::kFaultFlatline
+
 enum class Action : std::uint16_t {
     Restart = 1,         // runId
     KillClassifier = 2,  // runId, classifier
     FreezeClassifier = 3,  // runId, classifier
+    SensorNoise = 4,     // runId
+    SensorFlatline = 5,  // runId
 };
 
-inline bool knownAction(std::uint16_t a) { return a >= 1 && a <= 3; }
+inline bool knownAction(std::uint16_t a) { return a >= 1 && a <= 5; }
+
+inline bool sensorAction(Action a) { return a == Action::SensorNoise || a == Action::SensorFlatline; }
+
+// The emg-resmgr fault mode of a sensor action; 0 for the others.
+inline std::uint32_t sensorMode(Action a) {
+    return a == Action::SensorNoise ? kSensorModeNoise : a == Action::SensorFlatline ? kSensorModeFlatline : 0;
+}
 
 inline const char* actionName(Action a) {
     switch (a) {
         case Action::Restart: return "restart";
         case Action::KillClassifier: return "kill-classifier";
         case Action::FreezeClassifier: return "freeze-classifier";
+        case Action::SensorNoise: return "noise";
+        case Action::SensorFlatline: return "flatline";
     }
     return "?";
 }
@@ -81,6 +118,7 @@ enum class Reason : std::uint16_t {
     NoClassifier = 7,
     UnknownAction = 8,
     AlreadyFrozen = 9,
+    SensorFaultActive = 10,
 };
 
 inline const char* reasonText(Reason r) {
@@ -95,6 +133,7 @@ inline const char* reasonText(Reason r) {
         case Reason::NoClassifier: return "no classifier";
         case Reason::UnknownAction: return "unknown action";
         case Reason::AlreadyFrozen: return "already frozen";
+        case Reason::SensorFaultActive: return "sensor fault active";
     }
     return "?";
 }

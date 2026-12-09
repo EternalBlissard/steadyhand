@@ -1,5 +1,6 @@
 // The replay behind /dev/emg, without any QNX call: which hops exist, which of them a
-// reader gets next, and where each one lies in the file. emg-resmgr/main.cpp adds the clock,
+// reader gets next, where each one lies in the file, and which hops carry a sensor fault and
+// what their samples are then. emg-resmgr/main.cpp adds the clock,
 // the path and the messages; tests/emg_replay_test.cpp runs this part on the host.
 #pragma once
 
@@ -52,6 +53,41 @@ struct Cursor {
     std::uint32_t overruns = 0;  // hops this open lost
 };
 
+// ---- Sensor faults (DCMD_EMG_FAULT, common/emg_stream.h) ---------------------------------
+
+// Noise: +-200 counts is +-100 uV at the recordings' 0.5 uV per count, about ten times the rest
+// median of docs/noise-floor.md. The seed is fixed: no caller chooses it.
+inline constexpr std::int32_t kNoiseCounts = 200;
+inline constexpr std::uint64_t kNoiseSeed = 0x5eed0e3605eed0e3ull;
+
+// The noise for one sample: an integer in [-kNoiseCounts, +kNoiseCounts], every value about
+// equally likely. A pure function of the seed, the sample's global index (not its file
+// position) and the channel. There is no generator state: a rewind, a wrap, a second reader or
+// a second call change nothing.
+constexpr std::int32_t noiseAt(std::uint64_t globalSample, std::uint32_t channel) {
+    std::uint64_t z = kNoiseSeed + globalSample * 0x9e3779b97f4a7c15ull + (channel + 1) * 0xd1b54a32d192ed03ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    return static_cast<std::int32_t>(z % static_cast<std::uint64_t>(2 * kNoiseCounts + 1)) - kNoiseCounts;
+}
+
+// File sample plus its noise, saturated to int16.
+constexpr std::int16_t noisy(std::int16_t fileValue, std::uint64_t globalSample, std::uint32_t channel) {
+    const std::int32_t v = fileValue + noiseAt(globalSample, channel);
+    return static_cast<std::int16_t>(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+}
+
+// The newest fault. It is kept after its last hop: setFault() needs its range until those
+// hops have left the ring.
+struct Fault {
+    std::uint32_t mode = 0;         // 0: none was ever set
+    std::uint64_t firstHop = 0;
+    std::uint64_t lastHop = 0;
+    std::uint64_t flatSource = 0;   // flatline: file position of the first frame of hop firstHop,
+    bool flatKnown = false;         // known once that hop is complete
+};
+
 struct Replay {
     FileHeader file;
     std::vector<std::uint64_t> joins;  // sorted
@@ -63,6 +99,7 @@ struct Replay {
     std::uint64_t overrunsTotal = 0;
     bool startNext = true;             // hop hopsDone + 1 gets kSegmentStart
     bool rewindPending = false;
+    Fault fault;
 };
 
 // Refuses a rate with hops shorter than one sample, an empty file, a ring of 0 hops, and a
@@ -85,6 +122,23 @@ const HopMeta* nextHop(Replay& r, Cursor& c);
 // firstSample % alignSamples == sourceIndex % alignSamples. A second call while one is pending
 // changes nothing.
 void rewind(Replay& r);
+
+enum class FaultResult : std::uint8_t { Set, Invalid, Busy };
+
+// Call after advance(). Set: hops hopsDone + 1 to hopsDone + hops carry the fault; `reply` has
+// the two numbers. Invalid: a mode that is not kFaultNoise or kFaultFlatline, 0 hops or more
+// than kFaultMaxHops. Busy: an earlier fault's last hop is not out of the ring yet
+// (hopsDone < lastHop + ring size). Invalid and Busy change nothing.
+FaultResult setFault(Replay& r, std::uint32_t mode, std::uint32_t hops, FaultReply& reply);
+
+// The fault mode hop `hop` carries, or 0.
+std::uint32_t faultOf(const Replay& r, std::uint64_t hop);
+
+// The samples a reader gets for hop `m` if it carries a fault: writes m.nSamples frames of
+// r.file.nChannels to `out` and returns true. Returns false, `out` untouched, for a hop without
+// a fault: it goes out as in the file. `fileSamples` is the whole file, interleaved. Changes
+// nothing in `r`: the same hop gives the same samples for every reader and every call.
+bool applyFault(const Replay& r, const HopMeta& m, const std::int16_t* fileSamples, std::int16_t* out);
 
 HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c);
 Info makeInfo(const Replay& r, const Cursor& c);

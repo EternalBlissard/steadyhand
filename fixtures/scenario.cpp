@@ -1890,7 +1890,7 @@ void clfFlatline() {
 //
 // In launch-* scenarios this program is not the supervisor's parent and never opens the
 // supervisor's name. It starts `launcher`, reads the launcher's own log file, asks the
-// launcher for a restart, a classifier kill or a classifier freeze through `faultctl`, and sends the launcher its
+// launcher for a restart, a classifier kill, a classifier freeze or a sensor fault through `faultctl`, and sends the launcher its
 // stop signal. A fault that no launcher request covers yet is the scenario's own act on a pid
 // from the launcher's spawn line.
 
@@ -1927,8 +1927,9 @@ void* captureOutput(void* arg) {
 }
 
 // Start `launcher -b <bin> <extra>` with its stdout (and so its children's) on a pipe.
-// `l` must outlive the reader thread: finishLauncher() joins it.
-void startLauncher(Launched& l, const std::string& name, const std::vector<std::string>& extra) {
+// `l` must outlive the reader thread: finishLauncher() joins it. `withStderr`: stderr too, so
+// that what the children say there (the classifier's signal lines) is in gCaptured.
+void startLauncher(Launched& l, const std::string& name, const std::vector<std::string>& extra, bool withStderr = false) {
     gScenario = name;
     l.logFile = gOut + "/" + name + ".launcher";
     pthread_mutex_lock(&gCapturedLock);
@@ -1947,6 +1948,7 @@ void startLauncher(Launched& l, const std::string& name, const std::vector<std::
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    if (withStderr) posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&fa, fds[0]);
     posix_spawn_file_actions_addclose(&fa, fds[1]);
     const std::string path = gBin + "/launcher";
@@ -2578,6 +2580,228 @@ void launchFreezeRecover() {
           num(runs) + " run(s), " + num(replacements) + " session replacement(s), phase " + num(phase) + " of 3");
 }
 
+// Sensor faults through the launcher on the real pipeline. Flatline: the classifier calls the
+// signal invalid and sends nothing, the supervisor leaves ACTIVE by its deadline, run 1 goes on,
+// and after the fault it is ACTIVE again with the same classifier. Noise: emg-resmgr names its
+// hops; what the classifier sends and the supervisor does under it is printed, not required,
+// except that afterwards the current run is ACTIVE.
+void launchSensorFaults() {
+    const std::string name = "launch-sensor-faults";
+    const long kFaultMs = 2000;   // 40 hops
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s"}, true);
+    const std::string& log = l.logFile;
+    const std::string windowsFile = gOut + "/" + name + ".producer.1.windows";
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0, "the pipeline the launcher started reaches ACTIVE", active1 > 0 ? lineText(line) : "no such line");
+    if (active1 < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    const bool lengthSaid = waitForLine(log, "sensor fault 40 hops, counted as running for 2500 ms", 0, &line) > 0;
+    check(lengthSaid, "the launcher's start line gives the sensor fault's length", lengthSaid ? lineText(line) : "no such line");
+
+    printf("scenario   -- 500 ms later: flatline requests\n");
+    sleepMs(500);
+    expectFaultctl({"flatline", "2"}, "rejected: not the current run", 1, "a flatline that names run 2 is rejected");
+    expectFaultctl({"flatline", "1"}, "accepted", 0, "the launcher accepts the flatline in run 1");
+    const std::uint64_t flatAcceptedAt = nowMs();   // after the launcher's own time of acceptance
+    expectFaultctl({"noise", "1"}, "rejected: sensor fault active", 1, "noise at once is rejected: one sensor fault at a time");
+
+    std::string askedLine, setLine, leftLine, backLine;
+    const long asked = waitForLine(log, "request: flatline run 1 from pid ", 1000, &askedLine, active1, "rejected");
+    const long set = waitForLine(log, "sensor fault flatline: hops ", 1000, &setLine, asked);
+    const long a = numberAfter(setLine, "hops "), b = numberAfter(setLine, " to ");
+    check(asked > 0 && askedLine.find(": accepted") != std::string::npos && set > asked && a > 0 && b - a == 39,
+          "the launcher's log has the request with its outcome, then the 40 hops emg-resmgr named",
+          set > 0 ? lineText(askedLine) + "; " + lineText(setLine) : "no such lines");
+    if (set < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    const long left = waitForLine(log, "status ", kFaultMs, &leftLine, set, "mode=ACTIVE");
+    check(left > set && leftLine.find("run=Running runId=1") != std::string::npos,
+          "the supervisor leaves ACTIVE by its deadline, and run 1 goes on",
+          left > 0 ? lineText(leftLine) : "no status line without ACTIVE after the fault was set");
+    const long back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", kFaultMs + 4000, &backLine, left > 0 ? left : set);
+    check(back > 0 && stampMs(backLine) - stampMs(setLine) >= kFaultMs - 200,
+          "after the fault the supervisor is ACTIVE again in run 1, and not before the flat hops are over",
+          back > 0 ? lineText(backLine) + ", " + num(stampMs(backLine) - stampMs(setLine)) + " ms after the fault was set" : "not ACTIVE again in 6 s");
+    if (left > 0 && back > 0) {
+        printf("scenario   info  launch-sensor-faults: flatline set -> fallback seen %ld ms; fault end -> ACTIVE again about %ld ms"
+               " (end taken as set + 2000 ms; launcher's stamps, 10 ms loop; QEMU guest times)\n",
+               stampMs(leftLine) - stampMs(setLine), stampMs(backLine) - stampMs(setLine) - kFaultMs);
+    }
+
+    // The classifier's own words (its stderr) and its window record.
+    pthread_mutex_lock(&gCapturedLock);
+    const std::string captured = gCaptured;
+    pthread_mutex_unlock(&gCapturedLock);
+    const std::string invalidKey = "signal invalid: every channel constant over the whole window; nothing sent at hop ";
+    const std::string validKey = "signal no longer flat at hop ";
+    const long invalidAt = numberAfter(captured, invalidKey), validAt = numberAfter(captured, validKey);
+    check(invalidAt >= a + 3 && invalidAt <= b && validAt > b && validAt <= b + 4,
+          "the classifier says the signal is invalid from the first all-flat window, and no longer flat after the fault",
+          "invalid at hop " + num(invalidAt) + ", no longer flat at hop " + num(validAt) + "; fault hops " + num(a) + " to " + num(b));
+    {
+        long flat = 0, flatOutside = 0, sentInside = 0;
+        for (const WinLine& w : readWindows(windowsFile)) {
+            if (w.kind != 'W') continue;
+            const bool in = static_cast<long>(w.a) >= a && static_cast<long>(w.lastHop) <= b;
+            if (w.flat) ++flat;
+            if (w.flat && !in) ++flatOutside;
+            if (!w.flat && in) ++sentInside;
+        }
+        check(flat >= 30 && flat <= 37 && flatOutside == 0 && sentInside == 0,
+              "window record: every window wholly inside the fault is flat with nothing sent, and no other window is",
+              num(flat) + " flat window(s), " + num(flatOutside) + " outside the fault, " + num(sentInside) + " sent inside it");
+    }
+    bool ended1 = false;
+    for (const std::string& one : readLines(log))
+        if (one.find("classifier 1 pid ") != std::string::npos && one.find(" ended") != std::string::npos) ended1 = true;
+    const bool second = waitForLine(log, "spawn classifier 2", 0) > 0;
+    check(!ended1 && !second, "it is the same classifier: no end of classifier 1, no classifier 2",
+          std::string(ended1 ? "classifier 1 ended" : "not ended") + (second ? ", classifier 2 spawned" : ", no classifier 2"));
+
+    // Noise, once the launcher no longer counts the flatline as running.
+    std::string noiseAsked, noiseSet, lastStatus;
+    sleepUntil(flatAcceptedAt + 2600);
+    printf("scenario   -- 2600 ms after the flatline was accepted: noise request\n");
+    expectFaultctl({"noise", "1"}, "accepted", 0, "after the counted time the launcher accepts noise in run 1");
+    const long asked2 = waitForLine(log, "request: noise run 1 from pid ", 1000, &noiseAsked, back > 0 ? back : set, "rejected");
+    const long set2 = waitForLine(log, "sensor fault noise: hops ", 1000, &noiseSet, asked2);
+    const long c = numberAfter(noiseSet, "hops "), d = numberAfter(noiseSet, " to ");
+    check(asked2 > 0 && set2 > asked2 && d - c == 39 && c >= b + 8,
+          "the launcher's log has the noise request and the 40 hops emg-resmgr named, after the flatline left the ring",
+          set2 > 0 ? lineText(noiseAsked) + "; " + lineText(noiseSet) : "no such lines (a refusal would be a `refused` line)");
+    sleepMs(kFaultMs + 300);
+    // What the supervisor did under the noise: recorded, not required.
+    std::string seen;
+    long changes = 0, lastStatusAt = 0;
+    {
+        const std::vector<std::string> lines = readLines(log);
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            if (lines[i].find("  status ") == std::string::npos) continue;
+            lastStatus = lines[i];
+            lastStatusAt = static_cast<long>(i) + 1;
+            if (set2 <= 0 || static_cast<long>(i) < set2) continue;
+            ++changes;
+            seen += (seen.empty() ? "" : "; ") + num(stampMs(lines[i]) - stampMs(noiseSet)) + " ms: " + lineText(lines[i]);
+        }
+    }
+    printf("scenario   info  launch-sensor-faults: under noise (hops %ld to %ld) and 300 ms after: %ld status change(s)%s%s\n", c, d,
+           changes, changes == 0 ? ": run 1 Running and ACTIVE throughout" : ": ", seen.c_str());
+    {
+        long sent = 0, flat = 0, perClass[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (const WinLine& w : readWindows(windowsFile)) {
+            if (w.kind != 'W' || static_cast<long>(w.lastHop) < c || static_cast<long>(w.a) > d) continue;
+            if (w.flat) ++flat;
+            else {
+                ++sent;
+                if (w.cls >= 0 && w.cls < 8) ++perClass[w.cls];
+            }
+        }
+        std::string classes;
+        for (int i = 0; i < 6; ++i) classes += " " + num(i) + "=" + num(perClass[i]);
+        printf("scenario   info  launch-sensor-faults: windows that hold a noise hop: %ld sent, %ld flat; sent by class:%s\n", sent, flat,
+               classes.c_str());
+    }
+    // The newest status line says it, or one within 4 s does (a recovery still under way).
+    const std::string activeKey = "run=Running runId=1 mode=ACTIVE";
+    const bool activeNow = lastStatus.find(activeKey) != std::string::npos || waitForLine(log, activeKey, 4000, &lastStatus, lastStatusAt) > 0;
+    check(set2 > 0 && activeNow, "after the noise run 1 is Running and ACTIVE", lineText(lastStatus));
+
+    printf("scenario   -- SIGTERM to the launcher: stop request\n");
+    const int rc = finishLauncher(l, SIGTERM, 2000);
+    check(rc == 0, "the launcher exits 0 within 2 s", "exit " + num(rc));
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+
+    long spawns = 0, faultLines = 0, refused = 0, runs2 = 0, restarts = 0, kills = 0;
+    for (const std::string& one : readLines(log)) {
+        if (one.find("  spawn ") != std::string::npos) ++spawns;
+        if (one.find("  sensor fault ") != std::string::npos && one.find(": hops ") != std::string::npos) ++faultLines;
+        if (one.find("  sensor fault ") != std::string::npos && one.find(": refused") != std::string::npos) ++refused;
+        if (one.find("runId=2") != std::string::npos) ++runs2;
+        if (one.find("restart sent") != std::string::npos) ++restarts;
+        if (one.find("  kill ") != std::string::npos || one.find("  freeze ") != std::string::npos) ++kills;
+    }
+    check(faultLines == 2 && refused == 0 && spawns == 4 && runs2 == 0 && restarts == 0 && kills == 0,
+          "whole log: two sensor faults passed on, none refused, four spawns (one classifier), no restart, no run 2, no kill or freeze",
+          num(faultLines) + " sensor fault line(s), " + num(refused) + " refused, " + num(spawns) + " spawn line(s)");
+}
+
+// What a reader's -F options got (fixtures/emg_reader.cpp, <file>.hops.fault).
+struct FaultLine {
+    long after = 0, mode = 0;
+    bool set = false;
+    unsigned long long firstHop = 0, lastHop = 0;
+    int refusedWith = 0;
+};
+
+std::vector<FaultLine> readFaults(const std::string& hopsFile) {
+    std::vector<FaultLine> out;
+    for (const std::string& line : readLines(hopsFile + ".fault")) {
+        FaultLine f;
+        if (sscanf(line.c_str(), "F %ld %ld set %llu %llu", &f.after, &f.mode, &f.firstHop, &f.lastHop) == 4) f.set = true;
+        else if (sscanf(line.c_str(), "F %ld %ld refused %d", &f.after, &f.mode, &f.refusedWith) != 3) continue;
+        out.push_back(f);
+    }
+    return out;
+}
+
+// The stream under both sensor faults, without the launcher: a reader sets a flatline, then,
+// once that one has left the ring, noise. Exactly the hops emg-resmgr named carry each fault,
+// each by its rule, and every other hop is the file's. A second reader's fault during the
+// first is refused as busy.
+void emgFault() {
+    startResmgr("emg-fault");
+    printf("scenario   -- a reader takes 110 hops; after 5 it sets a flatline, after 60 noise (40 hops each)\n");
+    std::string file, file2;
+    const pid_t reader = startReader({"-c", "110", "-F", "5:2", "-F", "60:1"}, &file);
+    sleepMs(1000);
+    printf("scenario   -- 1000 ms later, inside the flatline: a second reader asks for noise after its first hop\n");
+    const pid_t reader2 = startReader({"-c", "3", "-F", "1:1"}, &file2);
+    const int rc2 = waitExit(reader2, 3000);
+    const std::vector<FaultLine> f2 = readFaults(file2);
+    check(rc2 == 0 && f2.size() == 1 && !f2[0].set && f2[0].refusedWith == EBUSY,
+          "a second fault while the first is on is refused: EBUSY",
+          f2.size() == 1 ? (f2[0].set ? std::string("set") : "refused, errno " + num(f2[0].refusedWith) + " (" + strerror(f2[0].refusedWith) + ")")
+                         : num(static_cast<long>(f2.size())) + " fault line(s), exit " + num(rc2));
+    const int rc = waitExit(reader, 8000);
+    const Hops h = readHops(file);
+    const std::vector<FaultLine> f = readFaults(file);
+    check(rc == 0 && h.info && h.hops.size() == 110, "the reader got 110 hops and the info reply", "exit " + num(rc) + ", " + hopRange(h));
+    const bool both = f.size() == 2 && f[0].set && f[1].set && f[0].mode == 2 && f[1].mode == 1;
+    check(both && f[0].lastHop - f[0].firstHop == 39 && f[1].lastHop - f[1].firstHop == 39 && f[1].firstHop >= f[0].lastHop + 8,
+          "both faults were set: 40 hops each, the second after the first left the ring of 8",
+          both ? "flatline hops " + num(static_cast<long>(f[0].firstHop)) + " to " + num(static_cast<long>(f[0].lastHop)) + ", noise hops " +
+                     num(static_cast<long>(f[1].firstHop)) + " to " + num(static_cast<long>(f[1].lastHop))
+               : num(static_cast<long>(f.size())) + " fault line(s)");
+    if (both && h.hops.size() == 110) {
+        long flat = 0, noise = 0, asFile = 0, none = 0, misplaced = 0;
+        bool numbersContinue = true;
+        for (std::size_t i = 0; i < h.hops.size(); ++i) {
+            const HopLine& l = h.hops[i];
+            if (i > 0 && l.hop != h.hops[i - 1].hop + 1) numbersContinue = false;
+            const int want = l.hop >= f[0].firstHop && l.hop <= f[0].lastHop ? 2 : l.hop >= f[1].firstHop && l.hop <= f[1].lastHop ? 3 : 1;
+            if (l.dataOk != want) ++misplaced;
+            ++(l.dataOk == 1 ? asFile : l.dataOk == 2 ? flat : l.dataOk == 3 ? noise : none);
+        }
+        const std::string counts = num(flat) + " flat, " + num(noise) + " noise, " + num(asFile) + " as the file, " + num(none) +
+                                   " none of the three, " + num(misplaced) + " not where expected";
+        check(flat == 40 && misplaced == 0 && none == 0,
+              "exactly the 40 hops emg-resmgr named are flat: every frame is the first frame of the fault's first hop", counts);
+        check(noise == 40 && misplaced == 0, "exactly the 40 hops it named carry the noise: file sample plus noiseAt(), saturated", counts);
+        check(asFile == 30 && misplaced == 0, "the 30 other hops are the file's samples, before, between and after the faults", counts);
+        check(numbersContinue && h.hops.back().overruns == 0, "hop numbers run on through both faults; nothing lost", hopRange(h));
+    }
+    finishEmg();
+}
+
 // ---- hand-sim telemetry -----------------------------------------------------------
 
 // One telemetry line as hand-sim/telemetry.h describes it.
@@ -2885,6 +3109,8 @@ const Entry kScenarios[] = {
     {"launch-kill-recover", launchKillRecover},
     {"launch-orphan-cleanup", launchOrphanCleanup},
     {"launch-freeze-recover", launchFreezeRecover},
+    {"launch-sensor-faults", launchSensorFaults},
+    {"emg-fault", emgFault},
 };
 
 }  // namespace
