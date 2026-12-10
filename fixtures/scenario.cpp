@@ -25,6 +25,10 @@
 // <name>.children is the record of started children both are given (launcher -k).
 // launch-sched reads policy, priority and run mask of every thread of the launcher and of its
 // children from the kernel (/proc/<pid>/as) and compares them with common/sched.h.
+// load-alone runs cpu-load (load/main.cpp) with nothing else: its two bounds. launch-starve is
+// the classifier starvation: the same load below the classifier as the control, then above it
+// through `faultctl flood`. starve-emg-a, -b and -c are measurement runs, started by name only
+// (`make starve-emg`): they print one `starve-emg result` line each and are not part of `all`.
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
 #include <cerrno>
@@ -2206,7 +2210,7 @@ void launchKillRecover() {
     expectFaultctl({"restart", "2"}, "rejected: not the current run", 1, "a restart of run 2 is rejected: run 1 is the current run");
     expectFaultctl({"restart", "1"}, "rejected: run not failed", 1, "a restart of run 1 is rejected while it is Running");
     std::string said;
-    check(faultctl({"restart", "1; reboot"}, said) == 2 && faultctl({"flood", "1"}, said) == 2,
+    check(faultctl({"restart", "1; reboot"}, said) == 2 && faultctl({"dropout", "1"}, said) == 2,
           "faultctl sends nothing for a number that is not one, or an action it does not list", "exit 2 twice");
 
     printf("scenario   -- SIGUSR1 to the launcher: no longer a request\n");
@@ -3376,6 +3380,710 @@ void launchSched() {
     check(rc == 0, "SIGTERM: the launcher stops the pipeline and exits 0", "exit " + num(rc));
 }
 
+// ---- classifier starvation: the CPU load ------------------------------------------------
+
+// A program started by the scenario itself with SCHED_FIFO, a priority and one CPU, as spawn
+// attributes (as the launcher starts its children). `capture`: its stdout comes back on outFd.
+struct Started {
+    pid_t pid = -1;
+    int outFd = -1;
+};
+
+Started spawnAt(const std::vector<std::string>& args, const sched::Entry& row, bool capture, const char* extraEnv = nullptr) {
+    Started s;
+    int fds[2] = {-1, -1};
+    if (capture && pipe(fds) != 0) {
+        fprintf(stderr, "scenario: pipe: %s\n", strerror(errno));
+        exit(2);
+    }
+    std::vector<char*> argv;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    std::vector<char*> env;
+    for (char** e = environ; *e != nullptr; ++e) env.push_back(*e);
+    if (extraEnv != nullptr) env.push_back(const_cast<char*>(extraEnv));
+    env.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (capture) {
+        posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+        posix_spawn_file_actions_addclose(&fa, fds[0]);
+        posix_spawn_file_actions_addclose(&fa, fds[1]);
+    }
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sched_param sp{};
+    sp.sched_priority = row.priority;
+    int rc = posix_spawnattr_setschedpolicy(&attr, SCHED_FIFO);
+    if (rc == 0) rc = posix_spawnattr_setschedparam(&attr, &sp);
+    if (rc == 0) rc = pthread_spawnattr_setrunmask_np(&attr, std::uint64_t{1} << row.cpu);
+    if (rc == 0) rc = posix_spawnattr_setxflags(&attr, POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_EXPLICIT_CPU);
+    const std::string path = gBin + "/" + args[0];
+    fflush(stdout);
+    if (rc == 0) rc = posix_spawn(&s.pid, path.c_str(), &fa, &attr, argv.data(), env.data());
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    if (capture) close(fds[1]);
+    if (rc != 0) {
+        fprintf(stderr, "scenario: cannot start %s at FIFO %d on CPU %d: %s\n", path.c_str(), row.priority, row.cpu, strerror(rc));
+        exit(2);
+    }
+    gChildren.push_back(s.pid);
+    s.outFd = capture ? fds[0] : -1;
+    return s;
+}
+
+// Everything a captured program wrote; call after it has ended.
+std::string readAll(int fd) {
+    std::string text;
+    char buf[512];
+    for (ssize_t n; (n = read(fd, buf, sizeof buf)) > 0;) text.append(buf, static_cast<std::size_t>(n));
+    close(fd);
+    return text;
+}
+
+std::string capturedSoFar() {
+    pthread_mutex_lock(&gCapturedLock);
+    const std::string copy = gCaptured;
+    pthread_mutex_unlock(&gCapturedLock);
+    return copy;
+}
+
+// The two lines cpu-load prints (load/main.cpp), for one pid, out of any text.
+struct LoadSaid {
+    bool started = false, ended = false, testMode = false;
+    long priority = -1, elapsedMs = -1;
+    unsigned long runMask = 0;
+    unsigned long long startNs = 0, endNs = 0, passes = 0;
+    std::string policy, startLine, endLine;
+};
+
+LoadSaid loadSaid(const std::string& text, long pid) {
+    LoadSaid s;
+    const std::string startKey = "cpu-load   start pid " + num(pid) + " ";
+    const std::string endKey = "cpu-load   end pid " + num(pid) + " ";
+    for (std::size_t at = 0; at < text.size();) {
+        std::size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(at, end - at);
+        at = end + 1;
+        char policy[16] = "";
+        if (line.compare(0, startKey.size(), startKey) == 0 &&
+            sscanf(line.c_str() + startKey.size(), "policy %15s priority %ld runmask 0x%lx startNs %llu", policy, &s.priority, &s.runMask,
+                   &s.startNs) == 4) {
+            s.started = true;
+            s.policy = policy;
+            s.startLine = line;
+            s.testMode = line.find("TEST: no clock bound") != std::string::npos;
+        } else if (line.compare(0, endKey.size(), endKey) == 0 &&
+                   sscanf(line.c_str() + endKey.size(), "elapsedMs %ld passes %llu endNs %llu", &s.elapsedMs, &s.passes, &s.endNs) == 3) {
+            s.ended = true;
+            s.endLine = line;
+        }
+    }
+    return s;
+}
+
+// The load by itself: no launcher, no pipeline, nobody sends it anything. At the load's row it
+// ends by its own clock after 2000 ms; with its clock check switched off by the test-only
+// environment variable, its own timer ends it at 2500 ms. Times are QEMU guest times.
+void loadAlone() {
+    gScenario = "load-alone";
+    const int cpus = static_cast<int>(_syspage_ptr->num_cpu);
+    const long kLoad = static_cast<long>(control::kLoadMs), kBound = static_cast<long>(control::kLoadBoundMs), kWithin = 100;
+    check(cpus == 2, "the guest has the 2 CPUs the table is written for", num(cpus) + " CPU(s)");
+
+    printf("scenario   -- cpu-load at the load's row (FIFO %d, CPU %d); nothing is sent to it\n", sched::kLoad.priority, sched::kLoad.cpu);
+    std::uint64_t from = nowMs();
+    Started a = spawnAt({"cpu-load"}, sched::kLoad, true);
+    sleepMs(100);
+    checkSched("load", a.pid, sched::kLoad, 1, cpus, "kernel: the load, one thread: FIFO 15, CPU 1");
+    int rc = waitExit(a.pid, 4000);
+    long took = static_cast<long>(nowMs() - from);
+    LoadSaid said = loadSaid(readAll(a.outFd), a.pid);
+    printf("scenario   info  %s\nscenario   info  %s\n", said.startLine.c_str(), said.endLine.c_str());
+    check(said.started && said.policy == "FIFO" && said.priority == sched::kLoad.priority && said.runMask == (1ul << sched::kLoad.cpu),
+          "the load's own start line gives the same row", said.startLine);
+    check(rc == 0 && said.ended && said.elapsedMs >= kLoad && said.elapsedMs <= kLoad + kWithin && took >= kLoad && took <= kLoad + kWithin + 100,
+          "first bound: it exits 0 by itself, 2000 ms to 2100 ms after its start by its own clock (the scenario's own count: at most 2200 ms)",
+          "exit " + num(rc) + ", its end line: " + num(said.elapsedMs) + " ms; collected " + num(took) + " ms after the spawn");
+    printf("scenario   info  load-alone: load length %ld ms by its own clock, %llu passes (QEMU guest times)\n", said.elapsedMs, said.passes);
+
+    printf("scenario   -- once more with the clock check switched off (test-only environment variable): only its timer can end it\n");
+    from = nowMs();
+    Started b = spawnAt({"cpu-load"}, sched::kLoad, true, "STEADYHAND_LOAD_TEST_NO_CLOCK_BOUND=1");
+    rc = waitExit(b.pid, 4000);
+    took = static_cast<long>(nowMs() - from);
+    said = loadSaid(readAll(b.outFd), b.pid);
+    printf("scenario   info  %s\n", said.startLine.c_str());
+    check(said.started && said.testMode && !said.ended && said.priority == sched::kLoad.priority,
+          "the second load says it runs without its clock bound, and prints no end line", said.startLine);
+    check(rc == 128 + SIGALRM && took >= kBound && took <= kBound + kWithin + 100,
+          "second bound: its own timer's signal ends it 2500 ms after its start (the scenario's own count: 2500 ms to 2700 ms)",
+          (rc == -1 ? std::string("NOT ended in 4 s, killed by the scenario") : "ended with status " + num(rc) + " (128 + signal " + num(rc - 128) + ")") +
+              ", collected " + num(took) + " ms after the spawn");
+    printf("scenario   info  load-alone: ended by its timer after %ld ms (the scenario's count; QEMU guest times)\n", took);
+}
+
+// The supervisor's records of an audit run, written at its exit: every input with the mode
+// after it (.trace), its stamp (.times: microseconds since the supervisor's start, .meas: that
+// start on CLOCK_MONOTONIC) and, for a force input, its age (.meas).
+struct LogLine {
+    int kind = -1;   // 0 tick, 1 command, 2 rejected command, 3 force, 4 session replacement; -1: R
+    int mode = -1;
+    unsigned long long ns = 0;   // CLOCK_MONOTONIC
+    long ageUs = -1;             // force inputs only
+};
+
+struct RunLog {
+    bool ok = false;
+    std::string why;
+    long runs = 0;
+    std::vector<LogLine> lines;
+};
+
+RunLog readRunLog(const std::string& prefix) {
+    RunLog log;
+    const std::vector<std::string> trace = readLines(prefix + ".trace"), times = readLines(prefix + ".times"), meas = readLines(prefix + ".meas");
+    unsigned long long startNs = 0;
+    if (meas.empty() || sscanf(meas[0].c_str(), "start %llu", &startNs) != 1) {
+        log.why = "no start line in " + prefix + ".meas";
+        return log;
+    }
+    if (trace.empty() || trace.size() != times.size()) {
+        log.why = ".trace has " + num(static_cast<long>(trace.size())) + " lines, .times " + num(static_cast<long>(times.size()));
+        return log;
+    }
+    if (trace.back() == "INCOMPLETE") {
+        log.why = "the step log is INCOMPLETE";
+        return log;
+    }
+    std::size_t nextMeas = 1;
+    for (std::size_t i = 0; i < trace.size(); ++i) {
+        LogLine l;
+        if (trace[i] == "R") {
+            ++log.runs;
+            log.lines.push_back(l);
+            continue;
+        }
+        long a = 0, b = 0, c = 0, seq = 0;
+        unsigned long long us = 0;
+        if (sscanf(trace[i].c_str(), "%d %ld %ld %ld %d", &l.kind, &a, &b, &c, &l.mode) != 5 || sscanf(times[i].c_str(), "%llu %ld", &us, &seq) != 2) {
+            log.why = "line " + num(static_cast<long>(i) + 1) + " of the step log is not readable";
+            return log;
+        }
+        l.ns = startNs + us * 1000ull;
+        if (l.kind == 3) {
+            long measSeq = 0, age = 0;
+            if (nextMeas >= meas.size() || sscanf(meas[nextMeas].c_str(), "%ld %ld", &measSeq, &age) != 2 || measSeq != seq) {
+                log.why = "force input at line " + num(static_cast<long>(i) + 1) + " has no line of its sample number in .meas";
+                return log;
+            }
+            ++nextMeas;
+            l.ageUs = age;
+        }
+        log.lines.push_back(l);
+    }
+    log.ok = true;
+    return log;
+}
+
+// What the step log holds for the time from `from` to `to` (CLOCK_MONOTONIC, ns).
+struct Span {
+    long ticks = 0, commands = 0, forces = 0, notActive = 0;
+    long maxAgeUs = -1, maxAgeOutsideUs = -1;
+    long fallbackUs = -1;            // from `from` to the first input after which the mode is not ACTIVE
+    long commandsBeforeFallback = 0, commandsAfterFallback = 0;   // inside the span
+    long activeAgainUs = -1;         // from `to` to the first input after it with mode ACTIVE
+    long recoveringSeen = 0;         // inputs after `to` and before that one with mode RECOVERING
+};
+
+Span spanOf(const RunLog& log, unsigned long long from, unsigned long long to) {
+    Span s;
+    for (const LogLine& l : log.lines) {
+        if (l.kind == -1) continue;
+        const bool inside = l.ns >= from && l.ns <= to;
+        if (l.kind == 3) {
+            long& most = inside ? s.maxAgeUs : s.maxAgeOutsideUs;
+            if (l.ageUs > most) most = l.ageUs;
+        }
+        if (inside) {
+            if (l.kind == 0) ++s.ticks;
+            if (l.kind == 3) ++s.forces;
+            if (l.mode != kActive) {
+                ++s.notActive;
+                if (s.fallbackUs < 0) s.fallbackUs = static_cast<long>((l.ns - from) / 1000ull);
+            }
+            if (l.kind == 1 || l.kind == 2) {
+                ++s.commands;
+                ++(s.fallbackUs < 0 ? s.commandsBeforeFallback : s.commandsAfterFallback);
+            }
+        } else if (l.ns > to && s.activeAgainUs < 0) {
+            if (l.mode == kActive) s.activeAgainUs = static_cast<long>((l.ns - to) / 1000ull);
+            else if (l.mode == kRecovering) ++s.recoveringSeen;
+        }
+    }
+    return s;
+}
+
+// The real pipeline under the launcher and the CPU load on the classifier's CPU. First the
+// control: the same program for the same time on the same CPU one priority below the
+// classifier, started by the scenario; nothing may change. Then `faultctl flood`: the launcher
+// starts the load above the classifier. The classifier gets no CPU, the supervisor falls back
+// by its deadline, force stays fresh and the run goes on; the load ends by itself and the same
+// classifier process brings the run back to ACTIVE. The replay has a join every 5 s at which
+// the supervisor leaves ACTIVE for about 0.3 s on an unloaded pipeline too (docs/qemu-timing.md),
+// so the control is placed before the first join and the load after the recovery from it.
+void launchStarve() {
+    const std::string name = "launch-starve";
+    const int cpus = static_cast<int>(_syspage_ptr->num_cpu);
+    const long kLoad = static_cast<long>(control::kLoadMs), kWithin = 100;
+    const long kDeadlineMs = static_cast<long>(p::deadlineTicks) * static_cast<long>(p::tickMs);
+    const long kFallbackSlackMs = 150;   // one hop (50 ms) a command may be old at the load's start, and the usual 100 ms
+    const sched::Entry controlRow{sched::kClassifier.priority - 1, sched::kClassifier.cpu};
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s"});
+    const std::string& log = l.logFile;
+    const std::string windowsFile = gOut + "/" + name + ".producer.1.windows";
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0 && line.find("run=Running runId=1") != std::string::npos, "the pipeline the launcher started reaches ACTIVE in run 1",
+          active1 > 0 ? lineText(line) : "no such line");
+    std::string spawnLine;
+    waitForLine(log, "spawn classifier 1 pid ", 0, &spawnLine);
+    const long clf1 = numberAfter(spawnLine, "spawn classifier 1 pid ");
+    if (active1 < 0 || clf1 <= 0) {
+        check(false, "classifier 1's pid is in the launcher's log", spawnLine);
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    const std::string who1 = "classifier 1 pid " + num(clf1);
+    check(cpus == 2, "the guest has the 2 CPUs the table is written for", num(cpus) + " CPU(s)");
+
+    // ---- control: the same load one priority below the classifier ----
+    printf("scenario   -- control first: cpu-load at FIFO %d on CPU %d, started by the scenario (below the classifier's %d, same CPU)\n",
+           controlRow.priority, controlRow.cpu, sched::kClassifier.priority);
+    sleepMs(200);
+    const long controlFrom = static_cast<long>(readLines(log).size());
+    const WinCounts w0 = countWindows(readWindows(windowsFile));
+    Started control = spawnAt({"cpu-load"}, controlRow, true);
+    sleepMs(100);
+    checkSched("control load", control.pid, controlRow, 1, cpus, "kernel: the control load, one thread: FIFO 9, CPU 1");
+    const int controlRc = waitExit(control.pid, 4000);
+    const WinCounts w1 = countWindows(readWindows(windowsFile));
+    const long controlTo = static_cast<long>(readLines(log).size());
+    const LoadSaid controlSaid = loadSaid(readAll(control.outFd), control.pid);
+    printf("scenario   info  %s\nscenario   info  %s\n", controlSaid.startLine.c_str(), controlSaid.endLine.c_str());
+    check(controlRc == 0 && controlSaid.ended && controlSaid.elapsedMs >= kLoad && controlSaid.elapsedMs <= kLoad + kWithin,
+          "control: the load ran its 2000 ms (within 100 ms) and exited 0", "exit " + num(controlRc) + ", " + num(controlSaid.elapsedMs) + " ms");
+    long controlStatus = 0;
+    std::string controlStatusText;
+    {
+        const std::vector<std::string> lines = readLines(log);
+        for (long i = controlFrom; i < controlTo && i < static_cast<long>(lines.size()); ++i) {
+            if (lines[static_cast<std::size_t>(i)].find("  status ") == std::string::npos) continue;
+            ++controlStatus;
+            controlStatusText += (controlStatusText.empty() ? "" : " | ") + lineText(lines[static_cast<std::size_t>(i)]);
+        }
+    }
+    const bool controlQuiet = controlStatus == 0;
+    check(controlQuiet, "control: no mode change and run 1 Running throughout (the launcher logs every change of run, run id or mode: no such line)",
+          controlQuiet ? "no status line during the control load" : controlStatusText);
+    const long controlSent = w1.sent - w0.sent;
+    check(controlSent >= 30 && w1.overruns == w0.overruns && w1.opens == w0.opens,
+          "control: the classifier's W lines continue (at least 30 windows sent in the 2000 ms) with no G overrun line and no new open",
+          num(controlSent) + " window(s) sent, " + num(w1.overruns - w0.overruns) + " overrun line(s), " + num(w1.segments - w0.segments) +
+              " segment line(s) (a join of the replay)");
+    if (!controlQuiet) {
+        // A finding for the owner, not something to tune away: the experiment ends here.
+        printf("scenario   info  launch-starve: STOP: the control phase changed the mode; the load at 15 is not started\n");
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    // ---- the load above the classifier, through the launcher ----
+    std::string joinLine;
+    const long afterJoin = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 8000, &joinLine, controlTo);
+    check(afterJoin > 0, "after the replay's next join the run is ACTIVE again (the load is placed after it)",
+          afterJoin > 0 ? lineText(joinLine) : "no ACTIVE line in 8 s after the control");
+    sleepMs(200);
+    printf("scenario   -- flood requests for run 1\n");
+    expectFaultctl({"flood", "2"}, "rejected: not the current run", 1, "a flood that names run 2 is rejected");
+    const long before = static_cast<long>(readLines(log).size());
+    expectFaultctl({"flood", "1"}, "accepted", 0, "the launcher accepts the flood in run 1");
+    std::string askedLine, loadLine, schedLine;
+    const long asked = waitForLine(log, "request: flood run 1 from pid ", 1000, &askedLine, before);
+    const long spawned = waitForLine(log, "spawn load pid ", 1000, &loadLine, before);
+    const long loadPid = numberAfter(loadLine, "spawn load pid ");
+    waitForLine(log, "scheduling: load pid " + num(loadPid) + " started with FIFO priority 15, CPU 1", 500, &schedLine, before);
+    check(asked > 0 && askedLine.find(": accepted") != std::string::npos && spawned > asked && loadPid > 0 && !schedLine.empty(),
+          "the launcher's log has the request with its outcome, then the load's spawn line and the row it asked for: FIFO 15, CPU 1",
+          spawned > 0 ? lineText(askedLine) + "; " + lineText(loadLine) + "; " + lineText(schedLine) : "no such lines");
+    if (loadPid <= 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    checkSched("load", static_cast<pid_t>(loadPid), sched::kLoad, 1, cpus, "kernel: the launcher's load, one thread: FIFO 15, CPU 1");
+    expectFaultctl({"flood", "1"}, "rejected: load active", 1, "a second flood during the load is rejected: load active");
+
+    std::string endedLine, leftLine, backLine;
+    const long ended = waitForLine(log, "load ended: ", 4000, &endedLine, spawned);
+    const long ranMs = numberAfter(endedLine, " after ");
+    check(ended > 0 && endedLine.find("load ended: exit 0 after ") != std::string::npos && ranMs >= kLoad && ranMs <= kLoad + kWithin,
+          "the load ended by itself: the launcher collected it with exit 0, 2000 ms to 2100 ms after its spawn (launcher's stamps)",
+          ended > 0 ? lineText(endedLine) : "no `load ended` line in 4 s");
+    const long left = waitForLine(log, "  status ", 0, &leftLine, spawned, "mode=ACTIVE");
+    long activeDuring = 0;
+    {
+        const std::vector<std::string> lines = readLines(log);
+        for (long i = (left > 0 ? left : spawned); ended > 0 && i < ended - 1 && i < static_cast<long>(lines.size()); ++i)
+            if (lines[static_cast<std::size_t>(i)].find("mode=ACTIVE") != std::string::npos) ++activeDuring;
+    }
+    const long fallbackSeen = left > 0 ? stampMs(leftLine) - stampMs(loadLine) : -1;
+    check(left > spawned && ended > 0 && left < ended && leftLine.find("run=Running runId=1") != std::string::npos && activeDuring == 0 &&
+              fallbackSeen <= kDeadlineMs + kFallbackSlackMs,
+          "under the load the supervisor leaves ACTIVE by the command deadline (80 ms, plus 150 ms of slack), run 1 goes on, and it is not ACTIVE again before the load ends",
+          left > 0 ? lineText(leftLine) + ", " + num(fallbackSeen) + " ms after the load's spawn line; " + num(activeDuring) + " ACTIVE line(s) before the load's end"
+                   : "no status line without ACTIVE after the load's spawn");
+    std::string recLine;
+    const long back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 4000, &backLine, ended);
+    const long rec = waitForLine(log, "run=Running runId=1 mode=RECOVERING", 0, &recLine, left);
+    check(back > 0 && rec > 0 && rec < back, "after the load's end: RECOVERING, then ACTIVE again in run 1",
+          back > 0 ? lineText(recLine) + "; " + lineText(backLine) : "not ACTIVE again in 4 s");
+    long authorized = 0, loadSpawns = 0, loadStops = 0;
+    for (const std::string& one : readLines(log)) {
+        if (one.find("authorize producer: ") != std::string::npos) ++authorized;
+        if (one.find("  spawn load ") != std::string::npos) ++loadSpawns;
+        if (one.find("  stop load ") != std::string::npos) ++loadStops;
+    }
+    const bool ended1 = waitForLine(log, who1 + " ended", 0) > 0;
+    const bool second = waitForLine(log, "spawn classifier 2", 0) > 0;
+    check(!ended1 && !second && authorized == 1 && kill(static_cast<pid_t>(clf1), 0) == 0,
+          "it is the same classifier: no end of classifier 1, no respawn line, one producer authorization, the pid is alive",
+          std::string(ended1 ? "classifier 1 ended" : "not ended") + (second ? ", classifier 2 spawned" : ", no classifier 2") + ", " +
+              num(authorized) + " authorization(s)");
+    check(loadSpawns == 1 && loadStops == 0 && kill(static_cast<pid_t>(loadPid), 0) == -1,
+          "the launcher sent the load no signal: one spawn line, no stop line for it, and its pid is gone",
+          num(loadSpawns) + " spawn line(s), " + num(loadStops) + " stop line(s) for the load");
+    const WinCounts w2 = countWindows(readWindows(windowsFile));
+
+    sleepMs(300);
+    const int rc = finishLauncher(l, SIGTERM, 3000);
+    check(rc == 0, "SIGTERM: the launcher stops the pipeline and exits 0", "exit " + num(rc));
+    const bool noFail = waitForLine(log, "run=Failed", 0) == -1 && waitForLine(log, "runId=2", 0) == -1;
+    check(noFail, "run 1 never failed (no stale force) and no second run was started", noFail ? "run 1 only" : "a failed run or run 2 is in the log");
+
+    // ---- the supervisor's own records, now written ----
+    const LoadSaid said = loadSaid(capturedSoFar(), loadPid);
+    printf("scenario   info  %s\nscenario   info  %s\n", said.startLine.c_str(), said.endLine.c_str());
+    check(said.started && said.ended && said.policy == "FIFO" && said.priority == sched::kLoad.priority &&
+              said.runMask == (1ul << sched::kLoad.cpu) && said.elapsedMs >= kLoad && said.elapsedMs <= kLoad + kWithin,
+          "the load's own lines: FIFO 15 on CPU 1, and its end line says 2000 ms within 100 ms", said.startLine + " | " + said.endLine);
+    const RunLog runLog = readRunLog(gOut + "/" + name);
+    check(runLog.ok && runLog.runs == 1, "the supervisor's step log and its measurement record are complete, one run",
+          runLog.ok ? num(runLog.runs) + " run(s), " + num(static_cast<long>(runLog.lines.size())) + " line(s)" : runLog.why);
+    if (!runLog.ok || !said.started || !said.ended || !controlSaid.started || !controlSaid.ended) return;
+    const Span c = spanOf(runLog, controlSaid.startNs, controlSaid.endNs);
+    const Span f = spanOf(runLog, said.startNs, said.endNs);
+    const long wantTicks = kLoad / static_cast<long>(p::tickMs);
+    check(c.notActive == 0 && c.commands >= 30,
+          "step log, control load: ACTIVE after every input from its start to its end, at least 30 commands taken",
+          num(c.notActive) + " input(s) with another mode, " + num(c.commands) + " command(s), " + num(c.ticks) + " tick(s)");
+    check(f.fallbackUs >= 0 && f.fallbackUs <= (kDeadlineMs + kFallbackSlackMs) * 1000 && f.commandsAfterFallback == 0,
+          "step log, load at 15: the mode leaves ACTIVE within 230 ms of the load's start, and no command arrives from then to the load's end",
+          f.fallbackUs >= 0 ? "fallback " + num(f.fallbackUs) + " us after the load's start; commands in the load's time: " + num(f.commandsBeforeFallback) +
+                                  " before the fallback, " + num(f.commandsAfterFallback) + " after"
+                            : "ACTIVE throughout the load");
+    check(f.ticks >= wantTicks - 3 && f.ticks <= wantTicks + 3 && c.ticks >= wantTicks - 3 && c.ticks <= wantTicks + 3,
+          "step log: ticks keep their count under the load: 200 (within 3) in its 2000 ms, as under the control load",
+          num(f.ticks) + " tick(s) under the load at 15, " + num(c.ticks) + " under the control load");
+    check(f.forces >= wantTicks - 5 && f.maxAgeUs >= 0 && f.maxAgeUs < static_cast<long>(p::forceMaxAgeMs) * 1000,
+          "step log: force stays fresh under the load: its samples keep arriving and none is as old as forceMaxAgeMs",
+          num(f.forces) + " force sample(s), largest age " + num(f.maxAgeUs) + " us");
+    check(f.activeAgainUs >= 0 && f.recoveringSeen > 0, "step log: after the load's end the mode goes through RECOVERING to ACTIVE",
+          f.activeAgainUs >= 0 ? "ACTIVE " + num(f.activeAgainUs) + " us after the load's end" : "not ACTIVE again in the log");
+    check(w2.overruns - w1.overruns >= 1 && w2.sent > w1.sent,
+          "the classifier's own record: after the starvation an overrun line (hops it lost), then windows again",
+          num(w2.overruns - w1.overruns) + " overrun line(s), " + num(w2.sent - w1.sent) + " window(s) sent since the control");
+    printf("scenario   info  launch-starve: load start -> fallback %ld us (step log); load length %ld ms (its own clock);"
+           " load end -> ACTIVE %ld us (step log), recorded, not required (QEMU guest times)\n",
+           f.fallbackUs, said.elapsedMs, f.activeAgainUs);
+    long restAgeUs = -1;
+    for (const LogLine& one : runLog.lines) {
+        const bool inControl = one.ns >= controlSaid.startNs && one.ns <= controlSaid.endNs;
+        const bool inLoad = one.ns >= said.startNs && one.ns <= said.endNs;
+        if (one.kind == 3 && !inControl && !inLoad && one.ageUs > restAgeUs) restAgeUs = one.ageUs;
+    }
+    printf("scenario   info  launch-starve: largest force age: %ld us under the load at 15, %ld us under the control load at 9,"
+           " %ld us in the rest of this run; baseline of docs/qemu-timing.md: 1538 us largest in 5 runs of 120 s (QEMU guest times)\n",
+           f.maxAgeUs, c.maxAgeUs, restAgeUs);
+}
+
+// ---- the EMG stream under starvation: measurement arms, not part of `all` -----------------
+
+// One thread of another process as the kernel reports it, read every 5 ms by a thread of this
+// program at FIFO 35 on CPU 0: above hand-sim and the load, below the supervisor, and not on
+// the classifier's CPU. It asks the process manager only; the watched process gets no message.
+struct WatchSample {
+    unsigned long long ns;
+    int state;
+    int priority;
+};
+
+struct Watch {
+    pid_t pid = -1;
+    volatile bool stop = false;
+    bool applied = false;        // the watcher got its own priority and CPU
+    std::string why;
+    std::vector<WatchSample> samples;
+    pthread_t thread{};
+};
+
+constexpr long kWatchPeriodMs = 5;
+constexpr int kWatchPriority = 35;
+constexpr std::size_t kWatchMax = 4000;
+
+unsigned long long monotonicNs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<unsigned long long>(ts.tv_sec) * 1000000000ull + static_cast<unsigned long long>(ts.tv_nsec);
+}
+
+void* watchMain(void* arg) {
+    Watch& w = *static_cast<Watch*>(arg);
+    unsigned masks[3] = {1, 0x1, 0x1};   // size in words, run mask and inherit mask: CPU 0
+    sched_param sp{};
+    sp.sched_priority = kWatchPriority;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    w.applied = ThreadCtl(_NTO_TCTL_RUNMASK_GET_AND_SET_INHERIT, masks) != -1 && rc == 0;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/%d/as", static_cast<int>(w.pid));
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        w.why = std::string(path) + ": " + strerror(errno);
+        return nullptr;
+    }
+    timespec next;
+    clock_gettime(CLOCK_MONOTONIC, &next);
+    while (!w.stop && w.samples.size() < kWatchMax) {
+        procfs_status st{};
+        st.tid = 1;
+        if (devctl(fd, DCMD_PROC_TIDSTATUS, &st, sizeof st, nullptr) == EOK && st.tid == 1) {
+            w.samples.push_back({monotonicNs(), static_cast<int>(st.state), static_cast<int>(st.priority)});
+        }
+        next.tv_nsec += kWatchPeriodMs * 1000000L;
+        if (next.tv_nsec >= 1000000000L) {
+            next.tv_nsec -= 1000000000L;
+            ++next.tv_sec;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, nullptr);
+    }
+    close(fd);
+    return nullptr;
+}
+
+const char* stateName(int state) {
+    switch (state) {
+        case STATE_RUNNING: return "RUNNING";
+        case STATE_READY: return "READY";
+        case STATE_RECEIVE: return "RECEIVE";
+        case STATE_SEND: return "SEND";
+        case STATE_REPLY: return "REPLY";
+        case STATE_NANOSLEEP: return "NANOSLEEP";
+        case STATE_MUTEX: return "MUTEX";
+        case STATE_CONDVAR: return "CONDVAR";
+        case STATE_SIGWAITINFO: return "SIGWAITINFO";
+        case STATE_STOPPED: return "STOPPED";
+    }
+    return "OTHER";
+}
+
+// One run of one arm of `make starve-emg` (docs/scheduling.md, "Starvation experiment"):
+//   A  the pipeline as it is, `faultctl flood` (the load at 15 on the classifier's CPU);
+//   B  additionally emg_reader at FIFO 9 on CPU 0, reading all the time: emg-resmgr serves each
+//      of its reads on CPU 1 at 9, below the load;
+//   C  as B, with the load at 9, started by the scenario (the control).
+// It measures and prints; the only checks are that the run could be made at all. The last line
+// is `starve-emg result ...`, one per run, which qnx/run-scenarios.sh collects.
+void starveEmg(char arm) {
+    const std::string name = std::string("starve-emg-") + static_cast<char>(arm - 'A' + 'a');
+    const sched::Entry belowRow{sched::kClassifier.priority - 1, sched::kClassifier.cpu};
+    const sched::Entry readerRow{sched::kClassifier.priority - 1, sched::kSupervisor.cpu};
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s"});
+    const std::string& log = l.logFile;
+    std::string line, emgLine;
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    waitForLine(log, "scheduling: emg-resmgr pid ", 0, &emgLine);
+    const long emg = numberAfter(emgLine, "scheduling: emg-resmgr pid ");
+    check(active1 > 0 && emg > 0, "the pipeline the launcher started reaches ACTIVE", active1 > 0 ? lineText(line) : "no such line");
+    if (active1 < 0 || emg <= 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        printf("starve-emg result arm=%c made=0\n", arm);
+        return;
+    }
+    Started reader;
+    const std::string hopsFile = gOut + "/" + name + ".reader.1.hops";
+    if (arm != 'A') {
+        reader = spawnAt({"emg_reader", "-r", hopsFile}, readerRow, false);
+        printf("scenario   -- emg_reader pid %d at FIFO %d on CPU %d reads /dev/emg all the time\n", static_cast<int>(reader.pid),
+               readerRow.priority, readerRow.cpu);
+    }
+    sleepMs(300);
+    Watch w;
+    w.pid = static_cast<pid_t>(emg);
+    w.samples.reserve(kWatchMax);
+    pthread_create(&w.thread, nullptr, watchMain, &w);
+    sleepMs(100);
+
+    LoadSaid said;
+    long loadPid = -1;
+    if (arm == 'C') {
+        printf("scenario   -- control: cpu-load at FIFO %d on CPU %d, started by the scenario\n", belowRow.priority, belowRow.cpu);
+        Started c = spawnAt({"cpu-load"}, belowRow, true);
+        loadPid = c.pid;
+        waitExit(c.pid, 4000);
+        said = loadSaid(readAll(c.outFd), c.pid);
+    } else {
+        const long before = static_cast<long>(readLines(log).size());
+        std::string answer, loadLine;
+        faultctl({"flood", "1"}, answer);
+        waitForLine(log, "spawn load pid ", 1000, &loadLine, before);
+        loadPid = numberAfter(loadLine, "spawn load pid ");
+        waitForLine(log, "load ended: ", 4000, nullptr, before);
+        sleepMs(20);
+        said = loadSaid(capturedSoFar(), loadPid);
+    }
+    sleepMs(300);
+    w.stop = true;
+    pthread_join(w.thread, nullptr);
+    sleepMs(900);   // the classifier's way back, for its record
+    if (reader.pid != -1) {
+        stopChild(reader.pid);
+        if (FILE* f = fopen(hopsFile.c_str(), "a")) {
+            fputs("K\n", f);
+            fclose(f);
+        }
+    }
+    const bool failed = waitForLine(log, "run=Failed", 0) > 0;
+    const int rc = finishLauncher(l, SIGTERM, 3000);
+    check(said.started && said.ended && w.why.empty() && w.applied && !w.samples.empty(),
+          "the load ran and ended by itself, and the watcher read emg-resmgr's thread at FIFO 35 on CPU 0",
+          said.started ? said.startLine + " | " + said.endLine + "; " + num(static_cast<long>(w.samples.size())) + " sample(s)" + (w.why.empty() ? "" : "; " + w.why)
+                       : "no start line of the load");
+    if (!said.started || !said.ended) {
+        printf("starve-emg result arm=%c made=0\n", arm);
+        return;
+    }
+    const unsigned long long from = said.startNs, to = said.endNs;
+
+    // emg-resmgr's thread during the load: every (state, priority) the watcher saw, and the
+    // longest unbroken row of READY samples (from its first sample to the first sample after it).
+    struct Seen {
+        int state, priority;
+        long count;
+    };
+    std::vector<Seen> seen;
+    long inLoad = 0, readySamples = 0, longestReadyUs = 0, longestReadyPriority = -1, largestSampleGapUs = 0;
+    long rowStart = -1;
+    int rowPriority = -1;
+    unsigned long long prevNs = 0;
+    for (std::size_t i = 0; i < w.samples.size(); ++i) {
+        const WatchSample& s = w.samples[i];
+        if (s.ns < from || s.ns > to) {
+            if (rowStart >= 0 && s.ns > to) {   // a row that reached the load's end
+                const long us = static_cast<long>((to - w.samples[static_cast<std::size_t>(rowStart)].ns) / 1000ull);
+                if (us > longestReadyUs) longestReadyUs = us, longestReadyPriority = rowPriority;
+                rowStart = -1;
+            }
+            continue;
+        }
+        ++inLoad;
+        if (prevNs != 0 && static_cast<long>((s.ns - prevNs) / 1000ull) > largestSampleGapUs) largestSampleGapUs = static_cast<long>((s.ns - prevNs) / 1000ull);
+        prevNs = s.ns;
+        bool known = false;
+        for (Seen& v : seen) {
+            if (v.state != s.state || v.priority != s.priority) continue;
+            ++v.count;
+            known = true;
+        }
+        if (!known) seen.push_back({s.state, s.priority, 1});
+        if (s.state == STATE_READY) {
+            ++readySamples;
+            if (rowStart < 0) rowStart = static_cast<long>(i), rowPriority = s.priority;
+            if (s.priority < rowPriority) rowPriority = s.priority;
+        } else if (rowStart >= 0) {
+            const long us = static_cast<long>((s.ns - w.samples[static_cast<std::size_t>(rowStart)].ns) / 1000ull);
+            if (us > longestReadyUs) longestReadyUs = us, longestReadyPriority = rowPriority;
+            rowStart = -1;
+        }
+    }
+    std::string seenText;
+    for (const Seen& v : seen) seenText += (seenText.empty() ? "" : ",") + std::string(stateName(v.state)) + "@" + num(v.priority) + ":" + num(v.count);
+    if (seenText.empty()) seenText = "none";
+
+    // The reader's hops: gaps between consecutive completedNs, hops it lost, and whether the
+    // hop numbers are contiguous again from 300 ms after the load's end.
+    long hops = 0, hopsInLoad = 0, gapInUs = -1, gapOutUs = -1, lost = -1, lostInLoad = -1, headOk = -1;
+    if (reader.pid != -1) {
+        const Hops h = readHops(hopsFile);
+        hops = static_cast<long>(h.hops.size());
+        if (hops > 1) {
+            lost = static_cast<long>(h.hops.back().overruns) - static_cast<long>(h.hops.front().overruns);
+            headOk = 1;
+            long overBefore = -1, overAfter = -1;
+            for (std::size_t i = 0; i < h.hops.size(); ++i) {
+                const HopLine& cur = h.hops[i];
+                const bool inside = cur.completedNs >= from && cur.completedNs <= to + 100000000ull;
+                if (inside) ++hopsInLoad;
+                if (cur.completedNs < from) overBefore = static_cast<long>(cur.overruns);
+                if (cur.completedNs <= to + 300000000ull) overAfter = static_cast<long>(cur.overruns);
+                if (i == 0) continue;
+                const HopLine& prev = h.hops[i - 1];
+                const long gap = static_cast<long>((cur.completedNs - prev.completedNs) / 1000ull);
+                long& most = inside ? gapInUs : gapOutUs;
+                if (gap > most) most = gap;
+                if (prev.completedNs > to + 300000000ull && cur.hop != prev.hop + 1) headOk = 0;
+            }
+            if (overBefore >= 0 && overAfter >= 0) lostInLoad = overAfter - overBefore;
+        }
+    }
+
+    // The classifier's own record and the supervisor's.
+    const std::vector<WinLine> wins = readWindows(gOut + "/" + name + ".producer.1.windows");
+    const WinCounts wc = countWindows(wins);
+    long lastHopBefore = -1, overrunHop = -1;
+    for (const WinLine& one : wins) {
+        if (one.kind == 'G' && one.overrun && overrunHop < 0) overrunHop = static_cast<long>(one.a);
+        if (one.kind == 'W' && overrunHop < 0) lastHopBefore = static_cast<long>(one.lastHop);
+    }
+    const RunLog runLog = readRunLog(gOut + "/" + name);
+    Span f;
+    if (runLog.ok) f = spanOf(runLog, from, to);
+    printf("scenario   info  %s: emg-resmgr tid 1 during the load, %ld samples %ld ms apart: %s; longest READY row %ld us at priority %d (QEMU guest times)\n",
+           name.c_str(), inLoad, kWatchPeriodMs, seenText.c_str(), longestReadyUs, static_cast<int>(longestReadyPriority));
+    printf("starve-emg result arm=%c made=1 load_priority=%ld load_ms=%ld samples=%ld sample_gap_max_us=%ld seen=%s ready_samples=%ld"
+           " ready_longest_us=%ld ready_priority=%ld reader_hops=%ld reader_hops_in_load=%ld gap_max_in_load_us=%ld gap_max_outside_us=%ld"
+           " reader_lost=%ld reader_lost_by_load_end=%ld head_ok=%ld clf_overrun_lines=%ld clf_last_hop_before=%ld clf_overrun_hop=%ld"
+           " clf_windows_sent=%ld log_ok=%d fallback_us=%ld commands_after_fallback=%ld ticks_in_load=%ld force_in_load=%ld"
+           " force_age_max_in_load_us=%ld active_again_us=%ld run_failed=%d launcher_exit=%d\n",
+           arm, said.priority, said.elapsedMs, inLoad, largestSampleGapUs, seenText.c_str(), readySamples, longestReadyUs, longestReadyPriority, hops,
+           hopsInLoad, gapInUs, gapOutUs, lost, lostInLoad, headOk, wc.overruns, lastHopBefore, overrunHop, wc.sent, runLog.ok ? 1 : 0, f.fallbackUs,
+           f.commandsAfterFallback, f.ticks, f.forces, f.maxAgeUs, f.activeAgainUs, failed ? 1 : 0, rc);
+}
+
+// Scenarios that measure and are run one at a time by name (`make starve-emg`); `all` and
+// `list` do not include them.
+const struct {
+    const char* name;
+    void (*run)();
+} kMeasurements[] = {
+    {"starve-emg-a", [] { starveEmg('A'); }},
+    {"starve-emg-b", [] { starveEmg('B'); }},
+    {"starve-emg-c", [] { starveEmg('C'); }},
+};
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -3425,6 +4133,8 @@ const Entry kScenarios[] = {
     {"launch-sensor-faults", launchSensorFaults},
     {"launch-sched", launchSched},
     {"emg-fault", emgFault},
+    {"load-alone", loadAlone},
+    {"launch-starve", launchStarve},
 };
 
 }  // namespace
@@ -3448,6 +4158,14 @@ int main(int argc, char** argv) {
         const int before = gFailures;
         e.run();
         printf("scenario === %s: %s ===\n\n", e.name, gFailures == before ? "PASS" : "FAIL");
+        ++ran;
+    }
+    for (const auto& m : kMeasurements) {
+        if (want != m.name) continue;
+        printf("scenario === %s ===\n", m.name);
+        const int before = gFailures;
+        m.run();
+        printf("scenario === %s: %s ===\n\n", m.name, gFailures == before ? "PASS" : "FAIL");
         ++ran;
     }
     if (ran == 0) {

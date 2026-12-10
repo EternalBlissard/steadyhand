@@ -20,7 +20,7 @@ struct Entry {
 constexpr Entry kSupervisor{40, 0};
 constexpr Entry kEmgResmgr{30, 1};          // every thread
 constexpr Entry kHandSim{20, 0};            // physics and force exchange
-constexpr Entry kLoad{15, 1};               // reserved: the starvation load; not built yet
+constexpr Entry kLoad{15, 1};               // the starvation load (load/main.cpp), started by the launcher
 constexpr Entry kClassifier{10, 1};
 constexpr Entry kLauncher{8, kNotPinned};   // both threads
 constexpr Entry kTelemetry{5, 0};           // hand-sim's telemetry thread

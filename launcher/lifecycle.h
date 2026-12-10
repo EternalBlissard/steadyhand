@@ -5,7 +5,7 @@
 // Decided here: the start order and when each sender is authorized, what a start step that
 // does not complete leads to, which child is started again after it ends and when, what a
 // stop request becomes, the verdict on every control request (restart, classifier kill,
-// classifier freeze, sensor noise, sensor flatline) and when a frozen classifier is continued, the
+// classifier freeze, sensor noise, sensor flatline, CPU load) and when a frozen classifier is continued, the
 // argument list of every child, the text of the record of started children (launcher -k) and
 // what a later launcher does with each line of such a record (orphanVerdict), which row of
 // the scheduling table (common/sched.h) each child is started with, and whether this machine
@@ -25,6 +25,9 @@
 //   - a sensor fault is passed on to emg-resmgr only when the request names the current run
 //     and no sensor fault this launcher passed on is still counted as running
 //     (control::kSensorFaultCountedMs after it was accepted); its length is fixed here;
+//   - the CPU load (cpu-load, not one of the four roles) is started only for an accepted
+//     request that names the current run, one at a time: none while a load this launcher
+//     started has not been collected. It gets a signal only in a stop (StopLoad);
 //   - only the classifier is started again. hand-sim, emg-resmgr and the supervisor are not;
 //   - after a stop request nothing is started;
 //   - a signal goes only to a pid this launcher spawned, with one more case: a pid that an
@@ -70,6 +73,10 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number);
 // The row of the scheduling table a child is started with (SCHED_FIFO, priority, CPU).
 sched::Entry schedFor(Role role);
 
+// The CPU load's program (under the bin directory, no arguments) and its row.
+inline constexpr char kLoadProgram[] = "cpu-load";
+inline sched::Entry loadSched() { return sched::kLoad; }
+
 // Why a machine with `cpus` CPUs and SCHED_FIFO priorities minPriority..maxPriority cannot
 // apply `e`; empty when it can. The launcher asks this for its own row and for every child's
 // before it starts anything, and starts nothing on an answer: no fallback to inherited values.
@@ -94,6 +101,7 @@ enum class EventKind : std::uint8_t {
     SpawnFailed,     // role: the Spawn action could not be carried out
     ControlRequest,  // action, runId, classifier and the status view
     StopRequest,
+    LoadGone,        // the CPU load was collected, or could not be started
 };
 
 // What the launcher knows of the supervisor's run when a control request arrives.
@@ -134,6 +142,8 @@ enum class ActionKind : std::uint8_t {
     Thaw,            // role (the classifier only): SIGCONT to that same pid
     SensorFault,     // number: the mode (control::kSensorModeNoise or kSensorModeFlatline). One
                      // devctl to /dev/emg for control::kSensorFaultHops hops; emg-resmgr ends it.
+    SpawnLoad,       // start cpu-load with sched::kLoad. Its end is reported as LoadGone.
+    StopLoad,        // SIGKILL to the load this launcher started and collect it; only in a stop
 };
 
 struct Action {
@@ -164,6 +174,7 @@ struct Lifecycle {
     bool frozen = false;               // the newest classifier was stopped and not yet continued
     std::uint64_t thawAtMs = 0;
     std::uint64_t sensorFaultUntilMs = 0;  // a sensor fault counts as running before this time; 0: none yet
+    bool loadAlive = false;            // a CPU load was started and LoadGone has not come
     bool restartSent = false;          // a restart was sent for run id restartSentFor
     std::uint32_t restartSentFor = 0;
 };

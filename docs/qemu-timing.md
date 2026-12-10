@@ -24,7 +24,8 @@ laptop. None of them is a hardware measurement and none is a worst-case bound.
 | 100 ms periodic timer | 8 pulses during about 0.8 s of client activity | consistent with the period; not a jitter measurement |
 
 Latency and jitter of the real pipeline without load: the section "Baseline, unloaded pipeline"
-below. No measurement under load and no deadline measurement has been made yet.
+below. Force age under the classifier starvation load: the section "Under the starvation load"
+below it. The other quantities under load, and any deadline measurement, have not been made yet.
 
 Priorities and CPUs of the pipeline's processes and threads, and how they were read back from
 the guest's kernel: `docs/scheduling.md`.
@@ -304,7 +305,8 @@ On two earlier boots of the same day the same 1000 sleeps were 0.5 to 1.3 ms and
   What that much swap in use does to the figures was not examined.
 - 2 virtual CPUs under nested KVM on a shared laptop. No hardware claim and no worst-case
   claim: the largest value of a column is the largest seen in 5 runs of 120 s, nothing more.
-- Baseline only: no load, no starvation, no flood, no fault. Those are T5ic and T5id.
+- Baseline only: no load, no starvation, no flood, no fault. Force age under the starvation
+  load is in the next section; everything else under load is T5id.
 - Resolution of the stamps: see the clock table. The timer behind the tick and behind
   hand-sim's sleep is as late as the sleep figures show.
 - A freeze of the whole guest (up to 439 ms was seen on Dec 9) shows in these figures only if
@@ -319,3 +321,27 @@ On two earlier boots of the same day the same 1000 sleeps were 0.5 to 1.3 ms and
 - The ssh session that carries the launcher's status lines, and the guest's network stack
   for the telemetry, run during a run, as in `make run`. The run is stopped with one `kill`
   from a second ssh session, after the measured time.
+
+## Under the starvation load (2026-12-10): force age only
+
+Force age (quantity 1 of the baseline: the `ageUs` the wrapper computes for every force input)
+while `cpu-load` spins for 2000 ms on CPU 1, the classifier's CPU. The supervisor and hand-sim
+are on CPU 0. The experiment, its three arms and its limits are in `docs/scheduling.md`,
+"Starvation experiment"; the runs are those of `make starve-emg` of that day (20 valid runs per
+arm, swap limit 1000 MB, 801 MB of host swap in use at every reading). Only the force inputs
+the supervisor stamped between the load's own start and end stamps are counted. Every figure
+is a QEMU guest time on a laptop; none is a hardware figure or a worst case, and no limit is
+chosen here.
+
+| Arm | Load | Runs | Force samples during the loads | Largest force age, microseconds |
+|---|---|---:|---:|---:|
+| A, pipeline as it is | FIFO 15, CPU 1 | 20 | 4000 | 329 |
+| B, with a reader at FIFO 9 on CPU 0 | FIFO 15, CPU 1 | 20 | 4000 | 842 |
+| C, control, with the same reader | FIFO 9, CPU 1 | 20 | 4000 | 390 |
+| Baseline, unloaded (above) | none | 5 | 59982 | 1538 |
+
+No force sample was missing in any load (200 per load, one per 10 ms), no run Failed, and
+`forceMaxAgeMs` (100 ms) was never near. The arms have 4000 samples each against the baseline's
+59982, so their largest values are not comparable with the baseline's as distributions; the
+full distributions under load are T5id. In arms B and C the reader and, in all arms, the
+5 ms watcher at FIFO 35 run on CPU 0 beside the supervisor and hand-sim.

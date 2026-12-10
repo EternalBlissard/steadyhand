@@ -58,6 +58,13 @@
 // devctl has the time limit of every other send (200 ms); the open has none (control.h). The
 // line after the request line gives the hops emg-resmgr named, or why it was refused.
 //
+// CPU load: for an accepted `flood` request the launcher starts cpu-load (load/main.cpp, no
+// arguments) with the load's row of the table, as it starts a child. The load ends by itself
+// (its loop after 2000 ms, its own timer at 2500 ms); the launcher sends it no signal while the
+// pipeline runs, collects it like any child (`load ended: exit 0 after N ms`) and until then
+// rejects another (`load active`). A stop request ends a load that still runs with the other
+// children. The load is not in the -k record: a killed launcher's load ends by itself (control.h).
+//
 // With -k <record>: the launcher keeps a record of the children it started (lifecycle.h): one
 // line after every start, one after every child it collected, and the header alone after a
 // stop that collected them all. A launcher that is killed leaves its four children running,
@@ -86,7 +93,7 @@
 // after every pass's receive. The launcher's lines name what was asked for; what the kernel
 // then reports is read by scenario launch-sched, not by the launcher.
 //
-// Only the four fixed programs under -b are started, with arguments built here; nothing a
+// Only the four fixed programs under -b and, on request, cpu-load are started, with arguments built here; nothing a
 // caller says selects a program or a pid. Only pids this process spawned are authorized or
 // killed, with the one case above: a pid from the record, checked against its start time
 // (orphanVerdict). Every decision is in lifecycle.cpp; this file carries the actions out. The loop
@@ -159,6 +166,8 @@ struct Launcher {
     launch::Config cfg;
     launch::Lifecycle lc;
     Child children[4];
+    pid_t loadPid = -1;              // the CPU load this launcher started and has not collected
+    std::uint64_t loadStartMs = 0;   // sinceStart() at its spawn
     int coid = -1;
     launch::Await await = launch::Await::None;
     std::deque<launch::Event> pending;
@@ -283,9 +292,8 @@ bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr
     return MsgSend(l.coid, m, size, reply, replySize) != -1;
 }
 
-void doSpawn(Launcher& l, Role role, int number) {
-    std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
-    const std::string path = l.bin + "/" + launch::program(role);
+// posix_spawn of `path` with `row` as attributes. Returns 0 and the pid, or the error.
+int spawnWithRow(const std::string& path, const std::vector<std::string>& args, const sched::Entry& row, pid_t* out) {
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
@@ -304,7 +312,6 @@ void doSpawn(Launcher& l, Role role, int number) {
 
     // Policy, priority and run mask from the table, applied by the kernel as part of the spawn.
     // An attribute that cannot be set counts as a failed spawn: nothing is started without it.
-    const sched::Entry row = launch::schedFor(role);
     std::uint32_t flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM;
     sched_param sp{};
     sp.sched_priority = row.priority;
@@ -316,9 +323,17 @@ void doSpawn(Launcher& l, Role role, int number) {
     }
     if (rc == 0) rc = posix_spawnattr_setxflags(&attr, flags);
 
-    pid_t pid = -1;
-    if (rc == 0) rc = posix_spawn(&pid, path.c_str(), nullptr, &attr, argv.data(), environ);
+    if (rc == 0) rc = posix_spawn(out, path.c_str(), nullptr, &attr, argv.data(), environ);
     posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+void doSpawn(Launcher& l, Role role, int number) {
+    const std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
+    const std::string path = l.bin + "/" + launch::program(role);
+    const sched::Entry row = launch::schedFor(role);
+    pid_t pid = -1;
+    const int rc = spawnWithRow(path, args, row, &pid);
 
     Child& c = child(l, role);
     c.number = number;
@@ -346,6 +361,29 @@ void doSpawn(Launcher& l, Role role, int number) {
     for (std::size_t i = 1; i < args.size(); ++i) line += " " + args[i];
     say(l, "spawn %s pid %d:%s", label(role, c).c_str(), static_cast<int>(pid), line.empty() ? " (no arguments)" : line.c_str());
     say(l, "scheduling: %s pid %d started with %s", label(role, c).c_str(), static_cast<int>(pid), launch::schedText(row).c_str());
+}
+
+void feed(Launcher& l, launch::EventKind kind, Role role);
+
+// The CPU load: the one fixed program, no arguments, the load's row. Not written to the record.
+void doSpawnLoad(Launcher& l) {
+    const std::string path = l.bin + "/" + launch::kLoadProgram;
+    const sched::Entry row = launch::loadSched();
+    pid_t pid = -1;
+    const int rc = spawnWithRow(path, {launch::kLoadProgram}, row, &pid);
+    if (rc != 0) {
+        say(l, "spawn load FAILED: %s with %s: %s", path.c_str(), launch::schedText(row).c_str(), strerror(rc));
+        launch::Event gone;
+        gone.kind = launch::EventKind::LoadGone;
+        gone.nowMs = sinceStart(l);
+        l.pending.push_back(gone);
+        return;
+    }
+    l.loadPid = pid;
+    l.loadStartMs = sinceStart(l);
+    say(l, "spawn load pid %d: %s (no arguments), ends by itself after %llu ms, its own timer at %llu ms", static_cast<int>(pid),
+        launch::kLoadProgram, static_cast<unsigned long long>(control::kLoadMs), static_cast<unsigned long long>(control::kLoadBoundMs));
+    say(l, "scheduling: load pid %d started with %s", static_cast<int>(pid), launch::schedText(row).c_str());
 }
 
 void doAuthorize(Launcher& l, Role role) {
@@ -389,6 +427,16 @@ void doStop(Launcher& l, Role role) {
     c.pid = -1;
 }
 
+// Only in a stop: the load that still runs is ended with the other children.
+void doStopLoad(Launcher& l) {
+    if (l.loadPid == -1) return;
+    kill(l.loadPid, SIGKILL);
+    int st = 0;
+    const bool gone = collect(l.loadPid, kStopLimitMs, &st);
+    say(l, "stop load pid %d: SIGKILL sent: %s", static_cast<int>(l.loadPid), gone ? "ended" : "NOT collected after the limit");
+    l.loadPid = -1;
+}
+
 [[noreturn]] void leave(Launcher& l, int code, const char* why) {
     say(l, "exit %d (%s)", code, why);
     if (l.log != nullptr) fclose(l.log);
@@ -423,7 +471,7 @@ void doReply(Launcher& l, control::Reason reason) {
     if (!control::knownAction(l.request.action)) {
         snprintf(what, sizeof what, "action %u run %u", static_cast<unsigned>(l.request.action), l.request.runId);
     } else if (const control::Action action = static_cast<control::Action>(l.request.action);
-               action == control::Action::Restart || control::sensorAction(action)) {
+               action == control::Action::Restart || control::sensorAction(action) || action == control::Action::CpuLoad) {
         snprintf(what, sizeof what, "%s run %u", control::actionName(action), l.request.runId);   // the run only
     } else {
         snprintf(what, sizeof what, "%s run %u classifier %u", control::actionName(action), l.request.runId, l.request.classifier);
@@ -513,6 +561,8 @@ void execute(Launcher& l, const launch::Action& a) {
             break;
         }
         case ActionKind::SensorFault: doSensorFault(l, static_cast<std::uint32_t>(a.number)); break;
+        case ActionKind::SpawnLoad: doSpawnLoad(l); break;
+        case ActionKind::StopLoad: doStopLoad(l); break;
     }
 }
 
@@ -525,7 +575,7 @@ void feed(Launcher& l, const launch::Event& first) {
     }
 }
 
-void feed(Launcher& l, launch::EventKind kind, Role role = Role::Supervisor) {
+void feed(Launcher& l, launch::EventKind kind, Role role) {
     launch::Event ev;
     ev.kind = kind;
     ev.nowMs = sinceStart(l);
@@ -594,6 +644,14 @@ void reap(Launcher& l) {
         int st = 0;
         const pid_t pid = waitpid(-1, &st, WNOHANG);
         if (pid <= 0) return;
+        if (pid == l.loadPid) {
+            const unsigned long long ran = sinceStart(l) - l.loadStartMs;
+            if (WIFSIGNALED(st)) say(l, "load ended: signal %d after %llu ms (pid %d)", WTERMSIG(st), ran, static_cast<int>(pid));
+            else say(l, "load ended: exit %d after %llu ms (pid %d)", WEXITSTATUS(st), ran, static_cast<int>(pid));
+            l.loadPid = -1;
+            feed(l, launch::EventKind::LoadGone, Role::Supervisor);
+            continue;
+        }
         for (int i = 0; i < 4; ++i) {
             const Role role = static_cast<Role>(i);
             Child& c = l.children[i];
@@ -732,7 +790,7 @@ void checkAwait(Launcher& l) {
     }
     if (!done) return;
     l.await = launch::Await::None;
-    feed(l, launch::EventKind::StepDone);
+    feed(l, launch::EventKind::StepDone, Role::Supervisor);
 }
 
 // The launcher's own row, and whether this machine can apply every row a child is started
@@ -752,6 +810,11 @@ bool applyOwnScheduling(Launcher& l) {
         if (problem.empty()) continue;
         say(l, "scheduling: %s: %s cannot be applied: %s", launch::program(role), launch::schedText(launch::schedFor(role)).c_str(),
             problem.c_str());
+        return false;
+    }
+    problem = launch::schedProblem(launch::loadSched(), cpus, lo, hi);
+    if (!problem.empty()) {
+        say(l, "scheduling: load: %s cannot be applied: %s", launch::schedText(launch::loadSched()).c_str(), problem.c_str());
         return false;
     }
     // Run mask and inherit mask: every CPU, whatever the process that started the launcher had.
@@ -1006,7 +1069,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    feed(l, launch::EventKind::Begin);
+    feed(l, launch::EventKind::Begin, Role::Supervisor);
     for (;;) {
         reap(l);
         const bool replied = pollStatus(l);
@@ -1015,7 +1078,7 @@ int main(int argc, char** argv) {
             pollEvents(l);
         }
         checkAwait(l);
-        feed(l, launch::EventKind::Tick);
+        feed(l, launch::EventKind::Tick, Role::Supervisor);
 
         // The pass's wait is the wait for a request; what is left of it after one came is
         // spent on the stop signals, so requests cannot make the loop run faster.
@@ -1034,7 +1097,7 @@ int main(int argc, char** argv) {
         const int sig = sigtimedwait(&requests, nullptr, &wait);
         if (sig == SIGTERM || sig == SIGINT) {
             say(l, "request: stop (%s)", sig == SIGTERM ? "SIGTERM" : "SIGINT");
-            feed(l, launch::EventKind::StopRequest);
+            feed(l, launch::EventKind::StopRequest, Role::Supervisor);
         }
     }
 }

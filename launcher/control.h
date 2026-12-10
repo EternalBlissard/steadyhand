@@ -2,7 +2,7 @@
 //
 // The launcher attaches kLauncherName (name_attach) and takes at most one request per pass of
 // its loop. A request names an action, the run it is meant for and, for a classifier kill or
-// freeze, the classifier's number (a sensor fault names the run only). The launcher checks it against the supervisor's newest
+// freeze, the classifier's number (a sensor fault and the CPU load name the run only). The launcher checks it against the supervisor's newest
 // status and its own record (launcher/lifecycle.cpp), replies, and only then acts. A caller
 // never names a program, a pid, a signal, a duration, a seed or an amplitude. faultctl (faultctl/main.cpp) is the
 // client.
@@ -34,6 +34,20 @@
 // launcher's own; an emg-resmgr that some other process has stopped would hold the launcher's
 // loop there. Nothing in this pipeline stops emg-resmgr.
 //
+// CPU load (`flood`). The launcher starts the fixed program cpu-load (load/main.cpp) with the
+// load's row of common/sched.h: above the classifier, on the classifier's CPU, below emg-resmgr,
+// hand-sim and the supervisor. The program takes no argument: it spins for kLoadMs by its own
+// reading of the clock and exits 0; a one-shot timer it sets at its start ends it at
+// kLoadBoundMs if the loop has not. Both bounds are the load's own: the launcher sends it no
+// signal while the pipeline runs and only collects it (`load ended: exit 0 after N ms`). One
+// load of this launcher at a time (`load active` until the launcher has collected it). The
+// run's state, a freeze, a pending respawn and a sensor fault are not rules. A stop request or
+// a fatal end of the launcher's run ends a load that still runs with SIGKILL, with the other
+// children. KNOWN LIMIT: the load is not written to the record of started children (-k). A
+// launcher that is killed leaves its load running for what is left of the load's own time, at
+// most kLoadBoundMs from the load's start; then it ends by itself. A launcher started in that
+// time does not know of it and would accept another load.
+//
 // KNOWN LIMIT until the security policy exists (task T5h): any process in the guest may open
 // this name and send a request. The launcher does not check who the caller is; it only logs
 // the caller's pid. What a caller can cause is bounded by the rules below: one restart of a
@@ -41,7 +55,8 @@
 // one freeze of the current classifier at a time, each of the launcher's fixed length (so a
 // caller that asks again and again can keep the classifier stopped most of the time), and one
 // sensor fault at a time of the fixed length below (asked again and again: altered samples
-// for 2000 ms of every 2500 ms).
+// for 2000 ms of every 2500 ms), and one CPU load at a time of the fixed length below (asked
+// again and again: the classifier gets its CPU only between two loads).
 //
 // A message of another size or type, or with an action not listed here, is rejected: one log
 // line, nothing done.
@@ -72,15 +87,21 @@ inline constexpr std::uint64_t kSensorFaultCountedMs = kSensorFaultHops * kSenso
 inline constexpr std::uint32_t kSensorModeNoise = 1;     // emg::kFaultNoise
 inline constexpr std::uint32_t kSensorModeFlatline = 2;  // emg::kFaultFlatline
 
+// The CPU load (load/main.cpp): how long its loop runs, and when its own timer ends it if the
+// loop has not. Launcher-side numbers, so not in common/params.toml.
+inline constexpr std::uint64_t kLoadMs = 2000;
+inline constexpr std::uint64_t kLoadBoundMs = 2500;
+
 enum class Action : std::uint16_t {
     Restart = 1,         // runId
     KillClassifier = 2,  // runId, classifier
     FreezeClassifier = 3,  // runId, classifier
     SensorNoise = 4,     // runId
     SensorFlatline = 5,  // runId
+    CpuLoad = 6,         // runId; faultctl's word for it is `flood`
 };
 
-inline bool knownAction(std::uint16_t a) { return a >= 1 && a <= 5; }
+inline bool knownAction(std::uint16_t a) { return a >= 1 && a <= 6; }
 
 inline bool sensorAction(Action a) { return a == Action::SensorNoise || a == Action::SensorFlatline; }
 
@@ -96,6 +117,7 @@ inline const char* actionName(Action a) {
         case Action::FreezeClassifier: return "freeze-classifier";
         case Action::SensorNoise: return "noise";
         case Action::SensorFlatline: return "flatline";
+        case Action::CpuLoad: return "flood";
     }
     return "?";
 }
@@ -119,6 +141,7 @@ enum class Reason : std::uint16_t {
     UnknownAction = 8,
     AlreadyFrozen = 9,
     SensorFaultActive = 10,
+    LoadActive = 11,
 };
 
 inline const char* reasonText(Reason r) {
@@ -134,6 +157,7 @@ inline const char* reasonText(Reason r) {
         case Reason::UnknownAction: return "unknown action";
         case Reason::AlreadyFrozen: return "already frozen";
         case Reason::SensorFaultActive: return "sensor fault active";
+        case Reason::LoadActive: return "load active";
     }
     return "?";
 }

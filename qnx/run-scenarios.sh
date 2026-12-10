@@ -11,6 +11,7 @@
 # (tests/check_order.py, docs/trace.md). The captures and their printouts stay under build/.
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
+#   qnx/run-scenarios.sh starve-emg      a measurement series, see below; not a check
 #
 # Needs: `make qnx` done, guest running (qnx/run-guest.sh). Exit status is the scenario
 # runner's: 0 only if every check passed.
@@ -24,6 +25,165 @@ OUT="$ROOT/build/qnx/run/$WHICH"   # one directory per selection, so a single-sc
 SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
+# ---- `make starve-emg`: the EMG stream under classifier starvation, a measurement series ----
+#
+#   qnx/run-scenarios.sh starve-emg
+#
+# Not part of `make check`. Three arms (fixtures/scenario.cpp, starveEmg(); docs/scheduling.md):
+# a  the pipeline as it is under `faultctl flood`; b  additionally a reader at FIFO 9 on CPU 0,
+# so that emg-resmgr serves a read below the load; c  as b with the load at 9 (control).
+# Environment: RUNS (valid runs wanted per arm, default 20), ATTEMPTS (at most, per arm,
+# default 30), SWAP_LIMIT_MB (as qnx/measure.sh: a run is void above this much host swap used;
+# default 500, the standing rule; another value is the owner's to give for a day).
+# The guest is stopped and started first. The arms take turns (a, b, c, a, ...). Per run:
+# `free -m` on the host, this script for the one scenario (records in the guest's /dev/shmem,
+# the usual host checks of the records), `free -m` again. Verdict of a run:
+#   VOID      a `free -m` reading had swap used above the limit or less than 1500 MB available;
+#   REFUSED   the run could not be made, or a check of its records failed. Never repaired;
+#   VALID     everything else.
+# VOID and REFUSED runs are kept, listed, and in no figure. Output: build/measure/starve-emg/
+# (<arm>/run<N>/, report.txt, report.md); an earlier series there is moved aside first. The
+# report lists what was seen and chooses nothing. All times are QEMU guest times on a laptop.
+if [ "$WHICH" = starve-emg ]; then
+    RUNS="${RUNS:-20}"
+    ATTEMPTS="${ATTEMPTS:-30}"
+    SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-500}"
+    case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "starve-emg: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
+    SERIES="$ROOT/build/measure/starve-emg"
+    if [ -e "$SERIES" ]; then
+        mv "$SERIES" "$SERIES-$(date -u -r "$SERIES" +%Y%m%dT%H%M%SZ)" || exit 1
+    fi
+    mkdir -p "$SERIES" || exit 1
+    echo "starve-emg $RUNS valid runs per arm wanted, at most $ATTEMPTS attempts per arm; void above $SWAP_LIMIT_MB MB of host swap used; QEMU guest times on a laptop"
+    "$ROOT/qnx/run-guest.sh" stop
+    "$ROOT/qnx/check.sh" guest-up || exit 1
+    {
+        echo "# steadyhand measurement series: EMG stream under classifier starvation"
+        echo "# date:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "# revision:  $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet || echo ' (uncommitted changes)')"
+        echo "# guest:     $("$ROOT/qnx/run-guest.sh" ssh uname -a)"
+        echo "# qemu:      $(qemu-system-x86_64 --version | head -1), $([ -w /dev/kvm ] && echo KVM || echo TCG), 2 vCPU, 1G"
+        echo "# host:      $(uname -sr)"
+        echo "# void rule: host swap used above $SWAP_LIMIT_MB MB or less than 1500 MB available, at either reading"
+        echo "# All times are QEMU guest times on a laptop, not hardware measurements."
+    } > "$SERIES/series.txt"
+    memory_ok() {  # <host.txt>: every Swap: line at or below the limit, every Mem: line with 1500 MB available
+        awk -v limit="$SWAP_LIMIT_MB" '$2 == "Swap:" && $4 > limit { bad = 1 } $2 == "Mem:" && $8 < 1500 { bad = 1 } END { exit bad }' "$1"
+    }
+    valid_a=0; valid_b=0; valid_c=0; tried_a=0; tried_b=0; tried_c=0
+    while :; do
+        progressed=0
+        for arm in a b c; do
+            eval "valid=\$valid_$arm; tried=\$tried_$arm"
+            { [ "$valid" -ge "$RUNS" ] || [ "$tried" -ge "$ATTEMPTS" ]; } && continue
+            progressed=1
+            tried=$((tried + 1))
+            RUN="$SERIES/$arm/run$tried"
+            mkdir -p "$SERIES/$arm"
+            before="$(free -m | sed -n 's/^\(Mem:\|Swap:\)/before \1/p')"
+            "$0" "starve-emg-$arm" > "$SERIES/$arm/run$tried.log" 2>&1
+            run_rc=$?
+            mv "$ROOT/build/qnx/run/starve-emg-$arm" "$RUN" || exit 1
+            mv "$SERIES/$arm/run$tried.log" "$RUN/run.log"
+            {
+                echo "run $tried"
+                echo "arm $arm"
+                echo "swap_limit_mb $SWAP_LIMIT_MB"
+                echo "$before"
+                free -m | sed -n 's/^\(Mem:\|Swap:\)/after \1/p'
+                echo "checks_exit $run_rc"
+            } > "$RUN/host.txt"
+            if ! memory_ok "$RUN/host.txt"; then verdict=VOID
+            elif [ "$run_rc" -ne 0 ] || ! grep -q "^starve-emg result arm=. made=1 " "$RUN/transcript.txt"; then verdict=REFUSED
+            else verdict=VALID; valid=$((valid + 1)); fi
+            echo "verdict $verdict" >> "$RUN/host.txt"
+            echo "starve-emg arm $arm run $tried: $verdict"
+            eval "valid_$arm=$valid; tried_$arm=$tried"
+        done
+        [ "$progressed" -eq 1 ] || break
+    done
+    python3 - "$SERIES" "$RUNS" > "$SERIES/report.txt" <<'PY'
+import re, sys
+from pathlib import Path
+series, wanted = Path(sys.argv[1]), int(sys.argv[2])
+NAMES = {"a": "A, pipeline as it is, load at 15", "b": "B, reader at 9 on CPU 0, load at 15", "c": "C, reader at 9 on CPU 0, load at 9 (control)"}
+out, md, complete = [], [], True
+head = (series / "series.txt").read_text().rstrip()
+out.append(head); md.append("```\n" + head + "\n```\n")
+rows = []
+for arm in "abc":
+    runs = sorted((series / arm).glob("run*"), key=lambda p: int(p.name[3:])) if (series / arm).is_dir() else []
+    valid, listed = [], []
+    for run in runs:
+        host = (run / "host.txt").read_text()
+        verdict = re.search(r"^verdict (\w+)", host, re.M).group(1)
+        memory = "; ".join(line.strip() for line in host.splitlines() if line.startswith(("before", "after")))
+        listed.append(f"  {arm}/{run.name}: {verdict}  {memory}")
+        if verdict != "VALID":
+            continue
+        line = [l for l in (run / "transcript.txt").read_text().splitlines() if l.startswith("starve-emg result ")][-1]
+        fields = dict(f.split("=", 1) for f in line.split()[2:])
+        hops = [l for l in (run / "transcript.txt").read_text().splitlines() if l.strip().startswith("hops OK")]
+        fields["hops_check"] = "ok" if hops else "none"
+        valid.append(fields)
+    if len(valid) < wanted:
+        complete = False
+    def most(key):
+        values = [int(v[key]) for v in valid if int(v[key]) >= 0]
+        return max(values) if values else "-"
+    def total(key):
+        values = [int(v[key]) for v in valid if int(v[key]) >= 0]
+        return sum(values) if values else "-"
+    def count(test):
+        return sum(1 for v in valid if test(v))
+    seen = {}
+    for v in valid:
+        for item in v["seen"].split(","):
+            if ":" in item:
+                key, n = item.rsplit(":", 1)
+                seen[key] = seen.get(key, 0) + int(n)
+    longest = most("ready_longest_us")
+    at = sorted({v["ready_priority"] for v in valid if int(v["ready_longest_us"]) == longest and longest != "-" and int(v["ready_longest_us"]) > 0})
+    row = [
+        NAMES[arm], f"{len(valid)} of {len(runs)}",
+        ", ".join(f"{k} {n}" for k, n in sorted(seen.items(), key=lambda kv: -kv[1])) or "-",
+        f"{count(lambda v: int(v['ready_samples']) > 0)}",
+        f"{longest}" + (f" at priority {'/'.join(at)}" if at else ""),
+        f"{most('gap_max_in_load_us')}", f"{most('gap_max_outside_us')}",
+        f"{total('reader_lost')} (most in one run {most('reader_lost')})",
+        ("-" if arm == "a" else f"{count(lambda v: v['head_ok'] == '1' and v['hops_check'] == 'ok')} of {len(valid)}"),
+        f"{count(lambda v: int(v['fallback_us']) >= 0)} of {len(valid)}",
+        f"{count(lambda v: int(v['clf_overrun_lines']) > 0)} of {len(valid)}",
+        f"{most('force_age_max_in_load_us')}", f"{count(lambda v: v['run_failed'] == '1')}",
+    ]
+    rows.append(row)
+    out.append(f"\narm {NAMES[arm]}: {len(valid)} valid run(s) of {len(runs)} made, {wanted} wanted")
+    out.extend(listed)
+header = ["arm", "valid runs of runs made", "emg-resmgr thread 1 during the load: state@priority and samples (5 ms apart, all valid runs)",
+          "runs with a READY sample", "longest READY row, us", "largest gap of completedNs, load, us", "the same outside the load, us",
+          "hops lost to the reader", "hop numbers contiguous after the load and file positions right", "runs with fallback during the load",
+          "runs with a classifier overrun line", "largest force age during the load, us", "runs Failed"]
+out.append("\nPer arm, over its valid runs. QEMU guest times on a laptop.")
+for row in rows:
+    out.append("")
+    out.extend(f"  {h}: {c}" for h, c in zip(header, row))
+md.append("**Per arm, over its valid runs. QEMU guest times on a laptop**\n")
+md.append("| " + " | ".join(header) + " |")
+md.append("|" + "---|" * len(header))
+md.extend("| " + " | ".join(row) + " |" for row in rows)
+if not complete:
+    out.append(f"\nINCOMPLETE SERIES: an arm has fewer than {wanted} valid runs.")
+    md.append(f"\n**INCOMPLETE SERIES: an arm has fewer than {wanted} valid runs.**")
+print("\n".join(out))
+(series / "report.md").write_text("\n".join(md) + "\n")
+sys.exit(0 if complete else 1)
+PY
+    report=$?
+    tail -n 48 "$SERIES/report.txt" | sed 's/^/starve-emg /'
+    echo "starve-emg report: $SERIES/report.txt and $SERIES/report.md"
+    exit "$report"
+fi
+
 mkdir -p "$OUT"
 # Deleted: the previous run's outputs for this selection, so no stale file is checked.
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
@@ -34,7 +194,7 @@ rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pid
 # 100 ms and more at times, which made a sender late and failed runs. Deleted in the guest: the
 # binaries' directory and the plain files of /dev/shmem (the previous run's logs).
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR; rm -f /dev/shmem/* 2>/dev/null; true" || exit 2
-"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,faultctl,scenario} \
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,faultctl,scenario,cpu-load} \
     "$ROOT"/data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {
@@ -112,6 +272,8 @@ if compgen -G "$OUT/*.hops" >/dev/null; then
             emg-fault.*) flags=(--emg "$OUT/synthetic.emg" --joins "$OUT/synthetic.joins") ;;
             # The reader that sends the rewind in clf-replay reads the curated replay, not the synthetic file.
             clf-replay.*) flags=(--emg "$ROOT/data/sample/replay_p18.emg" --joins "$ROOT/data/sample/replay_p18.joins" --hops 2) ;;
+            # The reader of the starvation measurement reads the curated replay under the launcher.
+            starve-emg-*) flags=(--emg "$ROOT/data/sample/replay_p18.emg" --joins "$ROOT/data/sample/replay_p18.joins") ;;
         esac
         result="$(python3 "$ROOT/tests/check_emg_hops.py" "${flags[@]}" "$f" 2>&1)" || rc=1
         printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
@@ -127,6 +289,8 @@ if compgen -G "$OUT/*.windows" >/dev/null; then
         case "$(basename "$f")" in
             clf-replay.*) flags+=(--min-segments 5) ;;
             clf-overrun.*) flags+=(--min-overruns 1) ;;
+            # The starved classifier lost hops: its record must say so.
+            launch-starve.*) flags+=(--min-overruns 1) ;;
             clf-flatline.*) flags+=(--flat-range 5120:7680 --flat-range 7680:10240) ;;
             # The flat samples are the hops of the flatline fault, as the launcher logged them
             # from emg-resmgr's reply. Hop k is samples [b(k-1), b(k)), and the stream has not
@@ -153,9 +317,11 @@ fi
 
 # Tick timing from the supervisor's own stamps: under the event-request flood no two ticks may
 # be further apart than twice tickMs. kill-empty has no flood and no limit; it is the comparison.
+# launch-starve (the CPU load on the classifier's CPU): no limit here; the scenario itself
+# requires the tick count of the load's 2000 ms.
 TICK_MS="$(grep -A1 '^name = "tickMs"' "$ROOT/common/params.toml" | sed -n 's/^value = //p')"
 echo "tick spacing (guest times):" | tee -a "$OUT/transcript.txt"
-for pair in "events-flood --max-ms $((2 * TICK_MS))" "kill-empty"; do
+for pair in "events-flood --max-ms $((2 * TICK_MS))" "kill-empty" "launch-starve"; do
     set -- $pair
     name="$1"; shift
     [ -f "$OUT/$name.trace" ] || continue

@@ -5,11 +5,13 @@
 //   faultctl freeze-classifier <runId> <classifier>
 //   faultctl noise <runId>
 //   faultctl flatline <runId>
+//   faultctl flood <runId>
 //
 // It sends one request to the launcher's name and prints the launcher's answer: "accepted", or
 // "rejected: <reason>". The launcher decides; this program holds no authority of its own and
 // names no program, pid, signal, duration, seed or amplitude: how long a freeze or a sensor fault lasts and what the
-// noise is are the launcher's and emg-resmgr's. The action comes from the fixed table below, and a number
+// noise is are the launcher's and emg-resmgr's; `flood` asks for the launcher's CPU load on
+// the classifier's CPU, whose length, priority and CPU are fixed (launcher/control.h). The action comes from the fixed table below, and a number
 // is at most 10 decimal digits and fits 32 bits. Anything else: usage, exit 2.
 //
 // Exit status: 0 accepted, 1 rejected, 2 usage, 3 no launcher or no answer within 1 s.
@@ -41,6 +43,7 @@ const Entry kActions[] = {
     {"freeze-classifier", control::Action::FreezeClassifier, 2},
     {"noise", control::Action::SensorNoise, 1},
     {"flatline", control::Action::SensorFlatline, 1},
+    {"flood", control::Action::CpuLoad, 1},
 };
 
 int usage() {
@@ -48,7 +51,8 @@ int usage() {
                     "       faultctl kill-classifier <runId> <classifier>\n"
                     "       faultctl freeze-classifier <runId> <classifier>\n"
                     "       faultctl noise <runId>\n"
-                    "       faultctl flatline <runId>\n");
+                    "       faultctl flatline <runId>\n"
+                    "       faultctl flood <runId>\n");
     return 2;
 }
 

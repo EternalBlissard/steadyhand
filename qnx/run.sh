@@ -93,7 +93,7 @@ copied=no
 for _ in $(seq 1 $COPY_TRIES); do
     if said="$(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl} data/sample/replay_p18.{emg,joins} \
+        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl,cpu-load} data/sample/replay_p18.{emg,joins} \
         "root@127.0.0.1:$GUEST_DIR/" 2>&1)"; then
         copied=yes
         break

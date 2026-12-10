@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure starve-emg
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -153,7 +153,7 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
            build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/faultctl \
-           build/qnx/scenario build/qnx/clock_probe
+           build/qnx/scenario build/qnx/clock_probe build/qnx/cpu-load
 QNX_DEPS = common/messages.h common/params.h common/sched.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
@@ -182,6 +182,10 @@ build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.
 build/qnx/faultctl: faultctl/main.cpp launcher/control.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp
+
+build/qnx/cpu-load: load/main.cpp launcher/control.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ load/main.cpp
 
 build/qnx/emg_reader: common/emg_stream.h emg-resmgr/replay.h
 
@@ -227,6 +231,12 @@ run: qnx                                    ## pipeline in the guest, bridge her
 # Not part of `make check`. Chooses no limit. This machine only.
 measure: qnx                                ## baseline timing series in the guest; report in build/measure/baseline/
 	@qnx/measure.sh baseline
+
+# The EMG stream under classifier starvation (qnx/run-scenarios.sh starve-emg, docs/scheduling.md):
+# restarts the guest, three arms of 20 valid runs, report written anew under
+# build/measure/starve-emg/. Not part of `make check`. Chooses nothing. This machine only.
+starve-emg: qnx                             ## starvation series in the guest; report in build/measure/starve-emg/
+	@qnx/run-scenarios.sh starve-emg
 
 # A recording of a run (host/sessions/, written by `make run`) on the page. Needs no QNX.
 replay:                                     ## make replay REC=<file>: a recorded run as TELEMETRY REPLAY

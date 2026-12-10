@@ -1,5 +1,5 @@
 // Host tests for the launcher's policy (launcher/lifecycle.cpp): start order, start
-// timeouts, which child is started again and when, restart, kill, freeze, sensor fault and stop requests, the
+// timeouts, which child is started again and when, restart, kill, freeze, sensor fault, CPU load and stop requests, the
 // argument lists of an audit run and a demo run; and the record of started children with the
 // verdict on each of its lines (parseRecord, orphanVerdict).
 //
@@ -60,6 +60,8 @@ std::string show(const std::vector<Action>& actions) {
             case ActionKind::Freeze: one = std::string("freeze ") + program(a.role); break;
             case ActionKind::Thaw: one = std::string("thaw ") + program(a.role); break;
             case ActionKind::SensorFault: one = "sensor fault " + std::to_string(a.number); break;
+            case ActionKind::SpawnLoad: one = "spawn load"; break;
+            case ActionKind::StopLoad: one = "stop load"; break;
         }
         s += (s.empty() ? "" : "; ") + one;
     }
@@ -454,13 +456,93 @@ void sensorRequests() {
         react(lc, c, at(EventKind::StopRequest, 1500));
         expect(react(lc, c, sensorOf(flat, 1, 1600, running(1))) == "rejected: start not complete", "after stop: flatline answered, rejected");
     }
-    expect(ctl::knownAction(4) && ctl::knownAction(5) && !ctl::knownAction(6) &&
+    expect(ctl::knownAction(4) && ctl::knownAction(5) &&
                std::string(ctl::actionName(noise)) == "noise" && std::string(ctl::actionName(flat)) == "flatline" &&
                static_cast<int>(ctl::Reason::SensorFaultActive) == 10 &&
                std::string(ctl::reasonText(ctl::Reason::SensorFaultActive)) == "sensor fault active" &&
                ctl::sensorMode(noise) == 1 && ctl::sensorMode(flat) == 2 && ctl::sensorMode(ctl::Action::Restart) == 0 &&
                sizeof(ctl::Request) == 12 && sizeof(ctl::Reply) == 4,
-           "control.h: actions 4 noise and 5 flatline, 6 unknown, reason 10 is sensor fault active; request 12 bytes, reply 4");
+           "control.h: actions 4 noise and 5 flatline, reason 10 is sensor fault active; request 12 bytes, reply 4");
+}
+
+// The CPU load (`flood`): one at a time, started only for a request that names the current
+// run, never signalled outside a stop.
+void loadRequests() {
+    namespace ctl = steadyhand::control;
+    const ctl::Action flood = ctl::Action::CpuLoad;
+    const Config c = audit();
+    {
+        Lifecycle idle;
+        expect(react(idle, c, sensorOf(flood, 1, 10, running(1))) == "rejected: start not complete", "flood before the start is complete");
+        Lifecycle lc = up(c);
+        expect(react(lc, c, sensorOf(flood, 1, 1000, StatusView{})) == "rejected: no fresh status", "flood: no status, rejected");
+        expect(react(lc, c, sensorOf(flood, 1, 1000, running(1, 501))) == "rejected: no fresh status", "flood: status 501 ms old");
+        expect(react(lc, c, sensorOf(flood, 2, 1000, running(1))) == "rejected: not the current run", "flood: another run id");
+        expect(!lc.loadAlive, "a rejected flood changes nothing");
+        expect(react(lc, c, sensorOf(flood, 1, 1000, running(1, 500))) == "accepted; spawn load", "flood in run 1: reply first, then the one spawn");
+        expect(lc.loadAlive, "the load counts as alive from the request");
+        expect(react(lc, c, sensorOf(flood, 1, 1010, running(1))) == "rejected: load active", "a second flood at once: load active");
+        expect(react(lc, c, sensorOf(flood, 1, 9000, running(1))) == "rejected: load active",
+               "and still 8 s later: time does not end it for the launcher, only collecting it does");
+        expect(react(lc, c, sensorOf(flood, 2, 1500, running(1))) == "rejected: not the current run", "the run rule comes before the load rule");
+        expect(react(lc, c, at(EventKind::Tick, 2000)).empty() && react(lc, c, at(EventKind::Tick, 3500)).empty() &&
+                   react(lc, c, at(EventKind::Tick, 9000)).empty(),
+               "the launcher does nothing to end a load: no action on any tick");
+        expect(react(lc, c, at(EventKind::LoadGone, 3010)).empty() && !lc.loadAlive, "the load was collected: nothing to do, none alive");
+        expect(react(lc, c, sensorOf(flood, 1, 3020, running(1))) == "accepted; spawn load", "then the next flood is accepted");
+        react(lc, c, at(EventKind::LoadGone, 3030));
+        expect(!lc.loadAlive && react(lc, c, sensorOf(flood, 1, 3040, running(1))) == "accepted; spawn load",
+               "a load that could not be started (LoadGone at once) does not block the next");
+        react(lc, c, at(EventKind::LoadGone, 5100));
+        // The run's state is not a rule.
+        expect(react(lc, c, sensorOf(flood, 1, 6000, failed(1))) == "accepted; spawn load", "flood in a Failed run");
+        expect(lc.classifiers == 1 && !lc.respawnPending && !lc.frozen && !lc.restartSent && lc.sensorFaultUntilMs == 0,
+               "a load touches no classifier, sends no restart and is no sensor fault");
+    }
+    {   // A freeze, a sensor fault and a pending respawn are not rules, and the load is none for them.
+        Lifecycle lc = up(c);
+        react(lc, c, freezeOf(1, 1, 1000, running(1)));
+        react(lc, c, sensorOf(ctl::Action::SensorNoise, 1, 1050, running(1)));
+        expect(react(lc, c, sensorOf(flood, 1, 1100, running(1))) == "accepted; spawn load", "flood during a freeze and a sensor fault");
+        expect(lc.frozen && react(lc, c, at(EventKind::Tick, 2000)) == "thaw classifier", "the freeze goes on and ends as always");
+        expect(react(lc, c, killOf(1, 1, 2100, running(1))) == "accepted; kill classifier" &&
+                   react(lc, c, freezeOf(1, 1, 2100, running(1))) == "accepted; freeze classifier",
+               "kill and freeze are accepted while a load is alive");
+        react(lc, c, at(EventKind::ChildExited, 2110, Role::Classifier));
+        expect(react(lc, c, at(EventKind::Tick, 2410)) == "spawn classifier 2; authorize classifier", "the respawn happens while a load is alive");
+        react(lc, c, at(EventKind::LoadGone, 3100));
+        react(lc, c, at(EventKind::ChildExited, 3200, Role::Classifier));
+        Event withNumber = sensorOf(flood, 1, 3210, running(1));
+        withNumber.classifier = 77;
+        expect(lc.respawnPending && react(lc, c, withNumber) == "accepted; spawn load",
+               "flood during a pending respawn; a classifier number in the request is ignored");
+    }
+    {   // A stop ends a load that still runs, first; one that was collected is not named.
+        Lifecycle lc = up(c);
+        react(lc, c, sensorOf(flood, 1, 1000, running(1)));
+        expect(react(lc, c, at(EventKind::StopRequest, 1500)) == std::string("stop load; ") + kCleanStop, "stop during a load: the load first");
+        expect(!lc.loadAlive && react(lc, c, sensorOf(flood, 1, 1600, running(1))) == "rejected: start not complete",
+               "after stop: flood answered, rejected");
+        expect(react(lc, c, at(EventKind::LoadGone, 1700)).empty(), "after stop: a late LoadGone does nothing");
+        Lifecycle done = up(c);
+        react(done, c, sensorOf(flood, 1, 1000, running(1)));
+        react(done, c, at(EventKind::LoadGone, 3010));
+        expect(react(done, c, at(EventKind::StopRequest, 4000)) == kCleanStop, "stop after the load ended: no stop load");
+        Lifecycle fatal = up(c);
+        react(fatal, c, sensorOf(flood, 1, 1000, running(1)));
+        expect(react(fatal, c, at(EventKind::ChildExited, 1200, Role::Supervisor)) == std::string("stop load; ") + kStopAllExit1,
+               "the supervisor ends during a load: the load is stopped with the others");
+    }
+    expect(ctl::knownAction(6) && !ctl::knownAction(7) && !ctl::knownAction(0) && std::string(ctl::actionName(flood)) == "flood" &&
+               static_cast<int>(flood) == 6 && static_cast<int>(ctl::Reason::LoadActive) == 11 &&
+               std::string(ctl::reasonText(ctl::Reason::LoadActive)) == "load active" && !ctl::sensorAction(flood) &&
+               ctl::sensorMode(flood) == 0 && ctl::kLoadMs == 2000 && ctl::kLoadBoundMs == 2500 && ctl::kLoadBoundMs > ctl::kLoadMs,
+           "control.h: action 6 is flood, 7 unknown, reason 11 is load active; the load is 2000 ms with its own bound at 2500 ms");
+    expect(std::string(kLoadProgram) == "cpu-load" && loadSched().priority == 15 && loadSched().cpu == 1 &&
+               loadSched().priority > schedFor(Role::Classifier).priority && loadSched().cpu == schedFor(Role::Classifier).cpu &&
+               loadSched().priority < schedFor(Role::HandSim).priority && loadSched().priority < schedFor(Role::Resmgr).priority &&
+               schedProblem(loadSched(), 2, 1, 255).empty() && !schedProblem(loadSched(), 1, 1, 255).empty(),
+           "the load: program cpu-load, FIFO 15 on CPU 1: above the classifier on its CPU, below hand-sim, emg-resmgr and the supervisor");
 }
 
 void stopRequests() {
@@ -695,6 +777,7 @@ int main() {
     killRequests();
     freezeRequests();
     sensorRequests();
+    loadRequests();
     stopRequests();
     argumentLists();
     orphanRecords();

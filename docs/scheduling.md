@@ -2,12 +2,12 @@
 
 Every process and thread of the pipeline that the launcher starts has an explicit scheduling
 policy, priority and CPU. The numbers live in one place, `common/sched.h`. This page gives the
-table, the reason for each row, how the values are set, and what the kernel reported when they
-were read back.
+table, the reason for each row, how the values are set, what the kernel reported when they
+were read back, and the classifier starvation experiment that uses the load's row.
 
 Everything here is a setting for the QEMU guest this project runs in: QNX 8.0 x86_64 with 2
 virtual CPUs on a shared laptop (`docs/qemu-timing.md`). It is not a design for hardware, and
-nothing on this page is a timing measurement.
+every time on this page is a QEMU guest time on a laptop, never a hardware figure.
 
 ## The table
 
@@ -18,7 +18,7 @@ All rows are `SCHED_FIFO`.
 | supervisor | 40 | 0 | Highest: above everything it supervises. |
 | emg-resmgr, every thread | 30 | 1 | The replay keeps its cadence while the classifier is starved. |
 | hand-sim, thread 1 (physics and force exchange) | 20 | 0 | Required force-feedback work; above the load. |
-| starvation load (reserved, not built) | 15 | 1 | Above the classifier, below everything else of the data path, on the classifier's CPU. |
+| starvation load (`cpu-load`, on request only) | 15 | 1 | Above the classifier, below everything else of the data path, on the classifier's CPU. |
 | classifier | 10 | 1 | Untrusted; lowest of the data path. |
 | launcher, both threads | 8 | not pinned | Low. Either CPU, so a load on CPU 1 cannot hold it. |
 | hand-sim, thread 2 (telemetry) | 5 | 0 | Lowest: output only. |
@@ -28,12 +28,15 @@ The order is the one the plan's process table fixes: supervisor highest, emg-res
 hand-sim's physics thread medium, classifier low-medium, launcher low, hand-sim's telemetry
 thread and `faultctl` lowest. The numbers and CPUs are choices made for this guest.
 
-Two rows are reserved and nothing applies them yet:
+The load's row is applied only when a load is asked for:
 
-- **Load, 15 on CPU 1.** The slot for the bounded load of the classifier-starvation experiment.
-  It has to compete with the classifier (same CPU, higher priority) and must not compete with
-  the supervisor or the force exchange (CPU 0, higher priority) or hold the launcher (not
-  pinned).
+- **Load, 15 on CPU 1.** The bounded load of the classifier starvation experiment (below,
+  "Starvation experiment"). It has to compete with the classifier (same CPU, higher priority)
+  and must not compete with the supervisor or the force exchange (CPU 0, higher priority) or
+  hold the launcher (not pinned).
+
+One row is reserved and nothing applies it yet:
+
 - **`faultctl`, 5.** `faultctl` runs today at whatever its caller runs at (10, round-robin, from
   a shell in the guest).
 
@@ -99,9 +102,8 @@ the next message or pulse. Two rows of the table are affected:
 - **emg-resmgr** serves the classifier's reads at the classifier's 10 and the launcher's fault
   request at the launcher's 8. Its timer pulse arrives at 30, so the replay's own step runs at
   30. That is why the read-back shows 30 in most reads and 10 in the rest. The table's 30 is
-  the priority of the cadence, not of the work done for a client. Whether a queued pulse at 30
-  lifts the thread while it serves a starved client's read has not been examined; it matters
-  for the starvation experiment. The baseline timing figures (`docs/qemu-timing.md`, "Baseline,
+  the priority of the cadence, not of the work done for a client. What that does to the stream
+  when a read is served below a load was measured: "Starvation experiment" below. The baseline timing figures (`docs/qemu-timing.md`, "Baseline,
   unloaded pipeline") were measured with this as it is.
 - **launcher.** A control request is received and answered at the client's priority (10 from a
   shell today). Left alone, the loop stayed at 10 afterwards (seen in the first version of the
@@ -110,12 +112,172 @@ the next message or pulse. Two rows of the table are affected:
 
 The supervisor is not affected (fixed-priority channel); hand-sim and the classifier only send.
 
+## Starvation experiment
+
+The question: when something above the classifier takes the classifier's CPU, does the
+supervisor fall back in time while force stays fresh, does the same classifier resume when the
+load is over, and does a starved classifier also starve the EMG stream?
+
+### The load
+
+`cpu-load` (`load/main.cpp`) is one thread that spins for 2000 ms and exits 0. It takes no
+argument and sets no priority or CPU itself; it prints what the kernel reports for it. It has
+two bounds, both its own:
+
+1. the loop reads the clock on every pass and ends after 2000 ms;
+2. a one-shot timer set before the loop ends the process at 2500 ms (`SIGALRM`, default action).
+
+Neither needs the launcher, a client or any other process to run. `faultctl flood <runId>`
+asks the launcher for it (control action 6). The launcher starts it with the load's row as
+spawn attributes, as it starts a child, and from then on only collects it
+(`load ended: exit 0 after N ms`); it sends the load no signal while the pipeline runs. One
+load at a time (`rejected: load active`). The request names the current run and nothing else:
+no duration, priority, CPU or count. A stop request ends a load that still runs, with the
+other children. The load is not in the launcher's record of started children (`-k`): a killed
+launcher's load ends by itself, at the latest 2500 ms after its start.
+
+### What `make check` shows (scenarios `load-alone`, `launch-starve`)
+
+`load-alone`: `cpu-load` at 15 on CPU 1 with no pipeline and nothing sent to it exits 0 after
+2000 ms; started again with its clock check switched off by a test-only environment variable,
+its timer ends it at 2500 ms (signal 14).
+
+`launch-starve`, on the real pipeline under the launcher:
+
+1. **Control first.** The scenario starts the same program for the same 2000 ms on the same CPU
+   at priority 9, one below the classifier. Required: no change of mode or run, the classifier
+   goes on sending windows, no overrun line in its record.
+2. **Load at 15** through `faultctl flood`. Required: the kernel reports FIFO 15 on CPU 1 for
+   it; the supervisor leaves ACTIVE by the command deadline (80 ms, with 150 ms of slack);
+   run 1 stays Running; no command arrives between the fallback and the load's end; a second
+   `flood` is answered `load active`.
+3. **The end.** The load ends by itself (2000 ms within 100 ms by its own clock and by the
+   launcher's stamps); the launcher's log has no stop line for it. Then RECOVERING, then
+   ACTIVE, with the same classifier process: no end, no respawn, one authorization.
+4. **Force and ticks.** From the supervisor's own records: 200 ticks (within 3) in the load's
+   2000 ms, force samples keep arriving, none as old as `forceMaxAgeMs`, the run never Failed.
+
+The replay has a join every 5 s, at which the supervisor leaves ACTIVE for about 0.3 s on the
+unloaded pipeline too (one window is dropped). The control is placed before the first join and
+the load after the recovery from it, so neither contains one.
+
+As seen on 2026-12-10 in the QEMU guest, one run of `launch-starve` (QEMU guest times):
+
+| What | Value |
+|---|---|
+| Control load at 9 | 40 windows sent in its 2000 ms, 200 ticks, mode ACTIVE after every input |
+| Load at 15: start to fallback | 48 ms (step log); the launcher's status showed it 54 ms after its spawn line |
+| Commands between fallback and the load's end | 0 |
+| Ticks in the load's 2000 ms | 200 |
+| Load length | 2000 ms by its own clock; collected by the launcher 2012 ms after the spawn |
+| Load's end to ACTIVE | 409 ms (recorded, not required) |
+| Classifier | same process; one overrun line in its record after the load |
+
+In the 40 runs of the series below that had the load at 15, the fallback came 53 to 80 ms
+after the load's start and ACTIVE 421 to 440 ms after its end.
+
+### Does a starved classifier starve the EMG stream? (`make starve-emg`)
+
+emg-resmgr has one thread and an ordinary channel. Its 10 ms timer pulse arrives at 30; a read
+is received at the reader's priority (above). A reader below the load therefore has its read
+served below the load, on the load's CPU. The series measures what that does. It is outside
+`make check`: `make starve-emg` (`qnx/run-scenarios.sh starve-emg`) restarts the guest and
+makes 20 valid runs of each of three arms, taking turns, with `free -m` on the host before and
+after every run and the void rule of the baseline series (`docs/qemu-timing.md`).
+
+In every arm a watcher thread of the scenario program at FIFO 35 on CPU 0 reads the state and
+priority of emg-resmgr's thread from `/proc/<pid>/as` every 5 ms during the load. It asks the
+process manager; emg-resmgr gets no message from it. A reader above the load is not used as an
+observer: its request would lift emg-resmgr to its own priority and hide the effect.
+
+- **A, the pipeline as it is.** `faultctl flood`. The classifier is the only reader.
+- **B, a read served below the load.** As A, and `emg_reader` at FIFO 9 on CPU 0 reads all the
+  time. It is never starved itself (CPU 0), so each of its reads reaches emg-resmgr during the
+  load and is served on CPU 1 at 9, below the load at 15.
+- **C, control.** As B, with the load at 9, started by the scenario.
+
+Series of 2026-12-10, started 11:16 UTC, code at `31cca30` plus this task's changes, guest
+started fresh. 20 valid runs of 20 made in each arm; none VOID, none REFUSED; no run Failed.
+Swap limit of the void rule 1000 MB (the project owner's limit for that day; standing limit
+500 MB): host swap in use was 801 MB at every reading, available memory 2.9 to 3.0 GB. By the
+standing limit every run would be VOID. All figures are QEMU guest times on a laptop.
+
+| | A | B | C (control) |
+|---|---|---|---|
+| Load | 15, by the launcher | 15, by the launcher | 9, by the scenario |
+| Reader at 9 on CPU 0 | no | yes | yes |
+| Samples of emg-resmgr's thread during the load, all runs | 8000 | 8001 | 8000 |
+| of these: waiting for a message (RECEIVE), at 30 | 7939 | 6642 | 6598 |
+| waiting for a message, at 10 or 9 (the last client's priority) | 0 | 0 | 1304 |
+| ready, not running, at 9 | 0 | 1312 | 56 |
+| ready, not running, at 30 or 10 | 29 | 3 | 15 |
+| running | 32 | 44 | 27 |
+| Runs with a ready-not-running sample | 1 | 20 | 15 |
+| Longest unbroken row of ready samples | 5 ms at 30 | 15 ms at 9 | 10 ms at 9 |
+| Largest time between two hop completions (`completedNs`) during the load; nominal 50 ms | no reader | 50.8 ms | 50.4 ms |
+| The same outside the load, same runs | no reader | 50.8 ms | 50.5 ms |
+| Hops lost to the reader | no reader | 0 | 0 |
+| Hop numbers contiguous after the load, file positions as the file gives them | no reader | 20 of 20 | 20 of 20 |
+| Runs in which the supervisor fell back during the load | 20 | 20 | 0 |
+| Runs with an overrun line in the classifier's record | 20 | 20 | 0 |
+
+A row of ready samples is counted from its first sample to the first sample after it, so it
+overstates the time by up to one 5 ms step.
+
+**Finding.** In 20 valid runs of each arm the EMG stream did not stall under a starved read:
+with every read of a reader served at 9 below the load at 15 (arm B), emg-resmgr's thread was
+ready and not running at 9 in 16 % of the samples, for at most 15 ms at a time by the 5 ms
+samples, and hop completions stayed 50 ms apart (largest 50.8 ms, the same as outside the load)
+with no hop lost.
+
+What else the figures say, and what they do not:
+
+- In arm B the thread was never seen ready at 9 for longer than about one period of its own
+  10 ms timer pulse, and after such a row it was seen at 30 again. That fits a queued pulse at
+  30 lifting the thread, which this page had left open before. It is not proof of the
+  mechanism: no kernel trace was taken (T5id), and the thread was never sampled while running
+  at 9.
+- What a read below the load costs is delay of that read's handling, up to about one timer
+  period, not the cadence: the head moves by the clock at the pulse, and a waiting read is
+  answered from the pulse.
+- Arm A says little about the question. The starved classifier is not waiting in emg-resmgr:
+  its read was answered and it cannot run. emg-resmgr holds no read of its during the load.
+  After the load the classifier's record shows the hops it lost: its last window before the
+  load ended at hop 16 and the overrun line names hop 48, in all 20 runs; it then opens the
+  stream again and sends windows.
+- Arm C is not a clean "nothing happens" control for the reader: a read at 9 arrives behind a
+  load at 9, and among equal FIFO priorities the one that runs keeps the CPU. emg-resmgr was
+  seen ready at 9 there too (56 samples), ended by the classifier's read at 10 or the pulse.
+  The stream figures of C and B do not differ.
+- The classifier itself: in A and B it missed its commands for the whole load in every run;
+  in C in none.
+
+No fix is proposed here. The options for emg-resmgr are the ones named before: leave it as it
+is, or give it a fixed-priority channel as a task of its own. The project owner decides.
+
+### Limits of the experiment
+
+- QEMU guest, 2 virtual CPUs under nested KVM on a shared laptop; no hardware claim and no
+  worst case. "Not seen in 20 runs of 2 s of load" is all the stream figures say.
+- One load length (2000 ms), one load priority, one CPU, one reader priority. A load on CPU 0,
+  a longer load, several loads and a load above emg-resmgr were not run.
+- The thread's state is sampled every 5 ms by a thread at 35 on CPU 0, which itself takes a
+  little time from hand-sim (20). Anything shorter than a sample step can be missed.
+- Host swap in use was above the standing 500 MB limit throughout (801 MB). What that does to
+  the figures was not examined.
+- Any process in the guest can ask for the load until the security policy exists (T5h): asked
+  again and again, the classifier gets its CPU only between two loads. The supervisor's
+  fallback is what covers that.
+- The distributions of every timing quantity under this load, the events flood and the kernel
+  trace under load are T5id. No limit is chosen from this page (T5ie).
+
 ## Limits
 
 - QEMU guest, 2 virtual CPUs, on a shared laptop. No hardware claim. Which host CPU a virtual
   CPU runs on is the host's choice.
-- The values were read in one scenario per `make check`; they are settings, not measurements of
-  latency or jitter. No load, starvation or flood was run for this page.
+- The values of the read-back table were read in one scenario per `make check`; they are
+  settings, not measurements of latency or jitter. The starvation experiment has its own
+  limits, in its section.
 - Threads are not a security boundary. hand-sim's two threads differ in priority only: the
   telemetry thread shares the address space and every right of the physics thread. The lower
   priority keeps output from delaying the force exchange; it isolates nothing.

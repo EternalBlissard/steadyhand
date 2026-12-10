@@ -48,8 +48,10 @@ Action say(const std::string& text) {
     return a;
 }
 
-// Readers of /dev/emg first, then the stream, then the force source.
-void stopSenders(std::vector<Action>& out) {
+// A load that still runs first, then readers of /dev/emg, the stream, the force source.
+void stopSenders(Lifecycle& lc, std::vector<Action>& out) {
+    if (lc.loadAlive) out.push_back(plain(ActionKind::StopLoad));
+    lc.loadAlive = false;
     out.push_back(stop(Role::Classifier));
     out.push_back(stop(Role::Resmgr));
     out.push_back(stop(Role::HandSim));
@@ -62,7 +64,7 @@ std::vector<Action> fail(Lifecycle& lc, const std::string& why) {
     lc.respawnPending = false;
     lc.frozen = false;   // the stop below is SIGKILL, which ends a stopped process too
     out.push_back(say(why + ": stopping everything"));
-    stopSenders(out);
+    stopSenders(lc, out);
     out.push_back(stop(Role::Supervisor));
     Action exit = plain(ActionKind::Exit);
     exit.exitCode = 1;
@@ -117,6 +119,9 @@ control::Reason verdict(const Lifecycle& lc, const Event& ev) {
         case control::Action::SensorNoise:
         case control::Action::SensorFlatline:
             if (ev.nowMs < lc.sensorFaultUntilMs) return Reason::SensorFaultActive;
+            return Reason::None;
+        case control::Action::CpuLoad:
+            if (lc.loadAlive) return Reason::LoadActive;
             return Reason::None;
     }
     return Reason::UnknownAction;
@@ -339,6 +344,9 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
                 out.push_back(plain(ActionKind::SendRestart));
             } else if (ev.action == control::Action::KillClassifier) {
                 out.push_back(onClassifier(ActionKind::Kill));
+            } else if (ev.action == control::Action::CpuLoad) {
+                lc.loadAlive = true;
+                out.push_back(plain(ActionKind::SpawnLoad));
             } else if (control::sensorAction(ev.action)) {
                 lc.sensorFaultUntilMs = ev.nowMs + control::kSensorFaultCountedMs;
                 Action fault = plain(ActionKind::SensorFault);
@@ -353,11 +361,15 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
             break;
         }
 
+        case EventKind::LoadGone:
+            lc.loadAlive = false;
+            break;
+
         case EventKind::StopRequest:
             lc.phase = Phase::Stopped;
             lc.respawnPending = false;
             lc.frozen = false;   // no continue: the stop is SIGKILL
-            stopSenders(out);
+            stopSenders(lc, out);
             out.push_back(plain(ActionKind::SendQuit));
             out.push_back(plain(ActionKind::ExitWithSupervisor));
             break;
