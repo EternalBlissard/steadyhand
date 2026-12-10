@@ -20,6 +20,8 @@ and after the run) and the records of one audit run of the launcher under one pr
                                output goes there; without it, to status-lines.txt, the
                                launcher's standard output, which is read as well)
     <p>.flood                  a run under the load only: one answer of `faultctl flood` a line
+    <p>.evflood                a run under the event-request flood only: the start and end lines
+                               of every fixtures/event_flood.cpp the series started
 
 Verdict of a run:
     VOID     a `free -m` reading before or after it shows swap used above the run's limit or
@@ -33,6 +35,11 @@ Verdict of a run:
              A run under the load also when an answer to `faultctl flood` is not `accepted`,
              a load's start line has no end line, or there are not as many loads as the run's
              host.txt says (`loads <n>`).
+             A run under the event-request flood also when a flood's start line has no end
+             line, there are not as many floods as host.txt says (`floods <n>`), a flood says
+             `other` above 0, or the number of `REFUSED launcher request from pid <p>` lines in
+             <p>.log differs from what the flood of that pid says it had refused (`eperm`). A
+             run with both a starvation load and an event-request flood.
     VALID    otherwise. A run the supervisor Failed is VALID, kept in every figure and marked.
 
 Quantities, all from stamps of the target's CLOCK_MONOTONIC, in microseconds:
@@ -74,12 +81,31 @@ and is in no other row. Also per load: the commands, force samples and ticks sta
 its largest force age, and the last command at or before its end and the first after it. A
 run without load windows gives the report it gave before there were any.
 
+A run under the event-request flood (qnx/measure.sh events) is one whose host.txt has a
+`floods` line or which has an .evflood file. Its windows are each flooder's own startNs and
+endNs; the classes are "in a flood", "after a flood" and "between floods", everything else as
+under the load (3d: command gap across a flood). It also gets table F, per run and class:
+    floods, requests sent, requests refused (the flooders' own counts, all "in a flood"),
+    periods a flooder came late to; REFUSED lines in the supervisor's log; changes of mode out
+    of ACTIVE in the supervisor's log; `@events` lines, their entries of kind Refused and of
+    other kinds, `lost` ranges and the entries in them (a range across a run change is counted
+    as a range, its entries are not known); `@status` lines and the growth of their `held`;
+    the launcher's lines `event request FAILED` and `status request FAILED`
+and per run: the supervisor's closing counts (timer overruns, refused messages, event requests
+throttled), the last `held`, the bytes of <p>.log and of status-lines.txt.
+The class of a supervisor line is its own stamp. The class of a launcher line (`@status`,
+`@events`, the launcher's log lines) is its own `ms` since the launcher's start, with the
+launcher's start taken as the supervisor's start minus the `ms` of the launcher's line `spawn
+supervisor` (0 without one): good to the few milliseconds a supervisor needs to start. An
+`@events` line is classed by when the launcher wrote it, not by when its entries were made.
+
 Prints the tables as text and writes <series dir>/report.md with the same tables as Markdown.
 Exit status: 0 when at least one run is VALID (with --verdict: when the run is VALID), else 1;
 2 on a usage error. The numbers are whatever clock the target had: for the QEMU guest, guest
 times on a laptop, never hardware figures. This tool chooses no limit.
 """
 import bisect
+import json
 import math
 import re
 import sys
@@ -114,6 +140,18 @@ AFTER_NS = 1_000_000_000
 CLASSES = [("in", "in a load"), ("after", "after a load (the 1000 ms after its end)"),
            ("between", "between loads")]
 GAP_LOAD = ("gap_load", "3d Command gap across a load")
+FLOOD_CLASSES = [("in", "in a flood"), ("after", "after a flood (the 1000 ms after its end)"),
+                 ("between", "between floods")]
+KIND_REFUSED = 5    # msg::EventKind::Refused (common/messages.h)
+FLOOD_COUNTS = ["floods", "requests sent", "requests refused", "late periods", "REFUSED lines in the log",
+                "changes out of ACTIVE", "@events lines", "entries Refused", "entries of other kinds",
+                "lost ranges", "entries in lost ranges", "lost ranges across a run change", "@status lines",
+                "growth of held", "event request FAILED", "status request FAILED"]
+
+
+def classes_of(kind):
+    """The three classes with their texts for a run under the load or under the flood."""
+    return FLOOD_CLASSES if kind == "flood" else CLASSES
 
 
 class Refused(Exception):
@@ -377,8 +415,10 @@ def match_commands(runs, producers):
 class Loads:
     """The load windows of one run, [(startNs, endNs)] in order, on the target's CLOCK_MONOTONIC."""
 
-    def __init__(self, windows):
+    def __init__(self, windows, kind="load", floods=None):
         self.windows = windows
+        self.kind = kind             # "load": cpu-load windows; "flood": event_flood windows
+        self.floods = floods or []   # per flood, in the order of the windows: its end line's numbers
         self.starts = [s for s, _ in windows]
 
     def index(self, ns):
@@ -398,12 +438,79 @@ class Loads:
         return any(s <= b_ns and e >= a_ns for s, e in self.windows)
 
 
-def read_loads(run_dir, host, prefix):
-    """Loads of a run under the starvation load, None for any other run, or Refused."""
+FLOOD_START = re.compile(r"event-flood start pid (\d+) policy \S+ priority \d+ runmask 0x[0-9a-f]+ startNs (\d+)( TEST: no clock bound)?")
+FLOOD_END = re.compile(r"event-flood end pid (\d+) elapsedMs (\d+) sent (\d+) eperm (\d+) other (\d+) latePeriods (\d+) endNs (\d+)")
+REFUSED_LINE = re.compile(r"REFUSED launcher request from pid (\d+):")
+
+
+def read_floods(run_dir, host, log_text):
+    """Loads (kind "flood") of a run under the event-request flood, or Refused."""
+    floods = []
+    for path in sorted(Path(run_dir).glob("*.evflood")):
+        pending = None
+        for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            start, end = FLOOD_START.fullmatch(line.strip()), FLOOD_END.fullmatch(line.strip())
+            if pending is not None and (end is None or end.group(1) != pending[0]):
+                raise Refused(f"the start line of flood pid {pending[0]} has no end line")
+            if start:
+                pending = (start.group(1), int(start.group(2)))
+            elif end and pending is not None:
+                pid, _, sent, eperm, other, late, end_ns = end.groups()
+                floods.append({"pid": pid, "start": pending[1], "end": int(end_ns), "sent": int(sent),
+                               "eperm": int(eperm), "other": int(other), "late": int(late)})
+                pending = None
+            elif end:
+                raise Refused(f"an end line of flood pid {end.group(1)} without its start line")
+            else:
+                raise Refused(f"{path.name} line {n}: not a line of event_flood: {line.strip()[:60]!r}")
+        if pending is not None:
+            raise Refused(f"the start line of flood pid {pending[0]} has no end line")
+    floods.sort(key=lambda f: f["start"])
+    wanted = host.get("floods")
+    if wanted is not None:
+        if not wanted.strip().isdigit():
+            raise Refused(f"host.txt: floods {wanted!r} not understood")
+        if len(floods) != int(wanted):
+            raise Refused(f"{len(floods)} flood windows, {int(wanted)} floods wanted")
+    for a, b in zip(floods, floods[1:]):
+        if b["start"] <= a["end"]:
+            raise Refused("two flood windows overlap")
+    said, logged = {}, {}
+    for f in floods:
+        if f["end"] < f["start"]:
+            raise Refused("a flood window ends before it starts")
+        if f["other"] > 0:
+            raise Refused(f"flood pid {f['pid']}: {f['other']} request(s) answered with something other than EPERM")
+        said[f["pid"]] = said.get(f["pid"], 0) + f["eperm"]
+    for line in log_text.splitlines():
+        if "REFUSED launcher request from pid " in line:
+            m = REFUSED_LINE.search(line)
+            if m:
+                logged[m.group(1)] = logged.get(m.group(1), 0) + 1
+    for pid, count in said.items():
+        if logged.get(pid, 0) != count:
+            raise Refused(f"flood pid {pid} had {count} requests refused; the supervisor's log has "
+                          f"{logged.get(pid, 0)} REFUSED lines for it")
+    return Loads([(f["start"], f["end"]) for f in floods], "flood", floods)
+
+
+def read_loads(run_dir, host, prefix, log_text=None):
+    """Loads of a run under the starvation load or under the event-request flood (its `kind`
+    says which), None for any other run, or Refused. `log_text`: <prefix>.log when the caller
+    has read it already."""
     run_dir = Path(run_dir)
     wanted = host.get("loads")
-    text = "".join(path.read_text(errors="replace") + "\n"
-                   for path in (Path(f"{prefix}.log"), run_dir / "status-lines.txt") if path.is_file())
+    if log_text is None:
+        log = Path(f"{prefix}.log")
+        log_text = log.read_text(errors="replace") if log.is_file() else None
+    flooded = host.get("floods") is not None or any(run_dir.glob("*.evflood"))
+    if flooded:
+        if wanted is not None or any(run_dir.glob("*.flood")) or "cpu-load   " in (log_text or ""):
+            raise Refused("both a starvation load and an event-request flood in one run")
+        return read_floods(run_dir, host, log_text or "")
+    status = run_dir / "status-lines.txt"
+    text = "".join(t + "\n" for t in (log_text, status.read_text(errors="replace") if status.is_file() else None)
+                   if t is not None)
     starts = re.findall(r"^cpu-load   start pid (\d+) .*startNs (\d+)\s*$", text, re.M)
     ends = re.findall(r"^cpu-load   end pid (\d+) .*endNs (\d+)\s*$", text, re.M)
     mentions = len(re.findall(r"cpu-load   (?:start|end) ", text))
@@ -456,6 +563,8 @@ class Run:
         self.loads = None    # Loads of a run under the starvation load
         self.by_class = {key: {c: [] for c, _ in CLASSES} for key in CLASSIFIED}
         self.per_load = []   # one row of facts per load
+        self.flood = None    # table F of a run under the event-request flood: {class: {count: n}}
+        self.flood_run = {}  # table F, the per-run part
 
     def add(self, key, end_ns, value):
         """One sample, with the stamp (ns, target clock) that ends its interval."""
@@ -472,7 +581,11 @@ def load_run(run_dir, tick_us, host=None):
     exchanges = read_exchanges(prefix)
     producers = read_producers(prefix)
     out = Run()
-    out.loads = read_loads(run_dir, read_host(run_dir) if host is None else host, prefix)
+    log = Path(f"{prefix}.log")
+    text = log.read_text(errors="replace") if log.is_file() else ""
+    out.loads = read_loads(run_dir, read_host(run_dir) if host is None else host, prefix,
+                           text if log.is_file() else None)
+    noun = out.loads.kind if out.loads is not None else "load"
     v = out.values
 
     def at(us):
@@ -550,8 +663,6 @@ def load_run(run_dir, tick_us, host=None):
             if changed or int(f[EVENT_FIELD]) == EVENT_TARGET_CHANGED:
                 out.add("delay_changed", held[i][1], delay)
 
-    log = Path(f"{prefix}.log")
-    text = log.read_text(errors="replace") if log.is_file() else ""
     m = re.search(r"exit: (\d+) inputs logged.*?, (\d+) timer overruns", text)
     inputs = sum(len(run) for run in runs)
     if m and int(m.group(1)) != inputs:
@@ -601,16 +712,105 @@ def load_run(run_dir, tick_us, host=None):
             return max(c[key][cls]) + add if c[key][cls] else None
 
         out.facts.update({
-            "loads": len(out.loads.windows),
-            "commands in the loads": sum(inside["commands"]),
-            "force samples in the loads": sum(inside["force"]),
-            "ticks in the loads": sum(inside["ticks"]),
+            f"{noun}s": len(out.loads.windows),
+            f"commands in the {noun}s": sum(inside["commands"]),
+            f"force samples in the {noun}s": sum(inside["force"]),
+            f"ticks in the {noun}s": sum(inside["ticks"]),
             "sent windows with no stamp": unstamped,
         })
-        for cls, text in (("in", "in a load"), ("after", "after a load"), ("between", "between loads")):
-            out.facts[f"largest force age {text}"] = largest("force_age", cls)
-            out.facts[f"largest tick spacing {text}"] = largest("tick_spacing", cls, tick_us)
+        for cls, where in (("in", f"in a {noun}"), ("after", f"after a {noun}"), ("between", f"between {noun}s")):
+            out.facts[f"largest force age {where}"] = largest("force_age", cls)
+            out.facts[f"largest tick spacing {where}"] = largest("tick_spacing", cls, tick_us)
+            if noun == "flood":
+                out.facts[f"largest command-to-application delay {where}"] = largest("delay_all", cls)
+        if noun == "flood":
+            flood_table(out, run_dir, log, text, start_ns)
     return out
+
+
+SUPERVISOR_LINE = re.compile(r"supervisor\s+(\d+)\.(\d+) ms  (.*)")
+LAUNCHER_LINE = re.compile(r"launcher\s+(\d+) ms  (.*)")
+
+
+def flood_table(out, run_dir, log, log_text, start_ns):
+    """Table F of a run under the event-request flood, into out.flood and out.flood_run."""
+    counts = {cls: dict.fromkeys(FLOOD_COUNTS, 0) for cls, _ in FLOOD_CLASSES}
+    for f in out.loads.floods:
+        c = counts["in"]
+        c["floods"] += 1
+        c["requests sent"] += f["sent"]
+        c["requests refused"] += f["eperm"]
+        c["late periods"] += f["late"]
+    spawn = re.search(r"^launcher\s+(\d+) ms  spawn supervisor pid", log_text, re.M)
+    launcher_start = start_ns - (int(spawn.group(1)) if spawn else 0) * 1_000_000
+
+    def launcher_cls(ms):
+        return out.loads.cls(launcher_start + ms * 1_000_000)
+
+    closing = None
+    for line in log_text.splitlines():
+        if line.startswith("supervisor "):
+            m = SUPERVISOR_LINE.match(line)
+            if not m:
+                continue
+            what = m.group(3)
+            cls = out.loads.cls(start_ns + (int(m.group(1)) * 1000 + int(m.group(2))) * 1000)
+            if what.startswith("REFUSED "):
+                counts[cls]["REFUSED lines in the log"] += 1
+            elif what.startswith("ACTIVE ") and "->" in what and not what.split("->")[1].split()[0] == "ACTIVE":
+                counts[cls]["changes out of ACTIVE"] += 1
+            elif what.startswith("exit: "):
+                closing = re.search(r"(\d+) timer overruns.*?(\d+) refused messages, (\d+) event requests throttled", what)
+        elif line.startswith("launcher "):
+            m = LAUNCHER_LINE.match(line)
+            if m and "event request FAILED" in m.group(2):
+                counts[launcher_cls(int(m.group(1)))]["event request FAILED"] += 1
+            elif m and "status request FAILED" in m.group(2):
+                counts[launcher_cls(int(m.group(1)))]["status request FAILED"] += 1
+
+    status = Path(run_dir) / "status-lines.txt"
+    held = last_held = None
+    unread = status_bytes = 0
+    if status.is_file():
+        status_bytes = status.stat().st_size
+        with open(status, errors="replace") as lines:
+            for line in lines:
+                is_status = line.startswith("@status ")
+                if not is_status and not line.startswith("@events "):
+                    continue
+                try:
+                    data = json.loads(line[8:])
+                    c = counts[launcher_cls(data["ms"])]
+                    if is_status:
+                        c["@status lines"] += 1
+                        last_held = data["held"]
+                        if held is not None and last_held > held:
+                            c["growth of held"] += last_held - held
+                        held = last_held
+                        continue
+                    refused = sum(1 for e in data["e"] if e[3] == KIND_REFUSED)
+                    lost = data["lost"]
+                    c["@events lines"] += 1
+                    c["entries Refused"] += refused
+                    c["entries of other kinds"] += len(data["e"]) - refused
+                    if lost is not None:
+                        c["lost ranges"] += 1
+                        if lost[0] == lost[2]:
+                            c["entries in lost ranges"] += lost[3] - lost[1] + 1
+                        else:
+                            c["lost ranges across a run change"] += 1
+                except (ValueError, KeyError, TypeError, IndexError):
+                    unread += 1
+    out.flood = counts
+    out.flood_run = {
+        "timer overruns": int(closing.group(1)) if closing else None,
+        "refused messages (supervisor's closing count)": int(closing.group(2)) if closing else None,
+        "event requests throttled": int(closing.group(3)) if closing else None,
+        "last held": last_held,
+        "@ lines not understood": unread,
+        "bytes of the log": log.stat().st_size if log.is_file() else None,
+        "bytes of status-lines.txt": status_bytes,
+    }
 
 
 def verdict_of(run_dir, tick_us):
@@ -676,7 +876,7 @@ def build_tables(entries, clock):
                    f"{AVAILABLE_MIN_MB} MB available, at either reading",
                    ["run", "started (UTC)", "verdict", "swap limit MB", "Mem before", "Swap before", "Mem after", "Swap after"], rows))
     every = [(name, run) for name, verdict, _, run, _ in entries if verdict == "VALID"]
-    loaded = [(name, run) for name, run in every if run.loads is not None]
+    windowed = [(name, run) for name, run in every if run.loads is not None]
     valid = [(name, run) for name, run in every if run.loads is None]
 
     def label(name, run):
@@ -687,7 +887,7 @@ def build_tables(entries, clock):
         rows.append([total] + [fmt(x) for x in stats([x for _, run in group for x in values(run)])])
         tables.append((f"{title}. {LABEL}, microseconds", STAT_HEADER, rows))
 
-    for key, title in QUANTITIES if valid or not loaded else []:
+    for key, title in QUANTITIES if valid or not windowed else []:
         if key in OPTIONAL and not any(run.values[key] for _, run in valid):
             continue
         stat_table(title, valid, lambda run, key=key: run.values[key], f"all {len(valid)} valid runs")
@@ -697,31 +897,52 @@ def build_tables(entries, clock):
         tables.append((f"Per run. {LABEL}; largest force age and largest tick spacing in microseconds",
                        ["run"] + keys, rows))
 
-    # Runs under the starvation load: one table per quantity and class; the command gaps apart.
-    total = f"all {len(loaded)} valid runs under the load"
-    for key, title in QUANTITIES if loaded else []:
-        if key in CLASSIFIED:
-            for cls, text in CLASSES:
-                stat_table(f"{title}; {text}", loaded, lambda run, key=key, cls=cls: run.by_class[key][cls], total)
+    # Runs under the starvation load, then runs under the event-request flood: one table per
+    # quantity and class; the command gaps apart.
+    for noun in ("load", "flood"):
+        loaded = [(name, run) for name, run in windowed if run.loads.kind == noun]
+        if not loaded:
             continue
-        if key in OPTIONAL and not any(run.values[key] for _, run in loaded):
-            continue
-        stat_table(f"{title}; gaps that touch no load", loaded, lambda run, key=key: run.values[key], total)
-        if key == "gap_dropped":
-            stat_table(GAP_LOAD[1], loaded, lambda run: run.values[GAP_LOAD[0]], total)
-    if loaded:
+        total = f"all {len(loaded)} valid runs under the {noun}"
+        for key, title in QUANTITIES:
+            if key in CLASSIFIED:
+                for cls, text in classes_of(noun):
+                    stat_table(f"{title}; {text}", loaded, lambda run, key=key, cls=cls: run.by_class[key][cls], total)
+                continue
+            if key in OPTIONAL and not any(run.values[key] for _, run in loaded):
+                continue
+            stat_table(f"{title}; gaps that touch no {noun}", loaded, lambda run, key=key: run.values[key], total)
+            if key == "gap_dropped":
+                stat_table(GAP_LOAD[1][:-4] + noun, loaded, lambda run: run.values[GAP_LOAD[0]], total)
         keys = list(loaded[0][1].facts)
         rows = [[label(name, run)] + [fmt(run.facts[k]) for k in keys] for name, run in loaded]
-        tables.append((f"Per run under the load. {LABEL}; force ages and tick spacings in microseconds; the "
+        tables.append((f"Per run under the {noun}. {LABEL}; force ages{', tick spacings and delays' if noun == 'flood' else ' and tick spacings'} in microseconds; the "
                        "first largest force age and tick spacing are over the whole run",
                        ["run"] + keys, rows))
         rows = [[label(name, run)] + [fmt(x) for x in row] for name, run in loaded for row in run.per_load]
-        tables.append((f"Per load. {LABEL}; start in ms after the supervisor's start, length in ms, the rest "
-                       "in microseconds; the last command at or before the load's end is given from the load's "
-                       "start, the first command after it from the load's end",
-                       ["run", "load", "start ms", "length ms", "commands in it", "force samples in it",
+        tables.append((f"Per {noun}. {LABEL}; start in ms after the supervisor's start, length in ms, the rest "
+                       f"in microseconds; the last command at or before the {noun}'s end is given from the {noun}'s "
+                       f"start, the first command after it from the {noun}'s end",
+                       ["run", noun, "start ms", "length ms", "commands in it", "force samples in it",
                         "ticks in it", "largest force age in it", "last command, from its start",
                         "first command, from its end"], rows))
+        if noun != "flood":
+            continue
+        short = {"in": "in a flood", "after": "after a flood", "between": "between floods"}
+        rows = []
+        for name, run in loaded + [(total, None)]:
+            for cls in ("in", "after", "between", "whole run"):
+                group = [run] if run is not None else [r for _, r in loaded]
+                picked = [r.flood[c] for r in group for c in ((cls,) if cls != "whole run" else tuple(short))]
+                rows.append([label(name, run) if run is not None else name, short.get(cls, cls)]
+                            + [fmt(sum(c[k] for c in picked)) for k in FLOOD_COUNTS])
+        tables.append((f"F Under the event-request flood: requests, log lines, event lines and status lines by class. "
+                       f"{LABEL}; counts. A supervisor line is classed by its own stamp, a launcher line by its own "
+                       "`ms` (good to a few ms), an `@events` line by when the launcher wrote it",
+                       ["run", "class"] + FLOOD_COUNTS, rows))
+        keys = list(loaded[0][1].flood_run)
+        tables.append((f"F Under the event-request flood: per run. {LABEL}; counts and bytes",
+                       ["run"] + keys, [[label(name, run)] + [fmt(run.flood_run[k]) for k in keys] for name, run in loaded]))
     if clock is not None:
         rows, late = clock
         tables.append((f"6 Clock, from clock_probe with no pipeline up. {LABEL}", ["item", "value"],
@@ -782,11 +1003,17 @@ def main(argv):
         if verdict != "VALID":
             summary.append(f"  {name}: {verdict}: {reason}")
         elif run.loads is not None:
-            summary.append(f"  {name}: {run.facts['loads']} loads; largest force age / largest tick spacing, us: "
+            noun = run.loads.kind
+            summary.append(f"  {name}: {run.facts[noun + 's']} {noun}s; largest force age / largest tick spacing, us: "
                            + "; ".join(f"{text} {fmt(run.facts[f'largest force age {text}'])} / "
                                        f"{fmt(run.facts[f'largest tick spacing {text}'])}"
-                                       for text in ("in a load", "after a load", "between loads"))
+                                       for text in (f"in a {noun}", f"after a {noun}", f"between {noun}s"))
                            + (f"; Failed: {run.failed}" if run.failed else ""))
+            if noun == "flood":
+                c = run.flood
+                summary.append(f"    requests sent {c['in']['requests sent']}, refused {c['in']['requests refused']}; "
+                               "entries in lost ranges "
+                               f"{sum(c[k]['entries in lost ranges'] for k in c)}; last held {fmt(run.flood_run['last held'])}")
         else:
             summary.append(f"  {name}: largest force age {fmt(run.facts['largest force age'])} us, largest tick "
                            f"spacing {fmt(run.facts['largest tick spacing'])} us"

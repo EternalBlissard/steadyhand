@@ -1,7 +1,8 @@
 """measure_report.py on a small made-up record set, without QNX: the six quantities, a dropped
 window, a target change, a Failed run, a void run and records that disagree; and a run under
 the starvation load: the three classes at a load window's edges, a gap across a load, and the
-load records that refuse a run."""
+load records that refuse a run; and a run under the event-request flood: the same classes from
+the flooder's own lines, the flood records that refuse a run, table F with a lost range."""
 import subprocess
 import sys
 from pathlib import Path
@@ -456,3 +457,178 @@ def test_a_run_without_load_windows_reports_as_before(tmp_path):
     r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     assert "load" not in r.stdout and "load" not in (tmp_path / "report.md").read_text()
+
+
+# ---------------------------------------------------------------------------------------
+# A run under the event-request flood (fixtures/event_flood.cpp)
+
+def flood_lines(start_us=LOAD_START_US, end_us=LOAD_END_US, pid=88, eperm=3, other=0, late=1):
+    return [f"event-flood start pid {pid} policy RR priority 10 runmask 0x3 startNs {START_NS + start_us * 1000}",
+            f"event-flood end pid {pid} elapsedMs 20 sent {eperm + other} eperm {eperm} other {other} "
+            f"latePeriods {late} endNs {START_NS + end_us * 1000}"]
+
+
+def refused_line(ms, pid=88):
+    return f"supervisor  {ms:9.3f} ms  REFUSED launcher request from pid {pid}: not the authorized sender"
+
+
+def status_line(ms, held):
+    return ('@status {"v":1,"ms":%d,"tickMs":10,"source":"RecordedEmg","runId":1,"run":"Running",'
+            '"failReason":"None","mode":"ACTIVE","target":0,"refused":0,"held":%d}' % (ms, held))
+
+
+def events_line(ms, lost, entries):
+    return ('@events {"v":1,"ms":%d,"runId":1,"run":"Running","more":false,"lost":%s,"next":[1,12],"e":%s}'
+            % (ms, lost, entries))
+
+
+def write_flooded(made, directory, lines=None, floods=1, refused_at=(31, 32, 49), name="evf1", extra_log=()):
+    """The launcher's clock runs 1 ms ahead of the supervisor's (its spawn line says 1 ms)."""
+    inputs = sum(1 for line in made.trace if line != "R")
+    made.log = (["launcher        1 ms  spawn supervisor pid 5: -o /dev/shmem/evf1"]
+                + [refused_line(ms) for ms in refused_at]
+                + ["supervisor     40.000 ms  ACTIVE     -> HOLD_SAFE  event=enteredHold",       # in the flood
+                   "supervisor     60.000 ms  HOLD_SAFE  -> RECOVERING event=recoveryStarted",   # not out of ACTIVE
+                   "supervisor   2000.000 ms  ACTIVE     -> ACTIVE     event=targetChanged",     # stays ACTIVE
+                   "launcher       41 ms  event request FAILED: Interrupted function call",      # 40 ms: in the flood
+                   "launcher     1051 ms  status request FAILED: Interrupted function call"]     # 1050 ms: after
+                + list(extra_log)
+                + [f"supervisor   3000.000 ms  exit: {inputs} inputs logged, 4 timer overruns, max force age 900 us, "
+                   f"{len(refused_at)} refused messages, 2 event requests throttled"])
+    made.write(directory, name=name)
+    (directory / "status-lines.txt").write_text("\n".join([
+        status_line(21, 0),                                                          # between
+        status_line(36, 2),                                                          # in: held grew by 2
+        events_line(41, "[1,5,1,9]", "[[1,10,3,5,7,88,0],[1,11,3,1,2,0,1]]"),        # in: 5 entries lost
+        events_line(61, "[1,20,2,3]", "[]"),                                         # after: across a run change
+        "@events not json",
+        "a line of some child",
+        status_line(2000, 5),                                                        # between: held grew by 3
+    ]) + "\n")
+    if lines is None:
+        lines = flood_lines()
+    if lines is not False:
+        (directory / f"{name}.evflood").write_text("".join(x + "\n" for x in lines))
+    if floods is not None:
+        with open(directory / "host.txt", "a") as f:
+            f.write(f"floods {floods}\n")
+    return directory
+
+
+def test_flood_windows_give_the_same_classes_and_3d(tmp_path):
+    run = mr.load_run(write_flooded(loaded_run(), tmp_path / "run1"), 10000)
+    assert run.loads.kind == "flood" and run.loads.windows == [(START_NS + 30_000_000, START_NS + 50_000_000)]
+    assert run.by_class["force_age"] == {"in": [500, 600], "after": [700, 800], "between": [100, 200, 300, 400, 900]}
+    assert run.values["gap_load"] == [9000, 39000] and run.values["gap_consecutive"] == [10000, 10000]
+    f = run.facts
+    assert (f["floods"], f["commands in the floods"], f["force samples in the floods"], f["ticks in the floods"]) == (1, 1, 2, 1)
+    assert (f["largest force age in a flood"], f["largest force age after a flood"],
+            f["largest force age between floods"]) == (600, 800, 900)
+    assert f["largest tick spacing in a flood"] == 25000
+    assert f["largest command-to-application delay in a flood"] == 8049.0
+    assert "loads" not in f
+
+
+def test_flood_records_that_refuse_a_run(tmp_path):
+    def verdict(n, **how):
+        v, reason, run, _ = mr.verdict_of(write_flooded(loaded_run(), tmp_path / str(n), **how), 10000)
+        assert run is None or v == "VALID"
+        return v, reason
+
+    assert verdict(0) == ("VALID", "")
+    v, reason = verdict(1, lines=flood_lines()[:1])
+    assert v == "REFUSED" and reason == "the start line of flood pid 88 has no end line"
+    v, reason = verdict("1b", lines=[flood_lines()[0] + " TEST: no clock bound", "Alarm clock"])
+    assert v == "REFUSED" and reason == "the start line of flood pid 88 has no end line"
+    v, reason = verdict(2, floods=2)
+    assert v == "REFUSED" and reason == "1 flood windows, 2 floods wanted"
+    v, reason = verdict("2b", lines=False)                     # the loop never ran
+    assert v == "REFUSED" and reason == "0 flood windows, 1 floods wanted"
+    v, reason = verdict(3, lines=flood_lines(eperm=2, other=1), refused_at=(31, 32))
+    assert v == "REFUSED" and "1 request(s) answered with something other than EPERM" in reason
+    v, reason = verdict(4, refused_at=(31, 32))
+    assert v == "REFUSED" and reason == ("flood pid 88 had 3 requests refused; the supervisor's log has 2 "
+                                         "REFUSED lines for it")
+    v, reason = verdict(5, refused_at=(31, 32, 48, 49))
+    assert v == "REFUSED" and "log has 4 REFUSED lines" in reason
+    v, reason = verdict(6, lines=flood_lines(eperm=2) + flood_lines(45000, 60000, pid=89, eperm=1), floods=2,
+                        extra_log=[refused_line(46, pid=89)], refused_at=(31, 32))
+    assert v == "REFUSED" and "overlap" in reason
+    v, reason = verdict(7, lines=flood_lines()[1:])
+    assert v == "REFUSED" and "without its start line" in reason
+    v, reason = verdict(8, lines=["sh: ./event_flood: not found"])
+    assert v == "REFUSED" and "not a line of event_flood" in reason
+    # A refusal of some other sender's request is not a flood's and refuses nothing.
+    assert verdict(9, extra_log=[refused_line(2500, pid=7)]) == ("VALID", "")
+    # The memory rule comes first, as for any run.
+    d = write_flooded(loaded_run(), tmp_path / "10")
+    (d / "host.txt").write_text((d / "host.txt").read_text().replace("          87 ", "         900 "))
+    assert mr.verdict_of(d, 10000)[0] == "VOID"
+
+
+def test_both_kinds_in_one_run_are_refused(tmp_path):
+    d = write_flooded(loaded_run(), tmp_path / "a")
+    with open(d / "host.txt", "a") as f:
+        f.write("loads 1\n")
+    assert mr.verdict_of(d, 10000)[:2] == ("REFUSED", "both a starvation load and an event-request flood in one run")
+    d = write_flooded(loaded_run(), tmp_path / "b")
+    (d / "evf1.flood").write_text("accepted\n")
+    assert mr.verdict_of(d, 10000)[0] == "REFUSED"
+    d = write_flooded(loaded_run(), tmp_path / "c", extra_log=load_lines(2_000_000, 2_020_000))
+    assert mr.verdict_of(d, 10000)[:2] == ("REFUSED", "both a starvation load and an event-request flood in one run")
+
+
+def test_table_f_of_a_small_flooded_run(tmp_path):
+    run = mr.load_run(write_flooded(loaded_run(), tmp_path / "run1"), 10000)
+    c = run.flood
+
+    def row(cls):
+        return [c[cls][k] for k in mr.FLOOD_COUNTS]
+
+    # floods, sent, refused, late, REFUSED lines, out of ACTIVE, @events, Refused entries, other
+    # entries, lost ranges, entries lost, ranges across runs, @status, held growth, event request
+    # FAILED, status request FAILED
+    assert row("in") == [1, 3, 3, 1, 3, 1, 1, 1, 1, 1, 5, 0, 1, 2, 1, 0]
+    assert row("after") == [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1]
+    assert row("between") == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0]
+    r = run.flood_run
+    assert (r["timer overruns"], r["refused messages (supervisor's closing count)"], r["event requests throttled"],
+            r["last held"], r["@ lines not understood"]) == (4, 3, 2, 5, 1)
+    assert r["bytes of the log"] == (tmp_path / "run1" / "evf1.log").stat().st_size
+    assert r["bytes of status-lines.txt"] == (tmp_path / "run1" / "status-lines.txt").stat().st_size
+    # A launcher line is classed by its own ms from the launcher's start, which the spawn line
+    # puts 1 ms before the supervisor's: 30 ms of the launcher is 1 ms before the flood.
+    d = write_flooded(loaded_run(), tmp_path / "run2")
+    text = (d / "status-lines.txt").read_text().replace(status_line(36, 2), status_line(30, 2))
+    (d / "status-lines.txt").write_text(text)
+    c = mr.load_run(d, 10000).flood
+    assert (c["in"]["@status lines"], c["between"]["@status lines"], c["between"]["growth of held"]) == (0, 3, 5)
+
+
+def test_series_report_under_the_flood_has_the_class_tables_and_table_f(tmp_path):
+    write_flooded(loaded_run(), tmp_path / "run1")
+    write_flooded(loaded_run(), tmp_path / "run2", name="evf2")
+    write_flooded(loaded_run(), tmp_path / "run3", name="evf3", refused_at=(31,))
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "runs: 3 attempted, 2 VALID, 0 VOID, 1 REFUSED" in r.stdout
+    assert "run3: REFUSED: flood pid 88 had 3 requests refused" in r.stdout
+    assert ("run1: 1 floods; largest force age / largest tick spacing, us: in a flood 600 / 25000; "
+            "after a flood 800 / 20000; between floods 900 / 10000") in r.stdout
+    assert "    requests sent 3, refused 3; entries in lost ranges 5; last held 5" in r.stdout
+    md = (tmp_path / "report.md").read_text()
+    titles = [line for line in md.splitlines() if line.startswith("**")]
+    for key, title in mr.QUANTITIES:
+        if key in mr.CLASSIFIED:
+            for _, text in mr.FLOOD_CLASSES:
+                assert any(t.startswith(f"**{title}; {text}. ") for t in titles), (title, text)
+    assert any(t.startswith("**3d Command gap across a flood. ") for t in titles)
+    assert any(t.startswith("**3a Command gap, windows of consecutive hops; gaps that touch no flood. ") for t in titles)
+    assert any(t.startswith("**F Under the event-request flood: requests") for t in titles)
+    assert any(t.startswith("**F Under the event-request flood: per run") for t in titles)
+    assert "| run1 | in a flood | 1 | 3 | 3 | 1 | 3 | 1 | 1 | 1 | 1 | 1 | 5 | 0 | 1 | 2 | 1 | 0 |" in md
+    assert "| all 2 valid runs under the flood | whole run | 2 | 6 | 6 | 2 | 6 | 2 | 4 | 2 | 2 | 4 | 10 | 2 | 6 | 10 | 2 | 2 |" in md
+    assert " load" not in md.replace("the load's", "")   # no word of the starvation load in a flood report
+    for t in titles:
+        if "host's memory" not in t:
+            assert "QEMU guest times on a laptop" in t, t

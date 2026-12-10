@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load starve-emg starve-trace
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load measure-events starve-emg starve-trace
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -153,7 +153,7 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
            build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/faultctl \
-           build/qnx/scenario build/qnx/clock_probe build/qnx/cpu-load
+           build/qnx/scenario build/qnx/clock_probe build/qnx/cpu-load build/qnx/event_flood
 QNX_DEPS = common/messages.h common/params.h common/sched.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
@@ -237,6 +237,13 @@ measure: qnx                                ## baseline timing series in the gue
 # build/measure/load/. Not part of `make check`. Chooses no limit. This machine only.
 measure-load: qnx                           ## timing series under the starvation load; report in build/measure/load/
 	@qnx/measure.sh load
+
+# The same quantities under a flood of refused event requests (qnx/measure.sh events,
+# fixtures/event_flood.cpp, docs/qemu-timing.md): restarts the guest, five valid runs of 120 s
+# with 10 floods each, report written anew under build/measure/events/. Not part of `make check`.
+# Chooses no limit. This machine only.
+measure-events: qnx                         ## timing series under refused event requests; report in build/measure/events/
+	@qnx/measure.sh events
 
 # The EMG stream under classifier starvation (qnx/run-scenarios.sh starve-emg, docs/scheduling.md):
 # restarts the guest, three arms of 20 valid runs, report written anew under

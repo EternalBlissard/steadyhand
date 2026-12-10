@@ -1,7 +1,7 @@
 """The two stamp tools and host_gaps.py on small hand-written runs, without QNX: bytes pass the
 stamper unchanged, a line split over two reads, an unfinished last line; pairing of stamps
 and lines and the NOT CHECKED cases; a new connection; the stop cut; classes from a made-up
-load window; events lateness against the bridge's own function."""
+load window and from a made-up flood window; events lateness against the bridge's own function."""
 import collections
 import json
 import socket
@@ -17,7 +17,7 @@ import bridge  # noqa: E402
 import host_gaps as hg  # noqa: E402
 import measure_report as mr  # noqa: E402
 import stamp_lines  # noqa: E402
-from test_measure_report import START_NS, loaded_run, small_run, write_loaded  # noqa: E402
+from test_measure_report import START_NS, loaded_run, small_run, write_flooded, write_loaded  # noqa: E402
 
 MS = 1_000_000
 OFFSET = 7_000_000_000_000      # host clock minus guest clock in these runs
@@ -216,6 +216,25 @@ def test_classes_come_from_the_guest_time_of_the_later_line(tmp_path):
     assert values(g, "H2", "in") == [20] and values(g, "H2", "after") == [260] and values(g, "H2", "between") == [1000]
     assert values(g, "H5", "in") == [1, 1] and values(g, "H5", "between") == [0, 0, 449.999]
     assert len(values(g, "H3")) == len(telemetry) + len(launcher) - 1
+
+
+def test_a_run_under_the_flood_takes_the_flood_windows_and_their_class_texts(tmp_path):
+    # One flood from 30 to 50 ms of the made-up run, as the load of the test above.
+    telemetry = [(0, 1, 1, 0), (29, 1, 2, 29), (31, 1, 3, 30), (51, 1, 4, 50), (52, 1, 5, 50.001),
+                 (1051, 1, 6, 1050), (1500, 1, 7, 1050.001)]
+    launcher = [(20, STATUS % 1), (40, STATUS % 2), (45, STATUS % 3), (300, STATUS % 4), (1300, STATUS % 5)]
+    series = tmp_path / "series"
+    run_dir = write_host_files(write_flooded(loaded_run(), series / "run1"), telemetry, launcher)
+    run = mr.load_run(run_dir, 10000)
+    g = hg.load_gaps(run_dir, run.loads)
+    assert g.loaded and g.kind == "flood"
+    assert values(g, "H1", "in") == [2, 20] and values(g, "H1", "after") == [1, 999]
+    assert values(g, "H2", "in") == [20, 5] and values(g, "H2", "after") == [255] and values(g, "H2", "between") == [1000]
+    r = subprocess.run([sys.executable, str(ROOT / "tests" / "host_gaps.py"), str(series)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    for text in ("in a flood", "after a flood (the 1000 ms after its end)", "between floods"):
+        assert f"H2 Status gap (consecutive @status lines); {text}." in r.stdout
+    assert "all 1 runs under the flood" in r.stdout and " load" not in r.stdout
 
 
 def test_events_lateness_is_the_bridges_own_figure(tmp_path):

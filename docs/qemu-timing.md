@@ -29,8 +29,10 @@ section "Under the starvation load: force age only" below it. Every quantity of 
 under that load: the section "Under the starvation load: all quantities". Arrival gaps of
 telemetry and status lines on the host, unloaded and under that load: the section "Arrival on
 the host: telemetry and status lines". The kernel trace under the load is in `docs/trace.md`
-and `docs/scheduling.md`. The same distributions under an event-request flood and any deadline
-measurement have not been made yet.
+and `docs/scheduling.md`. The same distributions under a flood of refused event requests: the
+section "Under an event-request flood: refused requests". An event-request flood that the
+supervisor answers (requests from its parent) was measured only as scenario `events-flood`;
+any deadline measurement has not been made yet.
 
 Priorities and CPUs of the pipeline's processes and threads, and how they were read back from
 the guest's kernel: `docs/scheduling.md`.
@@ -1014,3 +1016,300 @@ All in milliseconds. "All runs" pools the five valid runs of a series.
   10.97 ms; the new baseline's largest force age is 788 microseconds (documented 1538), its
   largest tick spacing 14.77 ms (documented 16.47 ms).
 - No limit is chosen from this section, and no value or margin is recommended (T5ie).
+
+## Under an event-request flood: refused requests (2026-12-10)
+
+**Status: full series. 5 valid runs of the 5 wanted in 5 attempts, none VOID, none REFUSED, 50
+floods, 199720 requests sent and every one refused; no run Failed, no flooder was ended by its
+timer. Swap limit of the void rule 1000 MB for this day instead of the standing 500 MB.**
+
+Every figure in this section is a QEMU guest time on a laptop, taken from the guest's
+`CLOCK_MONOTONIC`, or (H1 to H5) an arrival time on that laptop of lines from the guest. None
+is a hardware figure, none is a worst case, and no limit is chosen here: `forceMaxAgeMs`, the
+event ring's size and every other parameter are as they were. Nothing in the supervisor, the
+launcher or any other program of the pipeline was changed for this series.
+
+### How it was measured
+
+`make measure-events` (`qnx/measure.sh events`, reports by `tests/measure_report.py` and
+`tests/host_gaps.py`): the baseline's series with its tools, void rule and refusals (fresh
+guest, `clock_probe`, five valid runs of 120 s in at most eight attempts, every file of a run in
+`/dev/shmem`, copy after the stop, stamps on the host as in "Arrival on the host"), and in
+addition:
+
+- `event_flood` (`fixtures/event_flood.cpp`) is copied to the guest directory before the series.
+  It takes no argument. It opens the supervisor's name and sends event requests
+  (`kEvents`, cursor 0, 0): 20 requests back to back at the start of every 10 ms period counted
+  from its own start, for 2000 ms by its own clock, so at most 4000 requests; a period it comes
+  late to is counted and not made up. Its own timer ends it at 2500 ms whatever happens. It
+  sets no priority and no CPU and stops at once if a request is answered with anything but
+  `EPERM`.
+- The flooder is not the launcher. The supervisor answers event requests from its parent only,
+  so every request is refused: the supervisor counts it, puts one `Refused` entry into its
+  event ring (1024 entries), prints one line `REFUSED launcher request from pid <n>: not the
+  authorized sender` into the launcher's `-l` file, and answers `EPERM`. This happens at the
+  supervisor's priority 40 on CPU 0, before the limit of 4 ring reads per tick, which applies
+  to admitted requests only: a refused request is not throttled.
+- In every run a second ssh session starts one shell loop in the guest 12 s after the
+  launcher's: 10 times `./event_flood &`, with `sleep 10` between, the flooders' lines appended
+  to `/dev/shmem/evf<N>.evflood`. The flooder ran at what the shell gave it; it printed, in all
+  50 floods, `policy RR priority 10 runmask 0x3` (not pinned). The launcher is told nothing.
+- The flood windows are the flooder's own `start … startNs` and `end … endNs` lines, on the
+  same clock as every stamp.
+- A run is REFUSED also when a start line has no end line, the run has not 10 flood windows, a
+  flood had an answer other than `EPERM`, or the supervisor's log has another number of
+  `REFUSED` lines for a flooder's pid than that flooder counted. There was none: the three
+  counts (the flooders' `eperm`, the log's lines, the supervisor's closing count) agree in
+  every run.
+
+Classes, as under the starvation load: **in a flood** (from `startNs` to `endNs`, both
+included), **after a flood** (the 1000 ms after an `endNs`), **between floods** (every other
+time of the run). Quantities 1 to 5b and 3d as there, H1 to H5 as in "Arrival on the host".
+Table F is new. In it a supervisor line is classed by its own stamp; a launcher line (`@status`,
+`@events`, a line of its log) by its own `ms` since the launcher's start, the launcher's start
+being taken as the supervisor's start minus the `ms` of the launcher's line `spawn supervisor`
+(1 ms in every run), which is good to the few milliseconds a supervisor needs to start. An
+`@events` line is classed by when the launcher wrote it, not by when its entries were made. No
+sample was removed.
+
+Three hand runs of the flooder before the series, same day, same guest image: with no
+supervisor it printed `no supervisor (steadyhand-supervisor)` and exited 1, nothing sent;
+beside a running pipeline it ended by its clock after 1991 ms with `sent 4000 eperm 4000 other
+0 latePeriods 0`, exit 0; with `STEADYHAND_FLOOD_TEST_NO_CLOCK_BOUND=1` it printed the start
+line with ` TEST: no clock bound`, no end line, and was ended by SIGALRM (the shell said
+`Alarm clock`, exit 142); the supervisor's closing count after the two floods was 9000 refused
+messages, so that one had sent 5000 in its 2500 ms. One trial of the series with one flood in
+30 s came before the full series (VALID, 4000 of 4000 refused, the run not Failed).
+
+### Environment of the day
+
+| Item | Value |
+|---|---|
+| Date, revision | 2026-12-10, series started 13:21 UTC; code at `cdf97cb` plus this task's changes (the flooder, tools and documents only) |
+| Host | the laptop of the first table; Linux 5.15.167.4-microsoft-standard-WSL2; no other session was working in the repository; no restart that day |
+| QEMU | 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18), KVM nested under WSL2, 2 virtual CPUs, 1 GB |
+| Guest | QNX 8.0.0 x86_64, started fresh before the series (a boot other than the baseline's and the load series') |
+| Pipeline | priorities and CPUs of `docs/scheduling.md`; status lines and telemetry on |
+| Run length, floods | 120 s from the launcher's start; 10 floods a run, each 1990.6 to 1992.3 ms long, started 9.97 to 10.10 s apart, the first 11.97 to 12.12 s after the supervisor's start, the last ended 104.0 to 104.2 s after it |
+| Void rule | swap used above 1000 MB (this day's limit; standing limit 500 MB) or less than 1500 MB available, at either reading |
+
+Host memory per run, the `Mem:` and `Swap:` lines of `free -m` as they were (MB; Mem: total
+used free shared buff/cache available; Swap: total used free):
+
+```
+run1  started 2026-12-10T13:21:22Z  VALID, 10 floods
+  before Mem: 7614        4428        2053          13        1437        3185
+  before Swap:2048         875        1172
+  after Mem:  7614        4467        1048          13        2403        3146
+  after Swap: 2048         875        1172
+run2  started 2026-12-10T13:23:20Z  VALID, 10 floods
+  before Mem: 7614        4464        1044          13        2410        3149
+  before Swap:2048         875        1172
+  after Mem:  7614        4469        1033          13        2416        3144
+  after Swap: 2048         875        1172
+run3  started 2026-12-10T13:25:20Z  VALID, 10 floods
+  before Mem: 7614        4462        1033          13        2423        3151
+  before Swap:2048         875        1172
+  after Mem:  7614        4471        1018          13        2428        3142
+  after Swap: 2048         875        1172
+run4  started 2026-12-10T13:27:18Z  VALID, 10 floods
+  before Mem: 7614        4473        1010          13        2435        3140
+  before Swap:2048         875        1172
+  after Mem:  7614        4478         999          13        2440        3135
+  after Swap: 2048         875        1172
+run5  started 2026-12-10T13:29:16Z  VALID, 10 floods
+  before Mem: 7614        4468        1003          13        2447        3145
+  before Swap:2048         875        1172
+  after Mem:  7614        4528         937          13        2452        3085
+  after Swap: 2048         875        1172
+```
+
+`clock_probe` on this boot, no pipeline up: 1000 absolute 10 ms sleeps returned 0.34 to 1.28 ms
+late (median 0.42 ms); back-to-back clock readings 1 ns apart at the least, 10 ns in the
+median, 35 microseconds at the most.
+
+### Figures
+
+The per-run tables of every quantity and class are in `build/measure/events/report.md` and
+`host-gaps.md` (not kept in the repository). Here: every quantity over the five runs, the
+largest values per run, and table F.
+
+**Every quantity over all 5 valid runs, by class. QEMU guest times on a laptop, microseconds**
+
+| quantity | class | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 1 Force age | in a flood | 9953 | 1 | 2 | 25 | 221 | 1536 |
+| 1 Force age | after a flood | 5000 | 1 | 2 | 24 | 173 | 520 |
+| 1 Force age | between floods | 44974 | 1 | 2 | 17 | 193 | 701 |
+| 2a Force cadence at the source | in a flood | 9953 | 6518.7 | 9999.2 | 10252.6 | 11700.2 | 22236.2 |
+| 2a Force cadence at the source | after a flood | 5000 | 7839.7 | 9999.5 | 10255.4 | 10989.9 | 12045.0 |
+| 2a Force cadence at the source | between floods | 44974 | 4140.3 | 9999.0 | 10271.7 | 11531.7 | 29365.3 |
+| 2b Force cadence at the supervisor | in a flood | 9953 | 5987 | 9999 | 10256 | 12003 | 21788 |
+| 2b Force cadence at the supervisor | after a flood | 5000 | 7667 | 9999 | 10258 | 11074 | 12261 |
+| 2b Force cadence at the supervisor | between floods | 44969 | 3457 | 9999 | 10277 | 11711 | 29364 |
+| 3a Command gap, consecutive hops | gaps that touch no flood | 9451 | 46812 | 50000 | 50415 | 52201 | 55153 |
+| 3b Command gap across a dropped window | gaps that touch no flood | 116 | 198980 | 200027 | 200284 | 200720 | 200720 |
+| 3d Command gap across a flood | (touches a flood) | 2042 | 44224 | 49997 | 50448 | 51630 | 53469 |
+| 3c Window age at the send | in a flood | 1992 | 39 | 66 | 187 | 1683 | 2376 |
+| 3c Window age at the send | after a flood | 990 | 39 | 70 | 147 | 527 | 527 |
+| 3c Window age at the send | between floods | 8632 | 38 | 72 | 167 | 714 | 2996 |
+| 4a Command-to-application delay, every command | in a flood | 1994 | 209.8 | 4819.1 | 6056.0 | 8049.5 | 21704.1 |
+| 4a Command-to-application delay, every command | after a flood | 991 | 380.3 | 4800.6 | 6081.3 | 9399.1 | 9399.1 |
+| 4a Command-to-application delay, every command | between floods | 8629 | 101.8 | 4795.4 | 6007.2 | 7209.6 | 12560.5 |
+| 4b The same, commands that changed the target | in a flood | 0 | - | - | - | - | - |
+| 4b The same, commands that changed the target | after a flood | 0 | - | - | - | - | - |
+| 4b The same, commands that changed the target | between floods | 90 | 543.5 | 4812.6 | 6214.0 | 6214.0 | 6214.0 |
+| 5a Tick lateness: spacing minus the period | in a flood | 9958 | -2668 | 0 | 191 | 781 | 2269 |
+| 5a Tick lateness: spacing minus the period | after a flood | 5000 | -944 | -1 | 188 | 528 | 844 |
+| 5a Tick lateness: spacing minus the period | between floods | 44967 | -4681 | -1 | 194 | 548 | 25164 |
+| 5b Tick lateness: stamp minus a grid | in a flood | 9958 | -191 | -4 | 25990 | 26108 | 26834 |
+| 5b Tick lateness: stamp minus a grid | after a flood | 5000 | -190 | 1 | 25984 | 26109 | 26848 |
+| 5b Tick lateness: stamp minus a grid | between floods | 44967 | -196 | 1 | 26000 | 26115 | 26764 |
+
+**Largest value per run and class: force age / tick spacing / command-to-application delay (4a). QEMU guest times on a laptop, microseconds**
+
+| run | in a flood | after a flood | between floods |
+|---|---:|---:|---:|
+| run1 | 1536 / 12269 / 21704.1 | 155 / 10749 / 7448.5 | 687 / 11749 / 12560.5 |
+| run2 | 194 / 11368 / 1151.4 | 170 / 10844 / 9399.1 | 701 / 35164 / 10249.7 |
+| run3 | 168 / 11263 / 6434.0 | 520 / 10444 / 6087.4 | 587 / 10708 / 7209.6 |
+| run4 | 169 / 10781 / 6293.5 | 173 / 10618 / 7066.3 | 642 / 11245 / 9641.4 |
+| run5 | 689 / 10932 / 5802.9 | 515 / 10722 / 5860.5 | 423 / 14230 / 7416.7 |
+| baseline, unloaded (another boot, section above), all runs | 1538 / 16470 / 6349.9 (no classes) | | |
+
+**F Requests, log lines, event lines and status lines, by class, all 5 valid runs. QEMU guest times on a laptop; counts**
+
+| | in a flood | after a flood | between floods | whole runs |
+|---|---:|---:|---:|---:|
+| floods | 50 | | | 50 |
+| requests sent by the flooders | 199720 | | | 199720 |
+| requests refused (`EPERM`) | 199720 | | | 199720 |
+| periods a flooder came late to | 14 | | | 14 |
+| `REFUSED` lines in the supervisor's log | 199720 | 0 | 0 | 199720 |
+| changes of mode out of ACTIVE (supervisor's log) | 0 | 3 | 113 | 116 |
+| `@events` lines | 9024 | 3211 | 454 | 12689 |
+| entries of kind Refused in them | 144369 | 51321 | 0 | 195690 |
+| entries of other kinds in them | 0 | 3 | 454 | 457 |
+| `lost` ranges | 644 | 52 | 0 | 696 |
+| entries in `lost` ranges | 3712 | 318 | 0 | 4030 |
+| `lost` ranges across a run change | 0 | 0 | 0 | 0 |
+| `@status` lines | 9024 | 211 | 2007 | 11242 |
+| growth of `held` | 0 | 0 | 0 | 0 |
+| launcher lines `event request FAILED` | 0 | 0 | 0 | 0 |
+| launcher lines `status request FAILED` | 0 | 0 | 0 | 0 |
+
+**F Per run. QEMU guest times on a laptop; counts and bytes**
+
+| run | requests sent / refused | late periods | Refused entries delivered | entries in `lost` ranges | timer overruns | refused messages, supervisor's closing count | event requests throttled | last `held` | bytes of the launcher's `-l` file | bytes of `status-lines.txt` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| run1 | 39720 / 39720 | 14 | 38937 | 783 | 0 | 39720 | 0 | 0 | 3751989 | 1857329 |
+| run2 | 40000 / 40000 | 0 | 39173 | 827 | 0 | 40000 | 0 | 0 | 3814053 | 1902991 |
+| run3 | 40000 / 40000 | 0 | 39181 | 819 | 0 | 40000 | 0 | 0 | 3814053 | 1902759 |
+| run4 | 40000 / 40000 | 0 | 39199 | 801 | 0 | 40000 | 0 | 0 | 3814053 | 1903713 |
+| run5 | 40000 / 40000 | 0 | 39200 | 800 | 0 | 40000 | 0 | 0 | 3814053 | 1903922 |
+
+**Arrival on the host, all 5 runs, by class. Arrival on the host of lines from a QEMU guest on a laptop, milliseconds; the last three columns count the values above 250, 500 and 1000 ms**
+
+| quantity | class | count | median | 99th | 99.9th | largest | above 250 | above 500 | above 1000 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| H1 Telemetry gap | in a flood | 4722 | 21.0 | 22.3 | 25.5 | 147.6 | 0 | 0 | 0 |
+| H1 Telemetry gap | after a flood | 2382 | 21.0 | 22.1 | 24.0 | 24.9 | 0 | 0 | 0 |
+| H1 Telemetry gap | between floods | 21366 | 21.0 | 21.9 | 23.9 | 68.2 | 0 | 0 | 0 |
+| H2 Status gap | in a flood | 8082 | 12.0 | 43.8 | 258.1 | 292.3 | 43 | 0 | 0 |
+| H2 Status gap | after a flood | 1169 | 12.0 | 259.1 | 263.1 | 263.5 | 118 | 0 | 0 |
+| H2 Status gap | between floods | 1985 | 252.2 | 263.3 | 267.4 | 270.0 | 1393 | 0 | 0 |
+| H3 Frame-making gap | in a flood | 12804 | 6.9 | 12.6 | 21.1 | 47.5 | 0 | 0 | 0 |
+| H3 Frame-making gap | after a flood | 3551 | 20.9 | 22.0 | 22.6 | 24.4 | 0 | 0 | 0 |
+| H3 Frame-making gap | between floods | 23349 | 21.0 | 21.9 | 23.7 | 45.2 | 0 | 0 | 0 |
+| H4 Events lateness | in a flood | 8040 | 355.6 | 714.2 | 779.0 | 791.2 | 5680 | 1910 | 0 |
+| H4 Events lateness | after a flood | 3976 | 686.9 | 967.4 | 1011.9 | 1017.8 | 3976 | 3669 | 11 |
+| H4 Events lateness | between floods | 673 | 145.5 | 845.9 | 1030.0 | 1030.0 | 265 | 216 | 4 |
+| H5 Telemetry delay over the run's smallest | in a flood | 4722 | 168.2 | 712.0 | 735.0 | 739.9 | 1220 | 650 | 0 |
+| H5 Telemetry delay over the run's smallest | after a flood | 2382 | 164.1 | 746.9 | 759.5 | 762.5 | 645 | 334 | 0 |
+| H5 Telemetry delay over the run's smallest | between floods | 21371 | 183.2 | 673.4 | 797.6 | 809.0 | 6253 | 2786 | 0 |
+
+No run was `NOT CHECKED` by `tests/host_gaps.py`; one telemetry connection per run. Largest H1
+per run, in a flood / after / between, ms: run1 147.6 / 24.9 / 68.2, run2 23.6 / 22.2 / 45.2,
+run3 25.5 / 23.5 / 25.2, run4 22.8 / 22.4 / 24.5, run5 24.6 / 24.4 / 24.9. Largest H5 per run
+over the three classes: 809.0, 404.6, 287.6, 255.1, 244.5 ms.
+
+### What the figures say, as facts
+
+- All 199720 requests were refused, and the supervisor logged and counted every one. In 49 of
+  the 50 floods the flooder sent its 4000 requests with no late period; in one (run1, the
+  fifth flood) it came late to 14 periods and sent 3720.
+- No run Failed and no supervisor timer overrun was counted. In the 50 floods the supervisor
+  handled 196 to 200 force samples and 199 or 200 ticks per flood (9953 and 9958 in all) and 39
+  or 40 commands per flood: the classifier's commands went on through every flood (3d: 2042
+  gaps of 44.2 to 53.5 ms).
+- No change of mode out of ACTIVE falls in a flood. The 116 changes of the five runs are all on
+  the replay's own 5 s grid (each run's changes at one fixed remainder of 5000 ms, within
+  10 ms); the three "after a flood" are of that kind, in run3, whose last floods' 1000 ms
+  reached the grid.
+- Largest force age in a flood 1536 microseconds, after a flood 520, between floods 701
+  (baseline row: 1538). Largest tick spacing in a flood 12.27 ms, after a flood 10.84 ms,
+  between floods 35.16 ms (baseline: 16.47 ms). Largest command-to-application delay (4a) in a
+  flood 21.70 ms, after a flood 9.40 ms, between floods 12.56 ms (baseline: 6.35 ms).
+- The 1536 microseconds, the 21.70 ms and the 14 late periods are one flood, run1's fifth
+  (52.107 to 54.098 s after the supervisor's start). From 52.00 s, about 100 ms before that
+  flood's start, to 52.35 s hand-sim's samples came up to 22.2 ms apart, the supervisor handled
+  196 force samples in that flood instead of 199 or 200, and one burst of 20 refusals took
+  38.4 ms in the supervisor's log where the median burst of that flood took 0.61 ms; the ticks
+  in it were at most 12.27 ms apart. What stood in the way was not examined. Without that
+  flood the largest force age in a flood is 689 microseconds.
+- The 35.16 ms tick spacing is in run2, 16.48 s after the supervisor's start, 2.4 s after the
+  first flood's end and before the second: one spacing, between floods. Every later tick of
+  that run is about 25 ms behind the grid of 5b, which is why 5b's upper percentiles are near
+  26 ms in all three classes. Not examined; the baseline has such single spacings too.
+- The event ring lost entries in every flood. Of 199720 `Refused` entries the launcher
+  delivered 195690 in `@events` lines; 4030 are in 696 `lost` ranges (about 80 a flood, 2.0%).
+  The flood makes 2000 entries a second, the launcher reads at most one batch of 16 per 10 ms
+  loop (1600 a second), the ring holds 1024. The launcher's 457 delivered entries of other
+  kinds (mode changes, run start) are all outside the floods; whether an entry of another kind
+  was in a `lost` range cannot be read from a range and was not counted. No mode change fell
+  in a flood (previous point), so none was made there to be lost.
+- The launcher went on draining after each flood: 51321 `Refused` entries were written in the
+  1000 ms after a flood. Its events lateness as the bridge computes it (H4) was up to 791 ms
+  in a flood and up to 1018 ms after one.
+- `held` stayed 0 in every run: the launcher never skipped an event read because a line was
+  waiting for its reader. No `event request FAILED` and no failed status request.
+- Status lines: in a flood the launcher wrote a `@status` line in nearly every 10 ms loop,
+  because `refused` had changed (9024 lines in 50 floods, about 180 a flood against 8 in
+  2 s otherwise). H2 in a flood (median 12.0 ms) and H3 in a flood (median 6.9 ms) therefore
+  show that, not the 250 ms period.
+- Telemetry on the host: no H1 gap above 250 ms in any class; the largest, 147.6 ms, is in
+  run1's fifth flood. H5, arrival minus the guest's stamp over the run's smallest, moved by up
+  to 809 ms within a run (run1), in all three classes alike and with no gap in arrivals to
+  match; the unloaded series of "Arrival on the host" had 234 ms. Not examined.
+- Volume: one run's launcher `-l` file was 3.8 MB (3.75 to 3.81; about 0.38 MB a flood) in
+  `/dev/shmem`, its `status-lines.txt` 1.9 MB, of which about 1.5 MB `@events` lines; the
+  series left 51 MB under `build/measure/events/`.
+
+### Limits
+
+- Refused requests only: the flooder is not the supervisor's parent. A flood the supervisor
+  admits (ring reads, the 4 reads per tick limit) is not in this section.
+- One rate (20 requests every 10 ms), one sender, 2 s, one message type, no CPU load at the
+  same time, the flooder at RR 10 and not pinned. A sender at a higher priority, back-to-back
+  requests without a period, several senders or a longer flood were not run.
+- A refused request is not throttled: each costs the supervisor one ring entry and one printed
+  line at priority 40 on CPU 0. That is how the code is; this section records it and proposes
+  nothing. Any process in the guest can open the supervisor's name until the security policy
+  exists (T5h).
+- A `lost` range says how many entries were overwritten, not which kinds.
+- 50 floods in all, 10 a run, one day, one boot of the guest. "In a flood" has about 9950 force
+  samples and ticks, "after a flood" 5000: the largest value of a row is the largest seen in
+  that many, nothing more. No worst-case claim and no hardware claim.
+- The floods meet the replay's joins as they fall; nothing was aligned and nothing left out.
+- During a run the shell loop, its `sleep` and, ten times, `event_flood` run in the guest
+  beside the pipeline, started over a second ssh session; and the host reads about 2 MB of
+  launcher lines per run through ssh and the stamper instead of the baseline's 0.1 MB.
+- "Between floods" is not the baseline: it is the same run with a flood every 10 s. The
+  baseline figures quoted are from another boot of the guest earlier that day.
+- The class of a launcher line in table F is good to a few milliseconds (see above); the class
+  of a launcher line in H2 to H4 is good only to H5's spread, as in "Arrival on the host".
+- Host memory: every run had 875 MB of host swap in use, above the standing 500 MB limit and
+  inside the 1000 MB limit given for this day; available memory was 3.1 to 3.2 GB. What that
+  much swap in use does to the figures was not examined.
+- The limits of the baseline section hold here too.
+- No limit is chosen from this section (T5ie, T5if).

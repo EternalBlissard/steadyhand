@@ -42,7 +42,10 @@ Quantities, milliseconds:
 A run under the starvation load: every value goes to one of measure_report.py's three
 classes (in a load, after a load, between loads) by the guest time of the line that ends it.
 For a telemetry line that is its tNs; for a launcher line its arrival minus the run's clock
-offset, which is good only to H5's spread.
+offset, which is good only to H5's spread. A run under the event-request flood
+(qnx/measure.sh events): the same with that tool's flood windows and classes (in a flood, after
+a flood, between floods). In a flood the launcher writes a `@status` line whenever the
+supervisor's count of refused messages changed, so H2 and H3 there are not the 250 ms period.
 
 Per quantity and class, per run and over all runs in the figures: count, median, 99th and
 99.9th percentile (nearest rank), largest, and how many values are above 250, 500 and 1000
@@ -164,6 +167,7 @@ class Gaps:
         self.facts = {}
         self.across = []       # gaps across a new connection, ms
         self.loaded = False
+        self.kind = None       # "load" or "flood" for a run with windows
 
 
 def load_gaps(run_dir, loads=None):
@@ -182,6 +186,7 @@ def load_gaps(run_dir, loads=None):
 
     out = Gaps()
     out.loaded = loads is not None
+    out.kind = loads.kind if loads is not None else None
     offset = min(ns - t_ns for ns, _, _, t_ns in telemetry)
 
     def cls(guest_ns):
@@ -274,13 +279,15 @@ def build_tables(checked):
     keys = list(checked[0][1].facts)
     tables.append((f"Per run: lines and connections. {LABEL}",
                    ["run"] + keys, [[name] + [str(g.facts[k]) for k in keys] for name, g in checked]))
-    for loaded, group in ((False, [(n, g) for n, g in checked if not g.loaded]),
-                          (True, [(n, g) for n, g in checked if g.loaded])):
+    for kind in (None, "load", "flood"):
+        group = [(n, g) for n, g in checked if g.kind == kind]
+        loaded = kind is not None
         if not group:
             continue
-        total = f"all {len(group)} runs" + (" under the load" if loaded else "")
+        total = f"all {len(group)} runs" + (f" under the {kind}" if loaded else "")
+        classes = mr.classes_of(kind) if loaded else UNLOADED
         for key, title in QUANTITIES:
-            for cls, text in (mr.CLASSES if loaded else UNLOADED):
+            for cls, text in classes:
                 def pick(g, key=key, cls=cls):
                     return [x for x, _, c in g.values[key] if c == cls]
                 rows = [stat_row(name, pick(g)) for name, g in group]
@@ -291,7 +298,7 @@ def build_tables(checked):
             rows = []
             for name, g in group:
                 top = sorted(g.values[key], key=lambda v: -v[0])[:LARGEST]
-                rows += [[name, ms(x), f"{guest_ns / 1e9:.3f}"] + ([dict(mr.CLASSES)[c]] if loaded else [])
+                rows += [[name, ms(x), f"{guest_ns / 1e9:.3f}"] + ([dict(classes)[c]] if loaded else [])
                          for x, guest_ns, c in top]
             tables.append((f"{title}: each run's {LARGEST} largest. {LABEL}, milliseconds; guest time in "
                            "seconds of the guest's CLOCK_MONOTONIC (a launcher line's through the clock offset)",
