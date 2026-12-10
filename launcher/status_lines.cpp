@@ -35,16 +35,16 @@ bool add(char* buf, std::size_t size, std::size_t& at, const char* fmt, ...) {
 
 }  // namespace
 
-std::size_t formatStatus(const msg::StatusReply& r, std::uint64_t ms, std::uint64_t held, char* buf,
-                         std::size_t size) {
+std::size_t formatStatus(const msg::StatusReply& r, std::uint64_t ms, std::uint64_t held, std::uint32_t classifier,
+                         char* buf, std::size_t size) {
     const unsigned fail = static_cast<unsigned>(r.failReason);
     std::size_t at = 0;
     const bool ok = add(buf, size, at,
                         "@status {\"v\":1,\"ms\":%" PRIu64 ",\"tickMs\":%" PRIu32 ",\"source\":\"RecordedEmg\","
                         "\"runId\":%" PRIu32 ",\"run\":\"%s\",\"failReason\":\"%s\",\"mode\":\"%s\","
-                        "\"target\":%" PRIu32 ",\"refused\":%" PRIu32 ",\"held\":%" PRIu64 "}\n",
+                        "\"target\":%" PRIu32 ",\"refused\":%" PRIu32 ",\"held\":%" PRIu64 ",\"classifier\":%" PRIu32 "}\n",
                         ms, params::tickMs, r.runId, runName(r.run), fail < 6 ? kFailNames[fail] : "?",
-                        r.mode < 4 ? kModeNames[r.mode] : "?", r.target, r.unauthorized, held);
+                        r.mode < 4 ? kModeNames[r.mode] : "?", r.target, r.unauthorized, held, classifier);
     return ok ? at : 0;
 }
 

@@ -11,7 +11,14 @@
 #                        --restart-command; the bridge adds the run id as one word it wrote
 #                        itself from a number. The id must be 1 to 10 digits, else exit 2 and
 #                        nothing is sent. Exit status is faultctl's: 0 accepted, 1 rejected,
-#                        3 no launcher or no answer (255: ssh failed).
+#                        3 no launcher or no answer (255: ssh failed). faultctl's one line
+#                        (accepted, or rejected: <reason>) is on stdout.
+#   qnx/run.sh fault <action> <runId> [<classifier>]
+#                        `faultctl <action> <runId> [<classifier>]` in the guest: one fault
+#                        request. This is the bridge's --fault-command. <action> is one of
+#                        kill-classifier, freeze-classifier (both with the classifier's
+#                        number), noise, flatline (both without); the numbers 1 to 10 digits;
+#                        else exit 2 and nothing is sent. Output and exit status as restart.
 #   qnx/run.sh stop      SIGTERM to that launcher: it stops the pipeline and exits. No
 #                        launcher is not an error.
 #
@@ -43,7 +50,7 @@ COPY_TRIES=8        # see the copy below
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
 usage() {
-    echo "usage: run.sh start|restart <runId>|stop" >&2
+    echo "usage: run.sh start|restart <runId>|fault <action> <runId> [<classifier>]|stop" >&2
     exit 2
 }
 
@@ -52,6 +59,26 @@ restart)
     [ $# -eq 2 ] || usage
     [[ "$2" =~ ^[0-9]{1,10}$ ]] || usage
     guest "cd $GUEST_DIR && ./faultctl restart $2"
+    exit $?
+    ;;
+fault)
+    # The action is matched here against the four names and written again from this script's
+    # own text; the numbers are digits only. Nothing else reaches the guest's shell.
+    case "${2:-}" in
+    kill-classifier) action=kill-classifier; words=4 ;;
+    freeze-classifier) action=freeze-classifier; words=4 ;;
+    noise) action=noise; words=3 ;;
+    flatline) action=flatline; words=3 ;;
+    *) usage ;;
+    esac
+    [ $# -eq $words ] || usage
+    [[ "$3" =~ ^[0-9]{1,10}$ ]] || usage
+    if [ $words -eq 4 ]; then
+        [[ "$4" =~ ^[0-9]{1,10}$ ]] || usage
+        guest "cd $GUEST_DIR && ./faultctl $action $3 $4"
+    else
+        guest "cd $GUEST_DIR && ./faultctl $action $3"
+    fi
     exit $?
     ;;
 stop)
@@ -112,13 +139,14 @@ fi
 # `cat` goes on reading: with nobody reading, ssh would end and the launcher would be killed
 # by its next "@" line (SIGPIPE) without stopping its children.
 printf -v RESTART '%q restart' "$ROOT/qnx/run.sh"
+printf -v FAULT '%q fault' "$ROOT/qnx/run.sh"
 mkdir -p host/sessions || exit 1
 RECORDING="host/sessions/$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 trap '' INT
 guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.log -k launcher.children -b . -f replay_p18.emg -j replay_p18.joins -t 10.0.2.2:9200" | (
     # The braces keep bash's own "Terminated" for the bridge off the terminal; the bridge's
     # stderr stays on it. Status 143: stopped by finish() below, nothing to say or do.
-    { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" --record "$RECORDING" 2>&3; status=$?; } 3>&2 2>/dev/null
+    { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" --fault-command "$FAULT" --record "$RECORDING" 2>&3; status=$?; } 3>&2 2>/dev/null
     if [ $status -ne 143 ]; then
         echo "run        bridge ended (status $status); stopping the run" >&2
         kill -TERM $$ 2>/dev/null

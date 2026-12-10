@@ -555,6 +555,10 @@ const EVENT_SCRIPT = [
 ];
 const SCRIPT_WAITS_AT = 10;    // live playback stays on this entry until the restart button is pressed
 
+// PROVISIONAL, not chosen from a measurement: after a restart the bridge sent (202), the page
+// waits this long, on its own clock from the press, for a larger run id to be Running. It is
+// above the bridge's limit for the command (5 s).
+const RESTART_WAIT_MS = 6000;
 const STALE_AFTER_MS = 1000;   // chosen value, equal to the bridge's RESTART_STATUS_MAX_AGE_MS; margin: docs/qemu-timing.md, Limits chosen
 const MODE_CUE_MS = 1200;      // DD-11: 200 ms colour change, then the outline holds for 1 s
 const TICK_MS = 250;
@@ -778,8 +782,10 @@ const view = {
   modeChangedAt: null,   // arrival time of the last confirmed frame whose mode differed from the one before
   connected: false,
   trial: null,           // run id of the newest run seen Running
-  restartPending: null,  // { failedRunId } from the button press until the new run is Running
-  restartRefused: null,  // live feed only: { runId, reason } of a restart the bridge did not send
+  restartPending: null,  // { failedRunId, at, sent } from the button press until the new run is Running;
+                         // at: the press on the page's clock; sent: the bridge answered 202 (live feed only)
+  restartRefused: null,  // live feed only: { runId, label, reason } of a restart that brought no new run:
+                         // not sent by the bridge, rejected by the launcher, or sent and nothing came
   feed: "none",          // live feed only: a key of FEED_WORDS
 };
 let clock = () => performance.now();
@@ -841,6 +847,14 @@ function render(nowMs) {
   const f = view.frame;
   const source = sourceState(nowMs);
   const ageS = f ? Math.floor((nowMs - view.frameAt) / 1000) : 0;
+  // A restart that was sent and brought no new run within the limit: the wait ends here, in
+  // words. Nothing is sent again; the button follows its usual rule.
+  if (view.restartPending !== null && view.restartPending.sent &&
+      nowMs - view.restartPending.at >= RESTART_WAIT_MS) {
+    view.restartRefused = { runId: view.restartPending.failedRunId, label: "restart sent",
+                            reason: "no new run after " + RESTART_WAIT_MS / 1000 + " s" };
+    view.restartPending = null;
+  }
   const pending = view.restartPending !== null;
   const noSup = LIVE_FEED && (f === null || f.sup === null);
   // The supervisor's status has its own age: what the bridge measured plus the frame's age here.
@@ -919,7 +933,7 @@ function renderSim(sim, source, noSup) {
   }
   if (f && f.skipped > 0) rows.push(["snapshots skipped by the simulator", String(f.skipped)]);
   if (f && f.bad > 0) rows.push(["lines dropped as bad", String(f.bad)]);
-  if (view.restartRefused !== null) rows.push(["restart not sent", view.restartRefused.reason]);
+  if (view.restartRefused !== null) rows.push([view.restartRefused.label, view.restartRefused.reason]);
   const key = JSON.stringify(rows);
   if (key === diagShown) return;
   diagShown = key;
@@ -929,22 +943,30 @@ function renderSim(sim, source, noSup) {
 // The restart action, live feed only: one POST /restart to the bridge with the run id the
 // button was pressed on. The bridge decides whether the launcher is signalled (host/bridge.py)
 // and answers 202 only when it was. Called from requestRestart() and nowhere else: not when the
-// stream opens again, not from a timer, never a second time for one press. 202: nothing more,
-// the pending state lasts until a larger run id is Running. Any other answer, or none: the
-// pending state ends and a diagnostics row says why, until the next press or another run id.
+// stream opens again, not from a timer, never a second time for one press. 202: the pending
+// state lasts until a larger run id is Running, at most RESTART_WAIT_MS from the press
+// (render() ends it then, with the row "restart sent"). Any other answer, or none: the pending
+// state ends and a diagnostics row says why, until the next press or another run id: "restart
+// rejected" with the launcher's reason when the bridge passed one on, else "restart not sent".
 // Scripted and ?frame pages send nothing.
 function sendControl(action) {
   if (!LIVE_FEED || action !== "restart") return;
   const runId = view.restartPending.failedRunId;
-  const refused = (reason) => {
-    if (view.restartPending !== null && view.restartPending.failedRunId === runId) view.restartPending = null;
-    view.restartRefused = { runId, reason };
+  const mine = () => view.restartPending !== null && view.restartPending.failedRunId === runId;
+  const refused = (reason, label) => {
+    if (mine()) view.restartPending = null;
+    view.restartRefused = { runId, label: label || "restart not sent", reason };
     render(clock());
   };
   fetch("/restart", { method: "POST", body: JSON.stringify({ runId }) })
     .then((reply) => {
-      if (reply.status === 202) return;
-      return reply.json().then((answer) => refused(String(answer.reason)), () => refused("request failed"));
+      if (reply.status === 202) {
+        if (mine()) view.restartPending.sent = true;
+        return;
+      }
+      return reply.json().then(
+        (answer) => refused(String(answer.reason), answer.result === "rejected" ? "restart rejected" : ""),
+        () => refused("request failed"));
     }, () => refused("request failed"));
 }
 
@@ -952,7 +974,7 @@ function requestRestart() {
   const now = clock();
   render(now);
   if ($("restart").disabled) return;
-  view.restartPending = { failedRunId: view.frame.runId };
+  view.restartPending = { failedRunId: view.frame.runId, at: now, sent: false };
   view.restartRefused = null;
   sendControl("restart");
   render(now);

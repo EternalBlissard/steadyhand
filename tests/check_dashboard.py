@@ -749,11 +749,16 @@ def live_problems(chrome):
     work = tempfile.TemporaryDirectory(prefix="dashboard-restart-")
     sent_file = Path(work.name) / "sent"
     script = Path(work.name) / "restart.py"
-    script.write_text("import sys\nopen(sys.argv[1], 'a').write('restart\\n')\n")
+    reject_file = Path(work.name) / "reject"     # while it exists the command plays a launcher's rejection
+    script.write_text("import os, sys\n"
+                      "if os.path.exists(sys.argv[2]):\n"
+                      "    print('rejected: ' + open(sys.argv[2]).read())\n"
+                      "    sys.exit(1)\n"
+                      "open(sys.argv[1], 'a').write('restart\\n')\nprint('accepted')\n")
     sent = lambda: sent_file.read_text().count("\n") if sent_file.exists() else 0
     bridge = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
                                "--http-port", "0", "--launcher-lines", "-", "--restart-command",
-                               f"'{sys.executable}' '{script}' '{sent_file}'"], stdin=subprocess.PIPE,
+                               f"'{sys.executable}' '{script}' '{sent_file}' '{reject_file}'"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     browser = sender = launcher = None
     try:
@@ -917,7 +922,7 @@ def live_problems(chrome):
                                    force=310, limit=300, driven=True)
                 sender.start()
                 launcher = Launcher(bridge.stdin, runId=4, run="Failed", failReason="ForceStale", mode="HOLD_SAFE",
-                                    target=2, refused=0, held=0)
+                                    target=2, refused=0, held=0, classifier=1)
                 launcher.start()
                 # [runId, seq, tick, kind, code, a, b]: run started; EnteredHold, ACTIVE to HOLD_SAFE
                 launcher.events([[4, 1, 1000, 2, 0, 12, 0], [4, 2, 1010, 1, 0, 0, 1]])
@@ -986,7 +991,7 @@ def live_problems(chrome):
                 # pressed on, none when the stream opens again, a refusal shown in words.
                 press = "document.getElementById('restart').click()"
                 rows = lambda p: [r["text"] for r in p["events"]]
-                refusals = lambda p: [r for r in p["diagnostics"] if r[0] == "restart not sent"]
+                refusals = lambda p: [r for r in p["diagnostics"] if r[0].startswith("restart ")]
 
                 step = "restart pressed"
                 cdp.call("Runtime.evaluate", expression=press)
@@ -1042,6 +1047,43 @@ def live_problems(chrome):
                 p = wait(step + " (failed, row kept)", lambda p: p["restartDisabled"] is False)
                 same(step, "refusal row kept on the same run", len(refusals(p)), 1)
 
+                # The launcher rejects: its reason is shown as the launcher's, and the run may be
+                # asked for again.
+                step = "restart rejected by the launcher"
+                reject_file.write_text("no fresh status")
+                cdp.call("Runtime.evaluate", expression=press)
+                p = wait(step, lambda p: refusals(p) == [["restart rejected", "no fresh status"]])
+                same(step, "restart-pending class", "restart-pending" in p["classes"], False)
+                same(step, "restart disabled", p["restartDisabled"], False)
+                same(step, "restarts sent", sent(), 1)
+                reject_file.unlink()
+
+                # A restart that is sent and brings no new run: WAITING ends after RESTART_WAIT_MS on
+                # the page's clock, in words; nothing is sent again, and a second press for that
+                # run is refused by the bridge.
+                step = "restart sent, no new run"
+                cdp.call("Runtime.evaluate", expression=press)
+                pressed = time.monotonic()
+                p = wait(step + " (waiting)", lambda p: "restart-pending" in p["classes"] and sent() == 2)
+                same(step, "run line", p["status"]["run-line"]["text"], "WAITING: reset not yet confirmed")
+                same(step, "no row while waiting", refusals(p), [])
+                time.sleep(max(0, pressed + 4.0 - time.monotonic()))
+                p = probe()
+                same(step, "still waiting after 4 s", "restart-pending" in p["classes"], True)
+                p = wait(step, lambda p: refusals(p) != [])
+                same(step, "ended at 6 s", 5.5 <= time.monotonic() - pressed <= 7.5, True)
+                same(step, "row", refusals(p), [["restart sent", "no new run after 6 s"]])
+                same(step, "restart-pending class", "restart-pending" in p["classes"], False)
+                same(step, "run line", p["status"]["run-line"]["text"].startswith("FAILED: "), True)
+                same(step, "restart disabled", p["restartDisabled"], False)
+                time.sleep(1.0)
+                same(step, "restarts sent", sent(), 2)
+                shot("state-live-restart-no-new-run.png")
+                cdp.call("Runtime.evaluate", expression=press)
+                p = wait(step + " (second press)",
+                         lambda p: refusals(p) == [["restart not sent", "restart already sent for run 5"]])
+                same(step, "restarts sent after a second press", sent(), 2)
+
                 step = "supervisor status stale"
                 launcher.stop()         # no more status lines; telemetry goes on
                 launcher = None
@@ -1082,7 +1124,8 @@ def live_problems(chrome):
     shown = (f"{len(FONT_FACES)} faces loaded through the bridge, both families drawn | {RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
              f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
              f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | Tab key: source bar, restart, six faults | announced without ages | restart pressed: 1 sent, WAITING, none "
-             f"on reopen | Trial 5 started | refused: run 5 is not failed | then status stale, last confirmed")
+             f"on reopen | Trial 5 started | refused: run 5 is not failed | rejected by the launcher: no fresh status | "
+             f"restart sent · no new run after 6 s, 2 sent, second press refused | then status stale, last confirmed")
     return bad, shown
 
 

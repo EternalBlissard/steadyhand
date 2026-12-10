@@ -3,7 +3,7 @@
 
     bridge.py [--telemetry-port 9200] [--http-port 8600] [--source RecordedEmg|Fixture]
               [--launcher-lines -] [--restart-command "<program> [argument ...]"]
-              [--record FILE]
+              [--fault-command "<program> [argument ...]"] [--record FILE]
     bridge.py --replay FILE [--http-port 8600]
 
 Listens on 127.0.0.1 for the telemetry connection of hand-sim (hand-sim/telemetry.h), serves
@@ -34,8 +34,8 @@ line, escaped, with its whole length when it was cut. The ninth drop gives one l
 further drops are only counted; after that nothing more is written about drops.
 
 HTTP side. GET / and /dashboard.html give the page, GET /stream the event stream, POST /restart
-asks for a restart (below). Nothing else is served and no other request changes the bridge's
-state.
+asks for a restart and POST /fault/<name> for one of four faults (both below). Nothing else is
+served and no other request changes the bridge's state.
 
 Restart. POST /restart with the body {"runId":N} (at most 64 bytes, N a count) is the page's
 "Restart simulated trial" for the run the button was pressed on. An Origin header, when there
@@ -51,9 +51,12 @@ browser reached it through a forwarded port of this machine. The answer is JSON,
        "launcher output ended", "no fresh supervisor status", "run N is not the current run",
        "run N is not failed", "restart already sent for run N". Nothing is run.
   400  the body is not as above; 403 a foreign Origin. Nothing is run.
-  502  the command could not be started, exited non-zero or took longer than 5 s ("restart
-       command failed"); N may be asked for again. A request the launcher rejected ends here
-       too: the command's exit status is then 1.
+  200  the command was run and the launcher rejected the request: the command's first line
+       was "rejected: <text>" and its exit status 1. The answer is
+       {"sent":true,"result":"rejected","reason":"<text>"}, the launcher's words as for a
+       fault (below); N may be asked for again.
+  502  the command could not be started, took longer than 5 s or ended in any other way
+       ("restart command failed"); N may be asked for again.
 
 N is only ever compared as a number. The command is the text of --restart-command split into
 words once, at the start, and run without a shell, with one word added at its end: N written
@@ -66,6 +69,49 @@ The rules above are a first filter in code that is not trusted. The launcher dec
 checks the run id and that the run is Failed against the supervisor's status itself
 (launcher/lifecycle.cpp), and sends at most one restart per run id.
 
+Faults. Four routes and no other path under /fault/ (any other: 404, nothing run):
+
+    POST /fault/kill-classifier    {"runId":N,"classifier":N}
+    POST /fault/freeze-classifier  {"runId":N,"classifier":N}
+    POST /fault/noise              {"runId":N}
+    POST /fault/flatline           {"runId":N}
+
+Body and Origin rule as for /restart: exactly these keys, counts, at most 64 bytes. The answer
+is JSON, {"sent":bool,"result":"accepted|rejected|no answer|refused","reason":"..."}:
+
+  202  accepted: the command's first line was "accepted" and its exit status 0.
+  200  rejected: first line "rejected: <text>", exit status 1, <text> 1 to 80 printable ASCII
+       characters. "reason" is <text> unchanged; it is not matched against a list.
+  504  no answer: anything else. "reason" is "time limit" (the command was killed after 5 s),
+       "command not started", or the command's first line cut to 80 characters, unprintable
+       ones as "?" ("exit status N, no output" when there is none). The request may have
+       reached the launcher: "sent" is true and the bridge does not say that nothing happened.
+  409  refused by the bridge, "sent" false, nothing run; "reason" names the first that fails:
+       "telemetry replay", "no control route" (no --fault-command), "launcher output ended",
+       "no fresh supervisor status" (older than 1000 ms), "run N is not the current run",
+       "run N is not running", for the two classifier routes "no classifier" (the status line
+       says 0) and "classifier C is not the current classifier", and "another request is
+       waiting for its answer".
+  400  the body is not as above; 403 a foreign Origin ("result" is "refused"). Nothing is run.
+
+One at a time. The bridge has at most one fault request open, all four routes and every page
+client together, from before its command starts until that command ended or was killed at the
+limit. A restart is not counted. Nothing is remembered afterwards: the same fault may be asked
+for again.
+
+The command is the text of --fault-command split into words once and run without a shell, its
+stdin from nowhere, with words added at its end: the action, from the bridge's own table of
+the four names (never text of the request path), then the run id and, for the two classifier
+routes, the classifier's number, each written again from the number (str(int)). qnx/run.sh
+gives "<path>/qnx/run.sh fault", which runs `faultctl <action> ...` in the guest. At most the
+first 200 bytes of the command's stdout are looked at.
+
+Never kept, never sent again. A request is run inside its own POST or not at all: there is no
+queue and no retry, nothing is sent when a page client connects or connects again, and nothing
+by a timer. A client that goes away before the answer changes nothing: the command ends by
+itself and the open request is released. As for a restart these rules are a first filter; the
+launcher decides (launcher/lifecycle.cpp, verdict()).
+
 Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
 
     {"v":1,"connected":true,"replay":false,"source":"RecordedEmg",
@@ -73,7 +119,7 @@ Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
             "targets":[5],"force":N,"limit":N,"driven":bool,"object":N|null},
      "sup":null|{"runId":N,"run":"...","failReason":"None|ForceStale|...",
                  "mode":"ACTIVE|HOLD_SAFE|RELAX_SAFE|RECOVERING","target":N,"refused":N,"held":N,
-                 "ageMs":N},
+                 "classifier":N,"ageMs":N},
      "skipped":N,"bad":N}
 
   sim    the simulator's own values from the newest line; "run" spelled as in
@@ -81,6 +127,8 @@ Frame, v1 of the bridge-to-page contract (one "data:" line of JSON):
   sup    the supervisor's status from the newest "@status" line, spelled as the launcher
          spells it; null until the first one. ageMs: bridge clock since that line arrived.
          Mode and fail reason are never derived from telemetry; there is no prediction.
+         classifier: the number a kill or freeze request must name, as the launcher gave
+         it; 0: there is no classifier now. Never counted or guessed by the bridge.
   source the launcher's, once it sent a status line; --source before that
   skipped  hand-sim's own count from the newest line: snapshots its force loop could not
            hand to its telemetry thread. Since that hand-sim started.
@@ -147,7 +195,7 @@ Dropped lines are not recorded; every frame carries "bad". A write error ends th
 with one line on stderr; the live page goes on.
 
 Replay, with --replay FILE. The bridge opens no telemetry socket and reads no stdin; --record,
---launcher-lines and --restart-command beside --replay end it with status 2. The file is read
+--launcher-lines, --restart-command and --fault-command beside --replay end it with status 2. The file is read
 whole before the page address is printed. A first line that is not the start line of "rec" 1
 ends the bridge with a message, status 2. A later line that is not one of the lines above is
 skipped, counted and reported on stderr with its line number (the first 8; then the count);
@@ -162,9 +210,9 @@ nothing is measured again. A replay sends what was recorded: it repairs, reorder
 nothing. After the last line only ": idle" goes out, and the page ages into
 "TELEMETRY REPLAY · STALE <n> s" by itself.
 
-No action in replay. POST /restart answers 409, reason "telemetry replay", whatever the body
-(a foreign Origin is still 403 first); nothing is run. A route for fault requests, when there
-is one, must answer the same way.
+No action in replay. POST /restart and the four fault routes answer 409, reason "telemetry
+replay", whatever the body (a foreign Origin is still 403 first); nothing is run. A frame
+recorded before "classifier" existed goes out as recorded, without it.
 
 Standard library only.
 """
@@ -208,8 +256,9 @@ REPORT_CHARS = 200       # at most this much of a dropped line in its report
 FRAME_KEYS = ("v", "connected", "replay", "source", "sim", "sup", "skipped", "bad")
 MARKS = ("telemetry connected", "telemetry ended", "launcher output ended")
 
-STATUS_KEYS = ("v", "ms", "tickMs", "source", "runId", "run", "failReason", "mode", "target", "refused", "held")
-STATUS_COUNTERS = ("ms", "tickMs", "runId", "target", "refused", "held")
+STATUS_KEYS = ("v", "ms", "tickMs", "source", "runId", "run", "failReason", "mode", "target", "refused", "held",
+               "classifier")
+STATUS_COUNTERS = ("ms", "tickMs", "runId", "target", "refused", "held", "classifier")
 EVENTS_KEYS = ("v", "ms", "runId", "run", "more", "lost", "next", "e")
 RUNS = ("WaitingForForce", "Running", "Failed")                 # msg::Run
 FAIL_REASONS = ("None", "ForceStale", "ForceOrder", "ForceTimestamp", "ForceRange", "ForceMalformed")
@@ -232,6 +281,20 @@ LAUNCHER_LINE_LIMIT = 65536  # a launcher line is read in pieces of at most this
 RESTART_STATUS_MAX_AGE_MS = 1000   # a status older than this allows no restart; chosen value, margin: docs/qemu-timing.md, Limits chosen
 RESTART_COMMAND_LIMIT_S = 5.0
 RESTART_BODY_MAX = 64
+
+# PROVISIONAL: not chosen from a measurement. The command is killed at this limit; the page's
+# own wait for an answer must stay above it.
+FAULT_COMMAND_LIMIT_S = 5.0
+FAULT_OUTPUT_MAX = 200       # bytes of the command's stdout that are looked at
+FAULT_REASON_MAX = 80        # characters of a reason that are passed on
+# Request path: (the action word the command gets, the body's keys). The word comes from here.
+FAULT_ROUTES = {
+    "/fault/kill-classifier": ("kill-classifier", ("runId", "classifier")),
+    "/fault/freeze-classifier": ("freeze-classifier", ("runId", "classifier")),
+    "/fault/noise": ("noise", ("runId",)),
+    "/fault/flatline": ("flatline", ("runId",)),
+}
+FAULT_CODES = {"accepted": 202, "rejected": 200, "no answer": 504}
 
 DOWN = b'data: {"v":1,"connected":false}\n\n'
 DOWN_REPLAY = b'data: {"v":1,"connected":false,"replay":true}\n\n'
@@ -400,7 +463,7 @@ def late_ms(history, now_ms, delay_ms):
 def make_sup(status, age_ms):
     return {"runId": status["runId"], "run": status["run"], "failReason": status["failReason"],
             "mode": status["mode"], "target": status["target"], "refused": status["refused"],
-            "held": status["held"], "ageMs": age_ms}
+            "held": status["held"], "classifier": status["classifier"], "ageMs": age_ms}
 
 
 def own_origin(origin, host):
@@ -435,15 +498,72 @@ def restart_verdict(sup, age_ms, launcher_open, asked, sent_ids):
     return None
 
 
-def run_command(words):
-    """Runs the restart command. True when it exited 0 within the limit. It gets none of the
-    bridge's stdin (the launcher's lines) and its stdout goes nowhere."""
+def fault_verdict(sup, age_ms, launcher_open, asked, classifier, busy):
+    """Why no fault request may be sent for run id `asked`, in words, or None when one may.
+    `sup`, `age_ms`, `launcher_open` as in restart_verdict(); `classifier`: the number the
+    request names, None for a request that names none; `busy`: a fault request is open."""
+    if not launcher_open:
+        return "launcher output ended"
+    if sup is None or age_ms > RESTART_STATUS_MAX_AGE_MS:
+        return "no fresh supervisor status"
+    if sup["runId"] != asked:
+        return f"run {asked} is not the current run"
+    if sup["run"] != "Running":
+        return f"run {asked} is not running"
+    if classifier is not None:
+        if sup["classifier"] == 0:
+            return "no classifier"
+        if sup["classifier"] != classifier:
+            return f"classifier {classifier} is not the current classifier"
+    if busy:
+        return "another request is waiting for its answer"
+    return None
+
+
+def run_command(words, limit_s=RESTART_COMMAND_LIMIT_S):
+    """Runs a control command: (exit status, first line of its stdout), or (None, "time
+    limit") when it was killed at `limit_s`, or (None, "command not started"). The command
+    gets none of the bridge's stdin (the launcher's lines). It runs in a process group of its
+    own, and at the limit the whole group is killed: a child of the command (ssh) would
+    otherwise keep the pipe open. Of the output only the first FAULT_OUTPUT_MAX bytes count."""
     try:
-        done = subprocess.run(words, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              timeout=RESTART_COMMAND_LIMIT_S)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return done.returncode == 0
+        proc = subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
+    except (OSError, ValueError):
+        return None, "command not started"
+    try:
+        out = proc.communicate(timeout=limit_s)[0]
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:    # something outside the group holds the pipe: not waited for
+            proc.stdout.close()
+        return None, "time limit"
+    text = out[:FAULT_OUTPUT_MAX].decode("ascii", "replace")
+    return proc.returncode, text.split("\n", 1)[0].rstrip("\r")
+
+
+def printable(char):
+    return " " <= char <= "~"
+
+
+def launcher_answer(status, line):
+    """What a control command's end says: ("accepted", ""), ("rejected", the launcher's
+    reason as received) or ("no answer", why). `status`, `line`: as run_command() gives them;
+    faultctl's lines are in faultctl/main.cpp."""
+    if status is None:
+        return "no answer", line
+    if status == 0 and line == "accepted":
+        return "accepted", ""
+    if status == 1 and line.startswith("rejected: "):
+        text = line[len("rejected: "):]
+        if 1 <= len(text) <= FAULT_REASON_MAX and all(printable(char) for char in text):
+            return "rejected", text
+    said = "".join(char if printable(char) else "?" for char in line[:FAULT_REASON_MAX])
+    return "no answer", said or f"exit status {status}, no output"
 
 
 def item_span(item):
@@ -603,7 +723,8 @@ class Feed:
     """The newest accepted lines, the event store and the counters, shared by the telemetry
     reader, the launcher-line reader and the page clients. Everything is guarded by `changed`."""
 
-    def __init__(self, source, restart_command=None, report_to=None, recorder=None, replay=False):
+    def __init__(self, source, restart_command=None, report_to=None, recorder=None, replay=False,
+                 fault_command=None):
         self.changed = threading.Condition()
         self.report_to = sys.stderr if report_to is None else report_to   # reports of dropped lines
         self.report_lock = threading.Lock()   # one report is one whole write
@@ -611,6 +732,8 @@ class Feed:
         self.restart_command = restart_command   # words of the command, or None: no control route
         self.launcher_open = False   # the launcher's output is being read and has not ended
         self.restarted = set()       # run ids a restart was sent for, or is being sent for
+        self.fault_command = fault_command       # words of the command, or None: no control route
+        self.fault_open = False      # a fault request's command is running
         self.connected = False
         self.drops = 0          # telemetry connections that ended
         self.line = None
@@ -810,7 +933,8 @@ class Feed:
 
     def restart(self, asked, run=run_command, clock=time.monotonic):
         """The page's restart for run id `asked`: (HTTP status, reason). Runs the command at
-        most once per run id that it succeeded for."""
+        most once per run id that it succeeded for. 200: the launcher rejected the request and
+        the reason is the launcher's."""
         with self.changed:
             if self.replay:
                 return 409, "telemetry replay"
@@ -821,11 +945,42 @@ class Feed:
             if reason is not None:
                 return 409, reason
             self.restarted.add(asked)    # before the command runs: a second request cannot pass
-        if run(self.restart_command + [str(int(asked))]):
+        result, reason = launcher_answer(*run(self.restart_command + [str(int(asked))]))
+        if result == "accepted":
             return 202, ""
         with self.changed:
             self.restarted.discard(asked)
+        if result == "rejected":
+            return 200, reason
         return 502, "restart command failed"
+
+    def fault(self, action, asked, classifier=None, run=None, clock=time.monotonic):
+        """One fault request of the page: (HTTP status, result, reason). `action`: a word of
+        FAULT_ROUTES; `classifier`: the number the request names, or None. The command runs
+        inside this call or not at all, and one at a time for the whole bridge."""
+        with self.changed:
+            if self.replay:
+                return 409, "refused", "telemetry replay"
+            if self.fault_command is None:
+                return 409, "refused", "no control route"
+            age_ms = (clock() - self.status_at) * 1000
+            reason = fault_verdict(self.status, age_ms, self.launcher_open, asked, classifier, self.fault_open)
+            if reason is not None:
+                return 409, "refused", reason
+            self.fault_open = True
+        words = self.fault_command + [action, str(int(asked))]
+        if classifier is not None:
+            words.append(str(int(classifier)))
+        try:
+            if run is None:
+                answer = run_command(words, FAULT_COMMAND_LIMIT_S)
+            else:
+                answer = run(words)
+        finally:
+            with self.changed:
+                self.fault_open = False
+        result, reason = launcher_answer(*answer)
+        return FAULT_CODES[result], result, reason
 
     def _sup(self, now):
         return None if self.status is None else make_sup(self.status, max(0, round((now - self.status_at) * 1000)))
@@ -956,31 +1111,44 @@ def make_handler(feed):
 
         def do_POST(self):
             self.close_connection = True    # whatever was sent as a body is not read further
-            if self.path != "/restart":
+            fault = FAULT_ROUTES.get(self.path)     # the path is only ever compared
+            if self.path != "/restart" and fault is None:
                 self.send_error(404)
                 return
+            refused = "refused" if fault is not None else None
             if not own_origin(self.headers.get("Origin"), self.headers.get("Host")):
-                self.answer(403, "foreign origin")
+                self.answer(403, "foreign origin", refused)
                 return
             if feed.replay:     # no action in replay, whatever the body
-                self.answer(409, "telemetry replay")
+                self.answer(409, "telemetry replay", refused)
                 return
+            keys = ("runId",) if fault is None else fault[1]
             asked = None
             try:
                 length = int(self.headers.get("Content-Length", ""))
                 if 0 < length <= RESTART_BODY_MAX:
                     body = json.loads(self.rfile.read(length))
-                    if isinstance(body, dict) and set(body) == {"runId"} and is_count(body["runId"]):
-                        asked = body["runId"]
+                    if isinstance(body, dict) and set(body) == set(keys) and all(is_count(body[key]) for key in keys):
+                        asked = body
             except (ValueError, OSError):
                 pass
             if asked is None:
-                self.answer(400, "body is not {\"runId\":N}")
-                return
-            self.answer(*feed.restart(asked))
+                self.answer(400, "body is not {" + ",".join(f'"{key}":N' for key in keys) + "}", refused)
+            elif fault is None:
+                code, reason = feed.restart(asked["runId"])
+                self.answer(code, reason, "rejected" if code == 200 else None)
+            else:
+                code, result, reason = feed.fault(fault[0], asked["runId"], asked.get("classifier"))
+                self.answer(code, reason, result)
 
-        def answer(self, code, reason):
-            body = json.dumps({"sent": code == 202, "reason": reason}, separators=(",", ":")).encode()
+        def answer(self, code, reason, result=None):
+            """`result`: None for the answers of /restart that carry none; then "sent" is true
+            for 202 alone. Otherwise "sent" is true unless the bridge itself refused."""
+            if result is None:
+                fields = {"sent": code == 202, "reason": reason}
+            else:
+                fields = {"sent": result != "refused", "result": result, "reason": reason}
+            body = json.dumps(fields, separators=(",", ":")).encode()
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -1054,27 +1222,32 @@ def main(argv=None):
                         help="'-': read the stdout of `launcher -s` from stdin")
     parser.add_argument("--restart-command", default=None, metavar="COMMAND",
                         help="program and arguments run, without a shell, for an accepted POST /restart")
+    parser.add_argument("--fault-command", default=None, metavar="COMMAND",
+                        help="program and arguments run, without a shell, for an accepted POST /fault/<name>")
     parser.add_argument("--record", default=None, metavar="FILE",
                         help="write every frame and events batch to FILE, which must not exist")
     parser.add_argument("--replay", default=None, metavar="FILE",
                         help="serve a recording as TELEMETRY REPLAY instead of a live run")
     args = parser.parse_args(argv)
     if args.replay is not None:
-        for name in ("record", "launcher_lines", "restart_command"):
+        for name in ("record", "launcher_lines", "restart_command", "fault_command"):
             if getattr(args, name) is not None:
                 print(f"bridge: --replay takes no --{name.replace('_', '-')}: a replay records nothing, "
                       f"reads no launcher and accepts no action", file=sys.stderr)
                 return 2
         return serve_replay(args)
-    restart_command = None
-    if args.restart_command is not None:
-        try:
-            restart_command = shlex.split(args.restart_command)
-        except ValueError:
-            restart_command = []
-        if not restart_command:
-            print("bridge: --restart-command wants a program and its arguments", file=sys.stderr)
-            return 2
+    commands = {}
+    for name in ("restart", "fault"):
+        text = getattr(args, name + "_command")
+        commands[name] = None
+        if text is not None:
+            try:
+                commands[name] = shlex.split(text)
+            except ValueError:
+                commands[name] = []
+            if not commands[name]:
+                print(f"bridge: --{name}-command wants a program and its arguments", file=sys.stderr)
+                return 2
 
     telemetry = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     telemetry.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1091,7 +1264,7 @@ def main(argv=None):
     try:
         telemetry.bind(("127.0.0.1", args.telemetry_port))
         telemetry.listen(4)
-        feed = Feed(args.source, restart_command, recorder=recorder)
+        feed = Feed(args.source, commands["restart"], recorder=recorder, fault_command=commands["fault"])
         http = HttpServer(("127.0.0.1", args.http_port), make_handler(feed))
     except OSError as error:
         print(f"bridge: cannot listen: {error}", file=sys.stderr)

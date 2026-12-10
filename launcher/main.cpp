@@ -199,6 +199,7 @@ struct Launcher {
     bool linePut = false;            // some status line reached the hand-over
     msg::StatusReply lineStatus{};   // the reply of the newest such line
     std::uint64_t lineHeld = 0;      // and its "held"
+    std::uint32_t lineClassifier = 0;  // and its "classifier"
     std::uint64_t lineMs = 0;        // and when
     msg::EventCursor cursor{0, 0};   // the next event wanted
     bool eventsFailed = false;
@@ -695,22 +696,30 @@ bool pollStatus(Launcher& l) {
     return true;
 }
 
+// The status line's "classifier": the number a kill or freeze request must name to pass
+// verdict() (launcher/lifecycle.cpp) now, 0 while it would answer "no classifier".
+std::uint32_t classifierNumber(const launch::Lifecycle& lc) {
+    return lc.respawnPending ? 0 : static_cast<std::uint32_t>(lc.classifiers);
+}
+
 // -s, after a status reply in this loop: a status line when a field of the line changed, and
 // at least every kStatusLineMs. A line the hand-over did not take is offered again next loop.
 void statusLine(Launcher& l) {
     const msg::StatusReply& r = l.status;
     const msg::StatusReply& p = l.lineStatus;
     const std::uint64_t now = sinceStart(l);
+    const std::uint32_t classifier = classifierNumber(l.lc);
     const bool changed = !l.linePut || r.runId != p.runId || r.run != p.run || r.failReason != p.failReason ||
                          r.mode != p.mode || r.target != p.target || r.unauthorized != p.unauthorized ||
-                         l.hand.held != l.lineHeld;
+                         l.hand.held != l.lineHeld || classifier != l.lineClassifier;
     if (!changed && now - l.lineMs < kStatusLineMs) return;
     char line[launch::kLineMax];
-    const std::size_t n = launch::formatStatus(r, now, l.hand.held, line, sizeof line);
+    const std::size_t n = launch::formatStatus(r, now, l.hand.held, classifier, line, sizeof line);
     if (n == 0 || !l.hand.putStatus(line, n)) return;
     l.linePut = true;
     l.lineStatus = r;
     l.lineHeld = l.hand.held;
+    l.lineClassifier = classifier;
     l.lineMs = now;
 }
 
