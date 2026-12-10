@@ -32,7 +32,8 @@ the host: telemetry and status lines". The kernel trace under the load is in `do
 and `docs/scheduling.md`. The same distributions under a flood of refused event requests: the
 section "Under an event-request flood: refused requests". An event-request flood that the
 supervisor answers (requests from its parent) was measured only as scenario `events-flood`;
-any deadline measurement has not been made yet.
+any deadline measurement has not been made yet. Which limits were chosen from these sections,
+and with what margin: the last section, "Limits chosen".
 
 Priorities and CPUs of the pipeline's processes and threads, and how they were read back from
 the guest's kernel: `docs/scheduling.md`.
@@ -1313,3 +1314,60 @@ over the three classes: 809.0, 404.6, 287.6, 255.1, 244.5 ms.
   much swap in use does to the figures was not examined.
 - The limits of the baseline section hold here too.
 - No limit is chosen from this section (T5ie, T5if).
+
+## Limits chosen (2026-12-10)
+
+The project owner set these limits on 2026-12-10 after reading the sections above. Every one
+keeps the value it already had; what is new is that each is now a chosen value with its margin
+written here. What the margins rest on, and no more than this: QEMU guest times, and arrival
+times on the host, on one laptop on one day; five valid runs of 120 s per series; 801 to 879 MB
+of host swap in use throughout, above the standing 500 MB mark, with its effect on the figures
+not examined. "Largest" is the largest value seen in those runs, never a worst case, and
+nothing here is a claim about hardware. The host figures H1 to H5 were taken with no bridge and
+no browser running. The event flood was of refused requests only.
+
+| Limit, where it lives | Value | Largest figure seen that bears on it (section) | Margin |
+|---|---|---|---|
+| `forceMaxAgeMs`, `common/params.toml` | 100 ms | Longest gap between two force samples at the supervisor 29.36 ms (2b); longest tick spacing 35.16 ms (5a plus the 10 ms period). Both between floods in "Under an event-request flood", in different runs. Baseline: 13.88 ms and 16.47 ms. | 100 / 29.36 = 3.4 times, 100 / 35.16 = 2.8 times. Had both met at one moment: 29.36 + 35.16 = 64.52 ms, 35.48 ms under the limit (1.5 times). |
+| The same, as the age of a sample when it is handled | 100 ms | Force age 1.54 ms (baseline, quantity 1); 3.04 ms in the later load series named under "Arrival on the host", Limits. | 100 / 3.04 = 33 times. |
+| `STALE_AFTER_MS`, `host/dashboard.html`; `RESTART_STATUS_MAX_AGE_MS`, `host/bridge.py` | 1000 ms each | Longest status gap (H2) 292.3 ms, in an event flood; 270.0 ms outside floods; 262.4 ms baseline. No H1, H2 or H3 gap above 500 ms in any series. | 1000 / 292.3 = 3.4 times, 707.7 ms to spare. The status period is 250 ms: with two status lines in a row missing the gap is about 750 ms (810 ms at the longest period seen, 270 ms) and still inside. |
+| `LATE_AFTER_MS`, `host/bridge.py` | 500 ms | Events lateness (H4) 123.6 ms baseline, 231.3 ms under the CPU load ("Arrival on the host"). Under the event flood 791.2 ms in a flood, 1017.8 ms after one, 1030.0 ms between floods. | 500 / 123.6 = 4.0 times; 500 / 231.3 = 2.2 times, 268.7 ms to spare. Under the event flood there is no margin and none is wanted: see below. |
+| Event ring capacity, `EventRing::kMaxCapacity`; batch size, `kEventBatchMax`; read rate: `kEventReadsPerTick` in the supervisor, one request per 10 ms loop in the launcher | 1024 entries; 16 per request; 4 ring reads per tick allowed, 1 made | Table F: no `lost` range between floods; `event requests throttled` 0 in every run. In a flood 2000 entries a second are made and 16 x 100 = 1600 a second are read: 4030 of 199720 entries lost (about 80 of 4000 a flood, 2.0%). | Outside a flood: nothing lost in the series. The supervisor allows 4 reads per tick and the launcher makes 1, so the supervisor's limit was never what bound (4 times). In a flood of this rate: no margin, by 400 entries a second. |
+| `kDefaultRingHops`, `emg-resmgr/replay.h` | 8 hops, 400 ms of signal | Window age at the send (3c) outside a load: at most 1.17 ms baseline, 3.00 ms in the event-flood series. A reader beside the 2000 ms load lost no hop (`docs/scheduling.md`, arms B and C). The starved classifier lost hops in every load: one window marked `overrun` per load. | 400 / 3.00 = 133 times against a classifier that is scheduled. A classifier kept off its CPU for 2000 ms is 5 times the ring behind, and there the ring is meant to run over. |
+| Command-to-application delay (quantity 4a) | no limit set | 21.70 ms, one flood of one run; otherwise 12.56 ms (between floods), 9.94 ms (after a CPU load), 6.35 ms (baseline). | None: the figures are a record. No constant and no check exists for this delay. |
+
+Notes to the rows:
+
+- **`forceMaxAgeMs`.** The supervisor applies it twice: to a sample's own age when the sample
+  is handled, and on every tick to the time since the last sample. A force signal that stops
+  is therefore noticed within the limit plus one 10 ms tick, about 110 ms.
+- **The two 1000 ms limits** are kept equal on purpose: the page calls a status stale at the
+  same age at which the bridge refuses to pass a restart on. The launcher does not rely on
+  either; it checks the age of the status again against its own `kControlStatusMaxAgeMs`.
+- **`LATE_AFTER_MS`.** Under the event flood 1910 of 8040 events lines in a flood, 3669 of 3976
+  after one and 216 of 673 between floods were above 500 ms. The launcher was then behind with
+  the ring, and telling the page so is what the mark is for. Part of the lateness figure is the
+  slow movement between the guest's clock and the host's (H5, up to 809 ms within a run in that
+  series, 234 ms without a flood); its cause was not examined, so how much of a lateness above
+  500 ms is delay is not known.
+- **Ring, batch and read rate** stay although a flood overruns them, because every entry that
+  was made in a flood was the record of a refused request: no change of mode fell in a flood.
+  What kind of entry a `lost` range held cannot be read from the range, and the page is told of
+  every range.
+- **Guest stalls.** The whole guest has been seen to stand still on a host short of memory:
+  up to 439 ms on Dec 9, and 0.1 to 1.5 s is the range `CLAUDE.md` gives. Such a stall is
+  longer than `forceMaxAgeMs` and fails the run. The limit is not raised to cover it: the run
+  is kept with its logs, said to be a stall, and run again, and it never counts as a pass.
+
+Not covered by any margin above:
+
+- The bridge and the browser. No figure has them in it, so a gap at the page can be longer
+  than the gap measured at the host's readers.
+- An event-request flood that the supervisor answers, at any rate; a flood of refused requests
+  at another rate, from several senders, or together with the CPU load.
+- Refused requests are not throttled: each costs the supervisor a ring entry and a log line.
+- Why the guest's and the host's clocks move against each other.
+- The first window a classifier sends after a 2000 ms load is about 2 s old when sent.
+- The kernel was traced under the CPU load only, not under the event flood.
+- Execution time. Every limit is a limit on elapsed time by the guest's or the host's clock;
+  none says anything about a supervisor that is not scheduled.

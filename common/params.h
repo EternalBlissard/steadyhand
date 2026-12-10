@@ -47,7 +47,7 @@ inline constexpr std::uint32_t relaxJointRate = 5;
 // Counters saturate here instead of wrapping. Must exceed every limit above.
 inline constexpr std::uint32_t counterMax = 65535;
 
-// Wrapper only, not in the model. A force sample older than this fails the run. Provisional.
+// Wrapper only, not in the model. A force sample older than this fails the run. Chosen value; margin: docs/qemu-timing.md, Limits chosen.
 inline constexpr std::uint32_t forceMaxAgeMs = 100;
 
 // Wrapper only, not in the model. Largest force value the sensor can report.

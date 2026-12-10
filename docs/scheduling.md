@@ -317,11 +317,12 @@ report (`build/measure/starve-trace/report.md`).
   again and again, the classifier gets its CPU only between two loads. The supervisor's
   fallback is what covers that.
 - The distributions of every timing quantity under this load are in `docs/qemu-timing.md`,
-  "Under the starvation load: all quantities" (`make measure-load`). The same under an
-  event-request flood (T5idb) has not been made. The kernel trace under the load covers
-  600 ms of arm B per run, five runs ("Kernel trace of arm B"); arms A and C and the rest of
-  the load were not traced.
-  No limit is chosen from this page (T5ie).
+  "Under the starvation load: all quantities" (`make measure-load`). The same under a flood
+  of refused event requests is there too, "Under an event-request flood: refused requests"
+  (`make measure-events`). The kernel trace under the load covers 600 ms of arm B per run,
+  five runs ("Kernel trace of arm B"); arms A and C and the rest of the load were not traced.
+  No limit is chosen on this page. The limits chosen from all these measurements, with their
+  margins, are in `docs/qemu-timing.md`, "Limits chosen".
 
 ## Limits
 

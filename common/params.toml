@@ -1,8 +1,8 @@
 # Supervisor parameters: the single source for the Lean model and the C++ twin.
 # Edit here, then run `python3 common/gen_params.py`. Do not edit the generated files.
 #
-# PROVISIONAL: only tickMs, deadlineTicks, recoverN and startupN are agreed values.
-# The rest are stand-ins until target measurements exist.
+# PROVISIONAL: only tickMs, deadlineTicks, recoverN, startupN and forceMaxAgeMs are agreed
+# values. The rest are stand-ins until target measurements exist.
 #
 # All quantities are natural numbers. Confidence is Q15 (0 .. 32767). Joint angles and
 # forces are fixed-point units defined by the simulator.
@@ -80,7 +80,7 @@ doc = "Counters saturate here instead of wrapping. Must exceed every limit above
 [[param]]
 name = "forceMaxAgeMs"
 value = 100
-doc = "Wrapper only, not in the model. A force sample older than this fails the run. Provisional."
+doc = "Wrapper only, not in the model. A force sample older than this fails the run. Chosen value; margin: docs/qemu-timing.md, Limits chosen."
 
 [[param]]
 name = "forceSensorMax"

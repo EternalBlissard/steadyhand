@@ -555,7 +555,7 @@ const EVENT_SCRIPT = [
 ];
 const SCRIPT_WAITS_AT = 10;    // live playback stays on this entry until the restart button is pressed
 
-const STALE_AFTER_MS = 1000;   // PROVISIONAL: placeholder until the owner sets the stale limit
+const STALE_AFTER_MS = 1000;   // chosen value, equal to the bridge's RESTART_STATUS_MAX_AGE_MS; margin: docs/qemu-timing.md, Limits chosen
 const MODE_CUE_MS = 1200;      // DD-11: 200 ms colour change, then the outline holds for 1 s
 const TICK_MS = 250;
 

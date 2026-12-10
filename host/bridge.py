@@ -45,8 +45,8 @@ browser reached it through a forwarded port of this machine. The answer is JSON,
 {"sent":bool,"reason":"..."}:
 
   202  the restart command was run once and exited 0. Only when --restart-command was given,
-       the launcher's output has not ended, the newest status line is at most 1000 ms old
-       (PROVISIONAL), its run id is N, its run is Failed, and no restart was sent for N before.
+       the launcher's output has not ended, the newest status line is at most 1000 ms old,
+       its run id is N, its run is Failed, and no restart was sent for N before.
   409  one of these does not hold; "reason" names the first that fails: "no control route",
        "launcher output ended", "no fresh supervisor status", "run N is not the current run",
        "run N is not failed", "restart already sent for run N". Nothing is run.
@@ -115,7 +115,7 @@ Events. A second kind of message, never held back for pacing and always in order
   lateMs  only when the batch arrived late. The bridge measures: delay = arrival on its
           monotonic clock - tick * tickMs of the batch's oldest entry; the smallest delay
           among the batches of the last 60 s is the baseline; lateMs = delay - baseline, given
-          when above 500 (PROVISIONAL). No lateness is measured before a status line gave tickMs.
+          when above 500. No lateness is measured before a status line gave tickMs.
 
 The bridge holds the newest 4096 items (entries and lost ranges). A new page client first gets
 all of them, with the lateness measured when each arrived. A client that fell behind what is
@@ -226,10 +226,10 @@ EVENT_BATCH_MAX = 16     # kEventBatchMax
 EVENT_STORE = 4096           # items held for page clients
 EVENTS_PER_WAIT = 256        # items one page client is sent at a time
 LATE_BASE_WINDOW_MS = 60_000
-LATE_AFTER_MS = 500          # PROVISIONAL
+LATE_AFTER_MS = 500          # chosen value; margin: docs/qemu-timing.md, Limits chosen
 LAUNCHER_LINE_LIMIT = 65536  # a launcher line is read in pieces of at most this (kLineMax is 2048)
 
-RESTART_STATUS_MAX_AGE_MS = 1000   # PROVISIONAL: a status older than this allows no restart
+RESTART_STATUS_MAX_AGE_MS = 1000   # a status older than this allows no restart; chosen value, margin: docs/qemu-timing.md, Limits chosen
 RESTART_COMMAND_LIMIT_S = 5.0
 RESTART_BODY_MAX = 64
 

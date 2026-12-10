@@ -14,7 +14,7 @@
 namespace steadyhand::emg {
 
 inline constexpr std::size_t kFileHeaderBytes = 32;
-inline constexpr std::size_t kDefaultRingHops = 8;  // PROVISIONAL: the size is chosen with the flood measurements
+inline constexpr std::size_t kDefaultRingHops = 8;  // chosen value; margin: docs/qemu-timing.md, Limits chosen
 
 // The header of an `.emg` file (ml/emg_format.py).
 struct FileHeader {
