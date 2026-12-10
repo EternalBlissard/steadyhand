@@ -75,6 +75,38 @@ void schedule() {
            "record: header of 64 bytes, largest record at 8 channels");
 }
 
+// The same rule far out (docs/correspondence.md, "Arithmetic outside step()", item 1):
+// b(k) = floor(k * rate * 50 / 1000) in 128-bit arithmetic, as ml/features.py computes it with
+// unbounded integers, equals boundary() for every k up to the last one whose product
+// k * rate * 50 still fits in 64 bits. At 2048 Hz that k is 180143985094819 (about 285000
+// years of hops at 20 a second).
+void scheduleFar() {
+    const auto exact = [](std::uint64_t k, std::uint32_t rate) {
+        return static_cast<std::uint64_t>(static_cast<unsigned __int128>(k) * rate * emg::kHopMs / 1000);
+    };
+    const std::uint64_t kMax = ~std::uint64_t{0} / (static_cast<std::uint64_t>(kRate) * emg::kHopMs);
+    expect(kMax == 180143985094819ull, "far schedule: last k before the product leaves 64 bits is " + n(kMax));
+    const std::uint64_t starts[] = {1ull << 32, 1ull << 40, 1ull << 47, kMax - 1000};
+    bool same = true, sizes = true, cycle = true;
+    for (std::uint64_t start : starts) {
+        for (std::uint64_t k = start; k <= start + 1000; ++k) {
+            if (boundary(k, kRate) != exact(k, kRate)) same = false;
+            const std::uint64_t len = boundary(k, kRate) - boundary(k - 1, kRate);
+            if (len != 102 && len != 103) sizes = false;
+            if (k + 5 <= kMax && boundary(k + 5, kRate) != boundary(k, kRate) + 512) cycle = false;
+        }
+    }
+    expect(same, "far schedule: boundary() equals the unbounded rule near 2^32, 2^40, 2^47 and the last k");
+    expect(sizes, "far schedule: every hop there has 102 or 103 samples");
+    expect(cycle, "far schedule: b(k + 5) = b(k) + 512 there");
+    expect(boundary(kMax + 1, kRate) != exact(kMax + 1, kRate),
+           "far schedule: one hop beyond the last k the 64-bit product wraps (the written limit)");
+    // The largest rate a file header can name: hops still fit in nSamples (uint32).
+    const std::uint32_t top = ~std::uint32_t{0};
+    expect(emg::maxHopSamples(top) == 214748365u && boundary(1, top) == exact(1, top),
+           "far schedule: at rate 2^32 - 1 a hop has at most 214748365 samples, within uint32");
+}
+
 void hops() {
     emg::Replay r = replay(7680);
     emg::advance(r, 101, 1000);
@@ -836,6 +868,7 @@ int dump(const char* path, const char* hopsText) {
 int main(int argc, char** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--dump") == 0) return dump(argv[2], argv[3]);
     schedule();
+    scheduleFar();
     hops();
     opening();
     overrun();
