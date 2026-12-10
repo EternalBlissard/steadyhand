@@ -30,6 +30,13 @@ supervisor whose step function is modelled and proved in Lean 4.
 
 Read the short report first. Open a log under `build/check/` only for a stage that failed.
 
+Before any `make check`, in every task and at a gate: run `free -m`. If swap used is above 500 MB
+or available memory is below 1.5 GB, say so before running and in the report: on a
+memory-starved laptop the whole guest stands still at times and runs fail on `forceMaxAgeMs`.
+A red whose supervisor log shows the ticks themselves stopping is a guest stall; a `NOT CHECKED`
+from the order stage is the checker declining to guess. Both: keep the logs, say so, rerun.
+Neither ever counts as a pass.
+
 ## QNX facts that cost time once already
 
 - SDP at `~/qnx800`; image work directory `~/qnx-img`. The make targets source the environment.
