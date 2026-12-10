@@ -31,7 +31,9 @@ telemetry and status lines on the host, unloaded and under that load: the sectio
 the host: telemetry and status lines". The kernel trace under the load is in `docs/trace.md`
 and `docs/scheduling.md`. The same distributions under a flood of refused event requests: the
 section "Under an event-request flood: refused requests"; that flood at rising rates, up to
-back to back: the section "Event-request flood at rising rates". An event-request flood that the
+back to back: the section "Event-request flood at rising rates". What paused in the short
+disturbances those sections name, and how often such events occur in all runs on disk: the
+section "The disturbances: whole-guest pause or inside the guest". An event-request flood that the
 supervisor answers (requests from its parent) was measured only as scenario `events-flood`;
 any deadline measurement has not been made yet. Which limits were chosen from these sections,
 and with what margin: the last section, "Limits chosen".
@@ -1257,12 +1259,14 @@ over the three classes: 809.0, 404.6, 287.6, 255.1, 244.5 ms.
   flood's start, to 52.35 s hand-sim's samples came up to 22.2 ms apart, the supervisor handled
   196 force samples in that flood instead of 199 or 200, and one burst of 20 refusals took
   38.4 ms in the supervisor's log where the median burst of that flood took 0.61 ms; the ticks
-  in it were at most 12.27 ms apart. What stood in the way was not examined. Without that
-  flood the largest force age in a flood is 689 microseconds.
+  in it were at most 12.27 ms apart. What stood in the way was not examined here; it is read
+  from the records in "The disturbances: whole-guest pause or inside the guest", case C1.
+  Without that flood the largest force age in a flood is 689 microseconds.
 - The 35.16 ms tick spacing is in run2, 16.48 s after the supervisor's start, 2.4 s after the
   first flood's end and before the second: one spacing, between floods. Every later tick of
   that run is about 25 ms behind the grid of 5b, which is why 5b's upper percentiles are near
-  26 ms in all three classes. Not examined; the baseline has such single spacings too.
+  26 ms in all three classes. Not examined here (case C2 of "The disturbances"); the baseline
+  has such single spacings too.
 - The event ring lost entries in every flood. Of 199720 `Refused` entries the launcher
   delivered 195690 in `@events` lines; 4030 are in 696 `lost` ranges (about 80 a flood, 2.0%).
   The flood makes 2000 entries a second, the launcher reads at most one batch of 16 per 10 ms
@@ -1471,7 +1475,8 @@ No `lost` range lay across a run change.
   before its first flood), 22.49 ms in 8000 run1 (11 s after its last flood), 23.71 ms in `max`
   run2 (0.97 s before its ninth flood's start). The baseline and the section above have single
   spacings of this kind too. Whether the two floods of `max` run1 are the flood's doing or of
-  this kind was not examined; by the fixed rule the step's verdict has it.
+  this kind was not examined here (cases C4 to C9 of "The disturbances"); by the fixed rule
+  the step's verdict has it.
 - Force age: no flood's window above 0.8 ms at any step. Command-to-application delay: no
   window above 11.06 ms. Outside the windows the largest were 7.23 ms of force age (`max` run2,
   2.6 s after its last flood) and 63.80 ms of command delay (8000 run1, 11 s after its last
@@ -1512,11 +1517,231 @@ No `lost` range lay across a run change.
   priority or several senders were not run.
 - The thresholds are this task's own, fixed before the data; "effect" means a threshold was
   met in 2 floods, not that the flood was shown to be the cause.
-- No kernel trace was taken; what stood in the way in `max` run1's last two floods is not known.
+- No kernel trace was taken; what stood in the way in `max` run1's last two floods is not known
+  (what the records show of it: case C8 of "The disturbances").
 - One day, one boot of the guest per step, host swap 890 to 948 MB in use (above the standing
   500 MB limit, inside the 1000 MB limit given for this day), available memory 2.9 to 3.1 GB.
 - The limits of "Under an event-request flood" and of the baseline section hold here too.
 - No limit is chosen from this section and nothing was tuned.
+
+## The disturbances: whole-guest pause or inside the guest (2026-12-10)
+
+**Status: read from the records on disk only. No new run was made for this section, no kernel
+trace was taken and no process was added to the guest. Host probe series: owed (below).**
+
+The sections above name short disturbances and leave them unexamined: a flood that was
+disturbed from before its own start, single tick spacings of 16 to 43 ms, stretches in which
+hand-sim's samples came late. This section says what paused in each of them, as far as the
+kept records can say it, counts such events over every run under `build/measure/`, and says
+whether the event-request flood can be held to be their cause. It proposes no remedy and
+changes no limit and no rule. Every time is a QEMU guest time on a laptop.
+
+### How it was read
+
+- Per run the records give these stamps. On CPU 0: the supervisor's ticks and its force and
+  command inputs (priority 40), hand-sim's samples and replies (20), the telemetry lines' `tNs`
+  (hand-sim's second thread, 5). From CPU 1 nothing has a stamp of its own: the classifier
+  (10) and emg-resmgr (30) write none. What is known of CPU 1 is the supervisor's stamp of
+  each command, and the classifier's own figure of how old a window was when it sent it
+  (`ageUs`: 60 to 90 microseconds in the median of a run and under 0.7 ms at its 99th
+  percentile; a large value means the classifier came late to a completed hop). Not pinned: the launcher (its lines carry its own milliseconds) and
+  the flooder (start, end and the number of late periods only). The launcher's lines, the
+  flooder's requests and the commands all wait for the supervisor's answer. On the host: the
+  arrival of every telemetry and launcher line.
+- `tests/stall_cases.py <measure dir>` counts; `tests/stall_cases.py --around <run dir>
+  <seconds>` prints every stream of one run in the second before and after a moment. Both use
+  the readers of `tests/measure_report.py` and `tests/host_gaps.py`. Output of the count:
+  `build/measure/stalls/`.
+- An event, fixed before the data was lined up: a tick spacing or a cadence of hand-sim's
+  samples above 20 ms; such gaps ending within 500 ms of the one before are one event.
+- Four words say what paused in the records. They do not say why.
+  - `whole guest`: both streams of CPU 0 (ticks, samples) pause over a shared interval,
+    nothing is handled inside it, the classifier on CPU 1 came at least 5 ms late to a window
+    in the same event, and arrival on the host pauses with it.
+  - `one CPU`: both streams of CPU 0 pause over a shared interval while a command, a refused
+    request or a launcher line is stamped inside it (from 10 ms after its start: the last
+    stamp before a pause can be one period older than the pause).
+  - `one process`: one of the two streams pauses while the other, on the same CPU, goes on
+    (no spacing above 15 ms).
+  - `not decidable from these records`: anything else, with the reason. The count's table
+    says `not decided`.
+- What a proven pause of the whole guest looks like was read again from the probe logs of
+  Dec 9 (`build/flake2/`, scratch tools: in the guest one thread per CPU at priority 63 that
+  sleeps 2 ms and reports a wake-up more than 7 ms late; on the host a 2 ms loop that reports
+  its own lateness, and the run-queue waits of QEMU's threads). One freeze has both CPUs'
+  probes late together, 214.5 ms and 213.5 ms at the same guest time, with the host's own
+  loop 189.9 ms late in those seconds. The three longest lines of those logs, 204, 271 and
+  439 ms, are of CPU 0's probe alone: CPU 1's probe reported nothing above 7 ms beside them,
+  while the host's loop was 370 and 213 ms late within a few seconds of them. Of the 13 probe
+  lines of 20 ms or more in the log with those three, 7 have a line of the other CPU
+  overlapping and 6 stand alone.
+  They come in clusters of several within a few seconds. So a pause that the host causes can
+  show in the guest as both CPUs together or as one CPU alone; the words above cannot tell
+  the host from the guest as the cause. (The two probes write through one lock, so a line of
+  one can hide a line of the other.)
+
+### The cases
+
+Ten places the sections above name. "Shared pause": the interval in which neither a tick nor
+a sample is stamped. Folders are under `build/measure/`; times are seconds after the
+supervisor's start.
+
+| | where | what the records show | verdict |
+|---|---|---|---|
+| C1 | `events` run1, 51.93 to 52.35 s; the fifth flood's window begins at 52.107 | Ticks never more than 12.27 ms apart. Samples 24.74 ms apart at 51.957 to 51.982 and 22.24 ms at 52.202 to 52.224. hand-sim waited up to 7.57 ms for the supervisor's reply, 25 times above 1 ms in this half second (16 times in the rest of the run, at most 2.04 ms). Telemetry lines missing for 170.8 ms (52.184 to 52.355); arrival gap 147.6 ms. Commands on their 50 ms cadence (largest gap 55.15 ms). Five windows 1.3 to 2.5 ms old at the send, of six above 1 ms in the run. No step in arrival minus `tNs` (+1.2 ms). | `one process`: samples paused, ticks went on. Beside the word: also telemetry (same process, lower thread) and, weakly, the classifier on CPU 1 were late; not a pause of the guest and not a pause of CPU 0. |
+| C2 | `events` run2, 16.482 s, between floods | Ticks 35.16 ms apart (16.447 to 16.482), samples 29.37 ms (16.453 to 16.482). The supervisor stamped a command at 16.4719, inside both; the commands before and after are 49.8 and 50.1 ms from it. hand-sim was not waiting (reply after 17 microseconds). Arrival gap 45.2 ms. | `one CPU`. Beside the word: the supervisor's own thread ran in the middle of the pause of its ticks, so CPU 0 was not standing throughout; what did not come for 29 ms were the two timed wake-ups on CPU 0. |
+| C3 | `baseline-20261210T110041Z` run1, 104.579 s (the documented baseline's 16.47 ms) | One tick 6.5 ms late (spacing 16.47 ms), the sample beside it 3.6 ms late (13.61 ms), the next tick and sample back on their grids. No command due inside. No host stamps in that series. | `not decidable from these records`: below the event rule; both streams of CPU 0 a few ms late together, nothing else was due. |
+| C4 | `events-2000` run2, 27.774 s, 3.8 s after a flood's end | Ticks 29.27 ms apart, samples 28.20 ms, nothing of any stream stamped from 27.746 to 27.774. hand-sim not waiting. The command due about 27.761 is stamped at 27.774 with the tick. Arrival gap 43.0 ms, ending at the line stamped at the pause's start; no step in arrival minus `tNs` (-0.1 ms). | `not decidable from these records`: everything stamped on CPU 0 stood for 28 ms; whether CPU 1 ran is not recorded (the command waits for the supervisor either way). |
+| C5 | `events-8000` run2, 0.63 to 1.00 s, 11 s before the first flood | 12 gaps in 0.37 s: ticks 20.5 to 34.84 ms apart five times, samples up to 85.21 ms. hand-sim waited up to 13.2 ms for replies. No command for 163.4 ms; two windows 54.9 and 25.6 ms old at the send. Telemetry gap 162 ms, arrival gap 163 ms. | `whole guest`: both streams of CPU 0 paused together (0.732 to 0.766, nothing inside) and the classifier on CPU 1 came 55 ms late in the same event. Beside the word: several pieces in 0.37 s, not one stop. |
+| C6 | `events-8000` run1, 115.96 to 116.36 s, 11 s after the last flood; again 117.36 to 117.56 and 125.6 | 12 gaps in 0.40 s: samples up to 96.56 ms apart, ticks 22.48 and 21.25 ms. hand-sim waited up to 31.2 ms for replies. No command for 110.8 ms; three windows 51.9, 38.8 and 26.5 ms old. Telemetry gap 203 ms, arrival gap 198 ms. In the second stretch seven sample gaps of 20 to 30 ms, ticks at most 16.94 ms, windows 8.9 and 20.3 ms old. | `whole guest`, in pieces, as C5. During the 96.56 ms without a sample the ticks went on. |
+| C7 | `events-max` run2, 106.89 to 106.96 s, 2.5 s after the last flood | Samples 20.92 and 20.62 ms apart, ticks at most 13.81 ms. hand-sim waited up to 9.76 ms; the force age of 7.23 ms is at 106.949. Windows 3.2 and 4.3 ms old. | `one process`: samples paused, ticks went on. A weaker C1. |
+| C8 | `events-max` run1, floods 9 and 10: 94.239, 103.634, 104.261 s | Three times ticks and samples stop together: 42.66 and 42.82 ms, 34.38 and 34.40, 26.65 and 26.69. Nothing of any stream is stamped for 36.96, 30.09 and 20.42 ms; the supervisor's handling of refused requests (about 36 a millisecond before and after) stops 4 to 6 ms after the last tick. hand-sim not waiting (at most 0.68 ms). Windows in the events at most 104 microseconds old. Arrival gaps 66.8, 57.8, 42.0 ms. | `not decidable from these records`: everything stamped on CPU 0, messages and timers, stood; the flooder, the launcher and the commands wait for the supervisor, so whether CPU 1 ran is not recorded. |
+| C9 | `events-max` run2, 91.397 s, 0.97 s before flood 9 | Ticks 23.71 ms apart, samples 21.43 ms, nothing stamped for 21.41 ms. hand-sim not waiting. | `not decidable from these records`: as C4. |
+| C10 | `events-16000` run2, flood 1 (9 late periods of the flooder) | No tick spacing above 12.16 ms and no sample cadence above 13.78 ms in that flood's window. The flooder writes no stamp per period. Once, at 13.092 s, no refused request is handled for 13.1 ms while two ticks come on time; one reply to hand-sim took 5.04 ms there. | `not decidable from these records`: where the nine late periods lie is not recorded. If the 13.1 ms are among them, the flooder was late while the supervisor ran. |
+
+C1 and C2 were checked against the raw files by hand (`evf1.times`, `evf1.force.1.meas`,
+`evf1.evflood`; `evf2.times`, `evf2.trace`): the command of C2 is line kind 1 at 16471936
+microseconds between the ticks at 16446838 and 16482002.
+
+Read from these rows, the disturbances are of two kinds.
+
+- **Stops.** C2, C3, C4, C8, C9: one interval of 6 to 43 ms in which the timed wake-ups on
+  CPU 0 do not come, with everything on time before and after. In C4, C8 and C9 nothing at
+  all is stamped in it. In C2 a message was handled in the middle.
+- **Slow stretches.** C1, C5, C6, C7: 0.07 to 0.4 s in which the supervisor's ticks keep
+  coming (in the mild ones on time to 2 ms, in the strong ones late by 10 to 25 ms a few
+  times) while everything of lower priority on CPU 0 is late or missing, and the classifier
+  on CPU 1 is late in the same stretch, by 1 to 4 ms in the mild ones and 25 to 55 ms in the
+  strong ones. The seven other events of the count in which only the samples pause are of
+  this kind as well, from a single late sample of 21 ms to a stretch of 0.48 s: each has a
+  window 1.7 to 20.3 ms old within 100 ms of it.
+
+Inferred, not read: a stretch in which the highest priority is nearly on time and everything
+below it starves, on both CPUs at once, is what a guest would show whose two virtual CPUs
+get less of the host for a while without being stopped; a guest thread busy above priority
+20 on both CPUs would show the same. The records hold nothing that tells the two apart.
+
+### Count over all runs on disk
+
+124 run folders under `build/measure/`: 119 counted, 5 VOID (`baseline-20261210T102240Z`
+run4 to run8, swap above their limit of 500 MB), none REFUSED, none that is no run. The
+folders with a time in their name are earlier series and trials; the starvation series'
+4 s runs are counted with their one load each. 5772 s of guest time, 17 events.
+
+| class | runs with such time | events | seconds | events a minute | largest gap ms | whole guest | one CPU | one process | not decided |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| first 2 s of a run | 119 | 2 | 234.7 | 0.51 | 85.21 | 1 | 0 | 1 | 0 |
+| in a flood | 25 | 3 | 426.4 | 0.42 | 42.82 | 0 | 0 | 0 | 3 |
+| after a flood (1000 ms) | 25 | 0 | 214.0 | 0.00 | - | 0 | 0 | 0 | 0 |
+| between floods | 25 | 10 | 1966.2 | 0.31 | 96.56 | 1 | 1 | 5 | 3 |
+| in a load | 58 | 0 | 242.2 | 0.00 | - | 0 | 0 | 0 | 0 |
+| after a load (1000 ms) | 58 | 0 | 149.0 | 0.00 | - | 0 | 0 | 0 | 0 |
+| between loads | 58 | 1 | 917.0 | 0.07 | 22.26 | 0 | 0 | 1 | 0 |
+| unstressed (no flood, no load) | 36 | 1 | 1622.7 | 0.04 | 28.10 | 0 | 0 | 0 | 1 |
+| all classes | 119 | 17 | 5772.1 | 0.18 | 96.56 | 2 | 1 | 7 | 7 |
+
+Where the 17 are: `events-8000` 6 (run1 3, run2 3), `events-max` 5 (run1 3, run2 2),
+`events` 2 (C1, C2), and one each in `events-2000` run2 (C4), the trial
+`events-2000-20261210T161303Z`, `load` run2 and `baseline-20261210T102240Z` run2. C3 and C10
+are below the event rule. Six of the 17 are stops, eleven are slow stretches. The event of C1
+is classed between floods by the rule (its first gap ends before the window) and is marked in
+the list as having begun before a window and lasted into it; it is the only such event.
+
+What this comparison is worth:
+
+- 17 events in 96 minutes. A class's rate rests on 0 to 10 events; none differs from another
+  by more than such counts allow.
+- They are not spread evenly: 11 of the 17 are in the four runs of two ladder steps made
+  within 13 minutes (17:01 to 17:14 UTC), and the three "in a flood" are one run's last two
+  floods. Events come in clusters, as the Dec 9 probe lines did.
+- "Between floods" has more events a minute than "unstressed", but the flood runs and the
+  unstressed runs were made at different hours of one day on a host whose state was not
+  recorded beyond `free -m`, and the four runs above carry the difference.
+- Host swap in use was 875 to 948 MB in every run with an event but one. The one:
+  `baseline-20261210T102240Z` run2, 347 MB before and 371 MB after, under the standing
+  500 MB limit, has a slow stretch at 117.96 to 118.44 s (seven sample gaps to 28.1 ms, ticks
+  at most 16.0 ms, a window 15.0 ms old). So an event occurred with swap under the limit;
+  with one such run, nothing can be said about how the rate depends on swap.
+- Arrival on the host comes every 20 ms (every second sample), with unloaded gaps to
+  147 ms: a stop of 21 to 40 ms is at the edge of what arrival can show, and "arrival paused
+  with it" adds little to the guest's own stamps.
+
+### The clock
+
+Arrival minus `tNs` moves within a run by up to 6456 ms (`events-8000` run1; the two runs of
+that step lasted 126.5 and 126.3 s by the guest's stamps for 120 s on the host). The movement
+does not come in steps at the events: the steps across all events of a run add up to at most
+65 ms (in that same run, whose offset moves about 51 ms in every second anyway), and the
+largest change between two consecutive telemetry lines is 28 ms or less in every run with an
+event (larger only in two runs with none: 127 and 83 ms). In no event does the offset step by the length of
+the pause: the guest's clock ran on through every one of them. Why the two clocks move
+against each other is not answered here.
+
+### Host probe series: owed
+
+The records leave open what the host did at those moments, and that is testable: one series
+with the Dec 9 host probe beside it would show whether the host's own loop was late or a
+QEMU thread waited for a CPU when an event occurs. By this task's rule such a series is
+started only with host swap in use at or below the limit in force and 1500 MB available.
+When the reading of the records was done: `Thu Dec 10 17:41:30 UTC 2026`, limit in force
+1000 MB (the project owner's line for Dec 10; standing limit 500 MB),
+
+```
+               total        used        free      shared  buff/cache   available
+Mem:            7614        4511         450          13        2957        3102
+Swap:           2048        1101         946
+```
+
+1101 MB of swap in use: above the limit. The series was not started. No run was made with a
+host probe on any day but Dec 9, so for none of the 17 events is there a host record.
+
+### Finding
+
+**cause bounded: not the event-request flood in 14 of the 17 events (13 with no flood running,
+and C1, which began before its flooder existed), and not one thing: stops of 20 to 43 ms of
+everything stamped on CPU 0, one of them with a message handled in the middle, and slow
+stretches of up to 0.5 s in which the ticks keep coming and everything below them is late on
+both CPUs; in none did the guest's clock stand still; open: whether the host was late or a
+QEMU thread waited at those moments (no host record exists for any of them), what CPU 1 did
+during the stops (nothing there has a stamp), and whether the three stops in `max` run1's last
+two floods are the flood's doing.**
+
+- **Why the disturbance of run1's fifth flood began before the flood and not during it.**
+  Because it was not that flood's: it was a slow stretch that was already running when the
+  flooder was started, it made that flooder's own start 93 ms late, and it went on for a
+  quarter of a second into the flood. Read from the records: hand-sim's waits for replies
+  rise from 51.93 s and its first late sample is at 51.957 to 51.982 s; the flooder's own
+  start stamp is 52.107 s, 10.098 s after the fourth flood's, where every other spacing of
+  that series' 45 is 9.973 to 10.008 s. Inferred: the loop that starts the floods sleeps 10 s
+  between two starts and writes no stamp, so its sleep cannot have ended before about
+  52.00 s; the flooder did not exist until then, 50 ms or more after the stretch began.
+  Whether the flood made the stretch longer or worse than it would have been cannot be read:
+  one case. The other 49 floods of that series and the 20 floods of the ladder's 2000 step
+  show no such stretch.
+- **Whether any event can be laid to the flood.** None can. Of the fifteen events in flood
+  runs eleven have no flood running and C1 began before its flood. The three stops inside floods
+  (C8) are all in one run, at the back-to-back rate, in its last two floods; stops of the same
+  shape occur with no flood (C2, C4, C9), the other 18 floods of that step have none, and
+  the 20 floods at 16000 a second have none. They may be the flood's doing or not.
+- If a stop is to be told apart further (`one CPU` in C2; CPU 0 as a whole in C4, C8, C9),
+  the kernel trace is the tool that says who ran on which CPU; a pause of the whole guest
+  shows in it only as a hole. The probe at priority 63 on each CPU would say whether a CPU
+  ran at all, and changes what is measured. Neither was run here.
+
+### Not examined
+
+- The host at any of the 17 events (above).
+- What the guest does in a stop: no trace, no probe in the guest.
+- Why a message was handled in the middle of C2's pause while two timed wake-ups on the same
+  CPU were not delivered until its end.
+- Why the supervisor's ticks come on a shifted grid after a stop of more than two periods
+  (C2, C8) and on the old grid after C3.
+- Whether the events of the 8000 and `max` steps have to do with those rates: both steps'
+  events are mostly outside the floods, the 16000 step between them has none.
+- Runs below 30 s were counted like the others; the first 2 s of a run are their own class
+  and hold 2 events, both in one run.
+- The rule's thresholds (20 ms, 500 ms, 15 ms, 5 ms, 10 ms) were fixed before the count and
+  not varied.
 
 ## Limits chosen (2026-12-10)
 
