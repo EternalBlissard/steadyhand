@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure starve-emg
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load starve-emg
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -231,6 +231,12 @@ run: qnx                                    ## pipeline in the guest, bridge her
 # Not part of `make check`. Chooses no limit. This machine only.
 measure: qnx                                ## baseline timing series in the guest; report in build/measure/baseline/
 	@qnx/measure.sh baseline
+
+# The same quantities under the starvation load (qnx/measure.sh load, docs/qemu-timing.md):
+# restarts the guest, five valid runs of 120 s with 10 loads each, report written anew under
+# build/measure/load/. Not part of `make check`. Chooses no limit. This machine only.
+measure-load: qnx                           ## timing series under the starvation load; report in build/measure/load/
+	@qnx/measure.sh load
 
 # The EMG stream under classifier starvation (qnx/run-scenarios.sh starve-emg, docs/scheduling.md):
 # restarts the guest, three arms of 20 valid runs, report written anew under

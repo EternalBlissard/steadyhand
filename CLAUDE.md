@@ -26,6 +26,7 @@ supervisor whose step function is modelled and proved in Lean 4.
 | `make run` | Demo run: guest, `launcher -s -l` in it, bridge on the host; prints the page's address. Ctrl-C stops both ends. Guest log: `/data/home/root/steadyhand-run/run.log`. |
 | `make scenarios SCENARIO=<name>` | One target scenario; output in `build/qnx/run/<name>/`. |
 | `make measure` | Baseline timing series (`qnx/measure.sh baseline`): restarts the guest, five valid runs of 120 s on the unloaded pipeline, void when host memory is short. Report written anew in `build/measure/baseline/`; chooses no limit. Not part of `make check`. About 12 minutes. |
+| `make measure-load` | The same series under the starvation load (`qnx/measure.sh load`): 10 times `faultctl flood` per run; every quantity in a load, after a load and between loads. Report written anew in `build/measure/load/`; chooses no limit. Not part of `make check`. About 12 minutes. |
 | `make params` | Regenerate `common/params.h` and `lean/Steadyhand/Params.lean` from `common/params.toml`. |
 | `qnx/build-image.sh` | Rebuild the guest image (only when files inside the image change). |
 

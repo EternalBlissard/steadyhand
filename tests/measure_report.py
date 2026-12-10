@@ -14,7 +14,12 @@ and after the run) and the records of one audit run of the launcher under one pr
                                <runId> <generation>` lines (hand-sim/main.cpp, -m)
     <p>.producer.<n>.sent      each classifier's send record (S and A lines)
     <p>.producer.<n>.windows   each classifier's window record (O, G and W lines)
-    <p>.log                    optional: the launcher's -l file (timer overruns, fail reason)
+    <p>.log                    optional: the launcher's -l file (timer overruns, fail reason);
+                               in a run under the starvation load it also holds cpu-load's
+                               `start … startNs` and `end … endNs` lines (with -l the children's
+                               output goes there; without it, to status-lines.txt, the
+                               launcher's standard output, which is read as well)
+    <p>.flood                  a run under the load only: one answer of `faultctl flood` a line
 
 Verdict of a run:
     VOID     a `free -m` reading before or after it shows swap used above the run's limit or
@@ -25,6 +30,9 @@ Verdict of a run:
              of .times, .meas and the M lines that say `run`; the command inputs of the log
              and the windows the classifiers sent and had answered `run`. Listed, in no
              figure. Nothing is repaired.
+             A run under the load also when an answer to `faultctl flood` is not `accepted`,
+             a load's start line has no end line, or there are not as many loads as the run's
+             host.txt says (`loads <n>`).
     VALID    otherwise. A run the supervisor Failed is VALID, kept in every figure and marked.
 
 Quantities, all from stamps of the target's CLOCK_MONOTONIC, in microseconds:
@@ -46,6 +54,25 @@ Quantities, all from stamps of the target's CLOCK_MONOTONIC, in microseconds:
         run's first tick (also contains any drift between timer and clock)
 For each: count, smallest, median, 99th and 99.9th percentile (nearest rank), largest, per
 run and over all valid runs. No sample is removed.
+
+A run under the starvation load (qnx/measure.sh load) is one whose host.txt has a `loads` line,
+whose launcher log or status-lines.txt has a cpu-load line or which has a .flood file. Its load windows are the
+load's own startNs and endNs, on the same clock as every stamp above. Each sample of 1, 2a,
+2b, 3c, 4a, 4b, 5a and 5b then goes to one of three classes by the stamp that ends its
+interval, and each quantity gets one table per class:
+    in a load       from a load's startNs to its endNs, both included
+    after a load    the 1000 ms after an endNs
+    between loads   every other time of the run
+The ending stamp: 1 and 2b the supervisor's stamp of the force input; 2a the later sample's
+timestampNs; 3c the supervisor's stamp of the window's command (a sent window with no command
+input in the log has no stamp on this clock: it is counted per run and is in no class); 4a and
+4b hand-sim's replyNs; 5a the later tick; 5b the tick. Command gaps: 3a, 3b and 3x hold only
+gaps that touch no load; a gap with a load window between or around its two commands, or one
+of its commands inside a load, is
+    3d  command gap across a load
+and is in no other row. Also per load: the commands, force samples and ticks stamped in it,
+its largest force age, and the last command at or before its end and the first after it. A
+run without load windows gives the report it gave before there were any.
 
 Prints the tables as text and writes <series dir>/report.md with the same tables as Markdown.
 Exit status: 0 when at least one run is VALID (with --verdict: when the run is VALID), else 1;
@@ -81,6 +108,12 @@ QUANTITIES = [
     ("tick_grid", "5b Tick lateness: stamp minus a grid from the run's first tick"),
 ]
 OPTIONAL = {"gap_other"}
+CLASSIFIED = ("force_age", "cadence_source", "cadence_supervisor", "window_age", "delay_all",
+              "delay_changed", "tick_spacing", "tick_grid")
+AFTER_NS = 1_000_000_000
+CLASSES = [("in", "in a load"), ("after", "after a load (the 1000 ms after its end)"),
+           ("between", "between loads")]
+GAP_LOAD = ("gap_load", "3d Command gap across a load")
 
 
 class Refused(Exception):
@@ -241,7 +274,7 @@ class Producer:
         self.answered_run = []   # seqs answered `run`, in order
         self.pending = None      # a last send without an answer
         self.windows = {}        # seq -> (order of the W line, lastHop, class of the gap before it)
-        self.ages = []           # ageUs of every sent window
+        self.ages = []           # ageUs of every sent window, in the order of self.windows
         self.dropped = 0
         sends = []
         for n, line in enumerate(sent_lines, 1):
@@ -341,16 +374,97 @@ def match_commands(runs, producers):
     return owner
 
 
+class Loads:
+    """The load windows of one run, [(startNs, endNs)] in order, on the target's CLOCK_MONOTONIC."""
+
+    def __init__(self, windows):
+        self.windows = windows
+        self.starts = [s for s, _ in windows]
+
+    def index(self, ns):
+        """The number of the load a stamp is in, or None."""
+        i = bisect.bisect_right(self.starts, ns) - 1
+        return i if i >= 0 and ns <= self.windows[i][1] else None
+
+    def cls(self, ns):
+        i = bisect.bisect_right(self.starts, ns) - 1
+        if i < 0:
+            return "between"
+        end = self.windows[i][1]
+        return "in" if ns <= end else "after" if ns <= end + AFTER_NS else "between"
+
+    def touches(self, a_ns, b_ns):
+        """Whether the time from a to b has any part of a load in it."""
+        return any(s <= b_ns and e >= a_ns for s, e in self.windows)
+
+
+def read_loads(run_dir, host, prefix):
+    """Loads of a run under the starvation load, None for any other run, or Refused."""
+    run_dir = Path(run_dir)
+    wanted = host.get("loads")
+    text = "".join(path.read_text(errors="replace") + "\n"
+                   for path in (Path(f"{prefix}.log"), run_dir / "status-lines.txt") if path.is_file())
+    starts = re.findall(r"^cpu-load   start pid (\d+) .*startNs (\d+)\s*$", text, re.M)
+    ends = re.findall(r"^cpu-load   end pid (\d+) .*endNs (\d+)\s*$", text, re.M)
+    mentions = len(re.findall(r"cpu-load   (?:start|end) ", text))
+    floods = sorted(run_dir.glob("*.flood"))
+    if wanted is None and not mentions and not floods:
+        return None
+    for path in floods:
+        for n, answer in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if answer.strip() != "accepted":
+                raise Refused(f"{path.name} line {n}: the answer to `faultctl flood` is {answer.strip()!r}, not `accepted`")
+    if mentions != len(starts) + len(ends):
+        raise Refused("a cpu-load line that is not whole")
+    end_of = {}
+    for pid, ns in ends:
+        if pid in end_of:
+            raise Refused(f"two end lines of load pid {pid}")
+        end_of[pid] = int(ns)
+    windows = []
+    for pid, ns in starts:
+        if pid not in end_of:
+            raise Refused(f"the start line of load pid {pid} has no end line")
+        windows.append((int(ns), end_of.pop(pid)))
+    if end_of:
+        raise Refused(f"an end line of load pid {sorted(end_of)[0]} without its start line")
+    windows.sort()
+    for (_, e), (s, _) in zip(windows, windows[1:]):
+        if s <= e:
+            raise Refused("two load windows overlap")
+    if any(e < s for s, e in windows):
+        raise Refused("a load window ends before it starts")
+    answers = sum(len(path.read_text(errors="replace").splitlines()) for path in floods)
+    if floods and answers != len(windows):
+        raise Refused(f"{answers} accepted answers to `faultctl flood`, {len(windows)} load windows")
+    if wanted is not None:
+        if not wanted.strip().isdigit():
+            raise Refused(f"host.txt: loads {wanted!r} not understood")
+        if len(windows) != int(wanted):
+            raise Refused(f"{len(windows)} load windows, {int(wanted)} loads wanted")
+    return Loads(windows)
+
+
 class Run:
     """The quantities of one valid run."""
 
     def __init__(self):
         self.values = {key: [] for key, _ in QUANTITIES}
+        self.values[GAP_LOAD[0]] = []
         self.facts = {}
         self.failed = None   # the reason when the supervisor Failed a run
+        self.loads = None    # Loads of a run under the starvation load
+        self.by_class = {key: {c: [] for c, _ in CLASSES} for key in CLASSIFIED}
+        self.per_load = []   # one row of facts per load
+
+    def add(self, key, end_ns, value):
+        """One sample, with the stamp (ns, target clock) that ends its interval."""
+        self.values[key].append(value)
+        if self.loads is not None:
+            self.by_class[key][self.loads.cls(end_ns)].append(value)
 
 
-def load_run(run_dir, tick_us):
+def load_run(run_dir, tick_us, host=None):
     """A Run, or Refused."""
     prefix = find_prefix(run_dir)
     runs = read_log(prefix)
@@ -358,7 +472,12 @@ def load_run(run_dir, tick_us):
     exchanges = read_exchanges(prefix)
     producers = read_producers(prefix)
     out = Run()
+    out.loads = read_loads(run_dir, read_host(run_dir) if host is None else host, prefix)
     v = out.values
+
+    def at(us):
+        """A stamp of the supervisor on the target's clock, ns."""
+        return start_ns + us * 1000
 
     # Force samples: .times, .meas and hand-sim's `run` answers name the same samples.
     logged = [rec[3] for run in runs for rec in run if rec[0] == FORCE]
@@ -371,19 +490,32 @@ def load_run(run_dir, tick_us):
                       f"{len(said_run)}, or other numbers")
     owner = match_commands(runs, producers)
 
-    v["force_age"] = [age for _, age in ages]
-    v["cadence_source"] = [(b[1] - a[1]) / 1000 for a, b in zip(exchanges, exchanges[1:])]
+    force_us = [rec[2] for run in runs for rec in run if rec[0] == FORCE]
+    for (_, age), us in zip(ages, force_us):
+        out.add("force_age", at(us), age)
+    for a, b in zip(exchanges, exchanges[1:]):
+        out.add("cadence_source", b[1], (b[1] - a[1]) / 1000)
+    stamp_of = {(id(p), seq): at(run[g - 1][2]) for (r, g), (p, seq) in owner.items() for run in [runs[r]]}
+    unstamped = 0
     for p in producers:
-        v["window_age"] += p.ages
+        for seq, age in zip(p.windows, p.ages):
+            ns = stamp_of.get((id(p), seq))
+            if ns is None and out.loads is not None:
+                unstamped += 1       # sent, no command input in the log: no stamp on this clock
+                v["window_age"].append(age)
+            else:
+                out.add("window_age", ns, age)
 
     by_seq = {e[0]: e for e in exchanges}
     unseen = 0
     for r, run in enumerate(runs):
         force = [rec for rec in run if rec[0] == FORCE]
-        v["cadence_supervisor"] += [b[2] - a[2] for a, b in zip(force, force[1:])]
+        for a, b in zip(force, force[1:]):
+            out.add("cadence_supervisor", at(b[2]), b[2] - a[2])
         ticks = [rec[2] for rec in run if rec[0] == TICK]
-        v["tick_spacing"] += [b - a - tick_us for a, b in zip(ticks, ticks[1:])]
-        v["tick_grid"] += [t - ticks[0] - k * tick_us for k, t in enumerate(ticks) if k > 0]
+        for k, (a, b) in enumerate(zip(ticks, ticks[1:]), 1):
+            out.add("tick_spacing", at(b), b - a - tick_us)
+            out.add("tick_grid", at(b), b - ticks[0] - k * tick_us)
 
         # The run's id is the one hand-sim was told for the sample that started the run.
         first = by_seq.get(run[0][3]) if run and run[0][0] == FORCE else None
@@ -404,16 +536,19 @@ def load_run(run_dir, tick_us):
                 continue
             producer, seq = owner[(r, g)]
             if last is not None and last[0] is producer:
-                v["gap_" + producer.gap_class(last[1], seq)].append(us - last[2])
+                if out.loads is not None and out.loads.touches(at(last[2]), at(us)):
+                    v[GAP_LOAD[0]].append(us - last[2])
+                else:
+                    v["gap_" + producer.gap_class(last[1], seq)].append(us - last[2])
             last = (producer, seq, us)
             i = bisect.bisect_left(generations, g)
             if i == len(held):
                 unseen += 1      # the run or hand-sim ended before the next exchange
                 continue
-            delay = (held[i][1] - (start_ns + us * 1000)) / 1000
-            v["delay_all"].append(delay)
+            delay = (held[i][1] - at(us)) / 1000
+            out.add("delay_all", held[i][1], delay)
             if changed or int(f[EVENT_FIELD]) == EVENT_TARGET_CHANGED:
-                v["delay_changed"].append(delay)
+                out.add("delay_changed", held[i][1], delay)
 
     log = Path(f"{prefix}.log")
     text = log.read_text(errors="replace") if log.is_file() else ""
@@ -438,6 +573,43 @@ def load_run(run_dir, tick_us):
         "largest force age": max(v["force_age"]) if v["force_age"] else None,
         "largest tick spacing": max(v["tick_spacing"]) + tick_us if v["tick_spacing"] else None,
     }
+    if out.loads is not None:
+        c = out.by_class
+        commands = sorted(at(rec[2]) for run in runs for rec in run if rec[0] in (COMMAND, REJECTED))
+        tick_ns = [at(rec[2]) for run in runs for rec in run if rec[0] == TICK]
+        inside = {"commands": [0] * len(out.loads.windows), "force": [0] * len(out.loads.windows),
+                  "ticks": [0] * len(out.loads.windows)}
+        age_in = [None] * len(out.loads.windows)
+        for name, stamps in (("commands", commands), ("force", [at(us) for us in force_us]), ("ticks", tick_ns)):
+            for ns in stamps:
+                i = out.loads.index(ns)
+                if i is not None:
+                    inside[name][i] += 1
+        for (_, age), us in zip(ages, force_us):
+            i = out.loads.index(at(us))
+            if i is not None and (age_in[i] is None or age > age_in[i]):
+                age_in[i] = age
+        for i, (s, e) in enumerate(out.loads.windows):
+            k = bisect.bisect_right(commands, e)
+            out.per_load.append([
+                i + 1, round((s - start_ns) / 1e6, 1), round((e - s) / 1e6, 1), inside["commands"][i],
+                inside["force"][i], inside["ticks"][i], age_in[i],
+                round((commands[k - 1] - s) / 1000) if k > 0 else None,
+                round((commands[k] - e) / 1000) if k < len(commands) else None])
+
+        def largest(key, cls, add=0):
+            return max(c[key][cls]) + add if c[key][cls] else None
+
+        out.facts.update({
+            "loads": len(out.loads.windows),
+            "commands in the loads": sum(inside["commands"]),
+            "force samples in the loads": sum(inside["force"]),
+            "ticks in the loads": sum(inside["ticks"]),
+            "sent windows with no stamp": unstamped,
+        })
+        for cls, text in (("in", "in a load"), ("after", "after a load"), ("between", "between loads")):
+            out.facts[f"largest force age {text}"] = largest("force_age", cls)
+            out.facts[f"largest tick spacing {text}"] = largest("tick_spacing", cls, tick_us)
     return out
 
 
@@ -448,7 +620,7 @@ def verdict_of(run_dir, tick_us):
     if not ok:
         return "VOID", why, None, host
     try:
-        return "VALID", "", load_run(run_dir, tick_us), host
+        return "VALID", "", load_run(run_dir, tick_us, host), host
     except Refused as e:
         return "REFUSED", str(e), None, host
 
@@ -503,23 +675,53 @@ def build_tables(entries, clock):
                    "available; Swap total used free). Void rule: swap used above the run's limit, or less than "
                    f"{AVAILABLE_MIN_MB} MB available, at either reading",
                    ["run", "started (UTC)", "verdict", "swap limit MB", "Mem before", "Swap before", "Mem after", "Swap after"], rows))
-    valid = [(name, run) for name, verdict, _, run, _ in entries if verdict == "VALID"]
+    every = [(name, run) for name, verdict, _, run, _ in entries if verdict == "VALID"]
+    loaded = [(name, run) for name, run in every if run.loads is not None]
+    valid = [(name, run) for name, run in every if run.loads is None]
 
     def label(name, run):
         return name + (f" (Failed: {run.failed})" if run.failed else "")
 
-    for key, title in QUANTITIES:
+    def stat_table(title, group, values, total):
+        rows = [[label(name, run)] + [fmt(x) for x in stats(values(run))] for name, run in group]
+        rows.append([total] + [fmt(x) for x in stats([x for _, run in group for x in values(run)])])
+        tables.append((f"{title}. {LABEL}, microseconds", STAT_HEADER, rows))
+
+    for key, title in QUANTITIES if valid or not loaded else []:
         if key in OPTIONAL and not any(run.values[key] for _, run in valid):
             continue
-        rows = [[label(name, run)] + [fmt(x) for x in stats(run.values[key])] for name, run in valid]
-        rows.append([f"all {len(valid)} valid runs"] +
-                    [fmt(x) for x in stats([x for _, run in valid for x in run.values[key]])])
-        tables.append((f"{title}. {LABEL}, microseconds", STAT_HEADER, rows))
+        stat_table(title, valid, lambda run, key=key: run.values[key], f"all {len(valid)} valid runs")
     if valid:
         keys = list(valid[0][1].facts)
         rows = [[label(name, run)] + [fmt(run.facts[k]) for k in keys] for name, run in valid]
         tables.append((f"Per run. {LABEL}; largest force age and largest tick spacing in microseconds",
                        ["run"] + keys, rows))
+
+    # Runs under the starvation load: one table per quantity and class; the command gaps apart.
+    total = f"all {len(loaded)} valid runs under the load"
+    for key, title in QUANTITIES if loaded else []:
+        if key in CLASSIFIED:
+            for cls, text in CLASSES:
+                stat_table(f"{title}; {text}", loaded, lambda run, key=key, cls=cls: run.by_class[key][cls], total)
+            continue
+        if key in OPTIONAL and not any(run.values[key] for _, run in loaded):
+            continue
+        stat_table(f"{title}; gaps that touch no load", loaded, lambda run, key=key: run.values[key], total)
+        if key == "gap_dropped":
+            stat_table(GAP_LOAD[1], loaded, lambda run: run.values[GAP_LOAD[0]], total)
+    if loaded:
+        keys = list(loaded[0][1].facts)
+        rows = [[label(name, run)] + [fmt(run.facts[k]) for k in keys] for name, run in loaded]
+        tables.append((f"Per run under the load. {LABEL}; force ages and tick spacings in microseconds; the "
+                       "first largest force age and tick spacing are over the whole run",
+                       ["run"] + keys, rows))
+        rows = [[label(name, run)] + [fmt(x) for x in row] for name, run in loaded for row in run.per_load]
+        tables.append((f"Per load. {LABEL}; start in ms after the supervisor's start, length in ms, the rest "
+                       "in microseconds; the last command at or before the load's end is given from the load's "
+                       "start, the first command after it from the load's end",
+                       ["run", "load", "start ms", "length ms", "commands in it", "force samples in it",
+                        "ticks in it", "largest force age in it", "last command, from its start",
+                        "first command, from its end"], rows))
     if clock is not None:
         rows, late = clock
         tables.append((f"6 Clock, from clock_probe with no pipeline up. {LABEL}", ["item", "value"],
@@ -579,6 +781,12 @@ def main(argv):
     for name, verdict, reason, run, _ in entries:
         if verdict != "VALID":
             summary.append(f"  {name}: {verdict}: {reason}")
+        elif run.loads is not None:
+            summary.append(f"  {name}: {run.facts['loads']} loads; largest force age / largest tick spacing, us: "
+                           + "; ".join(f"{text} {fmt(run.facts[f'largest force age {text}'])} / "
+                                       f"{fmt(run.facts[f'largest tick spacing {text}'])}"
+                                       for text in ("in a load", "after a load", "between loads"))
+                           + (f"; Failed: {run.failed}" if run.failed else ""))
         else:
             summary.append(f"  {name}: largest force age {fmt(run.facts['largest force age'])} us, largest tick "
                            f"spacing {fmt(run.facts['largest tick spacing'])} us"

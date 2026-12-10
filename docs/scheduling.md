@@ -235,7 +235,7 @@ What else the figures say, and what they do not:
 - In arm B the thread was never seen ready at 9 for longer than about one period of its own
   10 ms timer pulse, and after such a row it was seen at 30 again. That fits a queued pulse at
   30 lifting the thread, which this page had left open before. It is not proof of the
-  mechanism: no kernel trace was taken (T5id), and the thread was never sampled while running
+  mechanism: no kernel trace was taken (T5idc), and the thread was never sampled while running
   at 9.
 - What a read below the load costs is delay of that read's handling, up to about one timer
   period, not the cadence: the head moves by the clock at the pulse, and a waiting read is
@@ -268,8 +268,10 @@ is, or give it a fixed-priority channel as a task of its own. The project owner 
 - Any process in the guest can ask for the load until the security policy exists (T5h): asked
   again and again, the classifier gets its CPU only between two loads. The supervisor's
   fallback is what covers that.
-- The distributions of every timing quantity under this load, the events flood and the kernel
-  trace under load are T5id. No limit is chosen from this page (T5ie).
+- The distributions of every timing quantity under this load are in `docs/qemu-timing.md`,
+  "Under the starvation load: all quantities" (`make measure-load`). The same under an
+  event-request flood (T5idb) and the kernel trace under load (T5idc) have not been made.
+  No limit is chosen from this page (T5ie).
 
 ## Limits
 

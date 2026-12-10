@@ -1,15 +1,21 @@
 #!/bin/bash
 # Timing measurement on the real pipeline in the QNX guest. `make measure` builds the programs
-# and calls `measure.sh baseline`. Not part of `make check`. This machine only.
+# and calls `measure.sh baseline`, `make measure-load` calls `measure.sh load`. Not part of
+# `make check`. This machine only.
 #
 #   qnx/measure.sh baseline    the unloaded pipeline: nothing but the launcher's pipeline runs in
 #                              the guest while a run is measured
+#   qnx/measure.sh load        the same pipeline and the same series, with the starvation load
+#                              (cpu-load, started by the launcher on `faultctl flood`) asked for
+#                              LOADS times in every run
 #
 # Environment: RUNS (valid runs wanted, default 5), ATTEMPTS (at most, default 8), DURATION
 # (seconds per run, default 120), PORT (host port for hand-sim's telemetry, default 9300),
 # SWAP_LIMIT_MB (a run is void above this much host swap used; default 500, the standing rule.
 # Another value is the owner's to give for a day; it is written into series.txt, into every
-# run's host.txt and so into the report).
+# run's host.txt and so into the report). For `load` also: LOADS (loads per run, default 10),
+# LOAD_FIRST_S (seconds from the launcher's start to the first request, default 12) and
+# LOAD_EVERY_S (seconds between requests, default 10).
 #
 # The series:
 #   1. The guest is stopped and started (a fresh guest), the programs are copied to
@@ -35,12 +41,29 @@
 #      on the host and run it again).
 #   4. tests/measure_report.py writes report.txt and report.md, anew every time.
 #
+# `load` differs from `baseline` in this only:
+#   - faultctl and cpu-load are copied to the guest directory as well;
+#   - per run a second ssh session starts, LOAD_FIRST_S seconds after the launcher's, one guest
+#     shell loop: LOADS times `./faultctl flood 1`, with `sleep LOAD_EVERY_S` between, each
+#     answer appended to /dev/shmem/load<N>.flood. That session's shell, its `sleep` and
+#     faultctl are the only processes this script adds in the guest during the measured time;
+#     they run at the shell's priority and are not pinned to a CPU. cpu-load itself is the
+#     launcher's child (launcher/main.cpp, load/main.cpp: 2000 ms, FIFO 15, CPU 1);
+#   - the load windows are the load's own `start … startNs` and `end … endNs` lines in the
+#     launcher's -l file (load<N>.log, where the launcher sends its children's output), never
+#     this host's clock or the loop's sleeps. Loads are not aligned with the replay's joins;
+#   - a run is REFUSED also when an answer is not `accepted`, a start line has no end line or
+#     there are not LOADS load windows. tests/measure_report.py sorts every sample into "in a
+#     load", "after a load" and "between loads" (see its header);
+#   - the prefix in the guest is /dev/shmem/load<N>, the output build/measure/load/.
+#
 # Every path written in the guest during a run is under /dev/shmem, the guest's memory file
 # system: the records of the supervisor, hand-sim and classifier, the launcher's log and its
-# pid file. The guest's disk is written before the series only (the programs).
+# pid file, under `load` the answers to faultctl. The guest's disk is written before the series only (the programs).
 #
-# Output: build/measure/baseline/ (run<N>/, clock_probe.txt, report.txt, report.md). An
-# earlier series there is kept: it is moved to build/measure/baseline-<its time> first.
+# Output: build/measure/baseline/ or build/measure/load/ (run<N>/, clock_probe.txt,
+# report.txt, report.md). An earlier series there is kept: it is moved to
+# build/measure/<name>-<its time> first.
 # Nothing under build/ is ever committed; figures for docs/qemu-timing.md are taken from
 # report.md by hand. This script chooses no limit and changes no parameter.
 #
@@ -55,22 +78,42 @@ ATTEMPTS="${ATTEMPTS:-8}"
 DURATION="${DURATION:-120}"
 PORT="${PORT:-9300}"
 SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-500}"
+LOADS="${LOADS:-10}"
+LOAD_FIRST_S="${LOAD_FIRST_S:-12}"
+LOAD_EVERY_S="${LOAD_EVERY_S:-10}"
+LOAD_MS=2500   # no load is longer: cpu-load's own timer (load/main.cpp)
 STOP_WAIT_S=15
 SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
-[ "${1:-}" = baseline ] && [ $# -eq 1 ] || { echo "usage: measure.sh baseline" >&2; exit 2; }
+[ $# -eq 1 ] || { echo "usage: measure.sh baseline|load" >&2; exit 2; }
+case "$1" in
+    baseline) MODE=baseline; NAME=base; WHAT="baseline (unloaded pipeline)"; EXTRA=() ;;
+    load)     MODE=load; NAME=load; EXTRA=(build/qnx/faultctl build/qnx/cpu-load)
+              WHAT="starvation load ($LOADS times \`faultctl flood\` per run, the first $LOAD_FIRST_S s after the launcher's start, then $LOAD_EVERY_S s apart)" ;;
+    *) echo "usage: measure.sh baseline|load" >&2; exit 2 ;;
+esac
 case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "measure.sh: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
+if [ "$MODE" = load ]; then
+    for value in "$LOADS" "$LOAD_FIRST_S" "$LOAD_EVERY_S" "$DURATION"; do
+        case "$value" in ''|*[!0-9]*) echo "measure.sh: LOADS, LOAD_FIRST_S, LOAD_EVERY_S and DURATION must be whole numbers" >&2; exit 2 ;; esac
+    done
+    # The last load must have ended, with room for the second ssh session's start, before the stop.
+    if [ "$LOADS" -lt 1 ] || [ $(( (LOAD_FIRST_S + (LOADS - 1) * LOAD_EVERY_S) * 1000 + LOAD_MS + 3000 )) -gt $((DURATION * 1000)) ]; then
+        echo "measure.sh: $LOADS loads, the first after $LOAD_FIRST_S s, $LOAD_EVERY_S s apart, do not end inside $DURATION s" >&2
+        exit 2
+    fi
+fi
 cd "$ROOT"
 
-OUT="$ROOT/build/measure/baseline"
+OUT="$ROOT/build/measure/$MODE"
 if [ -e "$OUT" ]; then
     mv "$OUT" "$OUT-$(date -u -r "$OUT" +%Y%m%dT%H%M%SZ)" || exit 1
 fi
 mkdir -p "$OUT" || exit 1
 
-echo "measure    baseline: $RUNS valid runs of $DURATION s wanted, at most $ATTEMPTS attempts; void above $SWAP_LIMIT_MB MB of host swap used; QEMU guest times on a laptop"
+echo "measure    $WHAT: $RUNS valid runs of $DURATION s wanted, at most $ATTEMPTS attempts; void above $SWAP_LIMIT_MB MB of host swap used; QEMU guest times on a laptop"
 qnx/run-guest.sh stop
 qnx/check.sh guest-up || exit 1
 if guest "pidin -F '%n' | grep -Eq 'supervisor|launcher'"; then
@@ -79,10 +122,10 @@ if guest "pidin -F '%n' | grep -Eq 'supervisor|launcher'"; then
 fi
 guest "mkdir -p $GUEST_DIR" || exit 1
 "${SCP[@]}" build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,clock_probe} \
-    data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || { echo "measure    FAILED: copy to the guest" >&2; exit 1; }
+    data/sample/replay_p18.{emg,joins} "${EXTRA[@]}" "root@127.0.0.1:$GUEST_DIR/" || { echo "measure    FAILED: copy to the guest" >&2; exit 1; }
 
 {
-    echo "# steadyhand measurement series: baseline (unloaded pipeline)"
+    echo "# steadyhand measurement series: $WHAT"
     echo "# date:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "# revision:  $(git rev-parse --short HEAD)$(git diff --quiet || echo ' (uncommitted changes)')"
     echo "# guest:     $(guest uname -a)"
@@ -108,19 +151,33 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
         echo "started $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "duration_s $DURATION"
         echo "swap_limit_mb $SWAP_LIMIT_MB"
+        [ "$MODE" = load ] && echo "loads $LOADS"
         free -m | sed -n 's/^\(Mem:\|Swap:\)/before \1/p'
     } > "$RUN/host.txt"
 
     python3 tests/telemetry_listen.py "$PORT" $((DURATION + STOP_WAIT_S)) > "$RUN/telemetry.txt" 2>&1 &
     LISTENER=$!
     sleep 0.5
-    guest "cd $GUEST_DIR && echo \$\$ > /dev/shmem/base$n.pid && exec ./launcher -b . -f replay_p18.emg -j replay_p18.joins -o /dev/shmem/base$n -l /dev/shmem/base$n.log -s -t 10.0.2.2:$PORT" \
+    guest "cd $GUEST_DIR && echo \$\$ > /dev/shmem/$NAME$n.pid && exec ./launcher -b . -f replay_p18.emg -j replay_p18.joins -o /dev/shmem/$NAME$n -l /dev/shmem/$NAME$n.log -s -t 10.0.2.2:$PORT" \
         > "$RUN/status-lines.txt" 2> "$RUN/ssh.err" < /dev/null &
     SSH=$!
 
-    sleep "$DURATION"   # the measured time: nothing is started in the guest
+    if [ "$MODE" = load ]; then
+        # The one thing started in the guest during the measured time: the loop that asks for the loads.
+        ( sleep "$LOAD_FIRST_S"
+          guest "cd $GUEST_DIR && i=0; while [ \$i -lt $LOADS ]; do ./faultctl flood 1 >> /dev/shmem/$NAME$n.flood 2>&1; i=\$((i + 1)); [ \$i -lt $LOADS ] && sleep $LOAD_EVERY_S; done; true" \
+              > "$RUN/loop.txt" 2>&1 < /dev/null ) &
+        LOOP=$!
+    fi
 
-    guest "kill -TERM \$(cat /dev/shmem/base$n.pid)"
+    sleep "$DURATION"   # the measured time: baseline starts nothing in the guest, load only the loop above
+
+    if [ "$MODE" = load ]; then
+        kill -0 "$LOOP" 2>/dev/null && { echo "measure    run $n: the load loop had not ended at the stop" >&2; echo "loop not-ended" >> "$RUN/host.txt"; kill "$LOOP" 2>/dev/null; }
+        wait "$LOOP" 2>/dev/null
+    fi
+
+    guest "kill -TERM \$(cat /dev/shmem/$NAME$n.pid)"
     for _ in $(seq 1 $((STOP_WAIT_S * 10))); do
         kill -0 "$SSH" 2>/dev/null || break
         sleep 0.1
@@ -136,9 +193,9 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
     kill "$LISTENER" 2>/dev/null
     wait "$LISTENER" 2>/dev/null
 
-    "${SCP[@]}" "root@127.0.0.1:/dev/shmem/base$n.*" "$RUN/" || echo "measure    run $n: copy from the guest failed" >&2
+    "${SCP[@]}" "root@127.0.0.1:/dev/shmem/$NAME$n.*" "$RUN/" || echo "measure    run $n: copy from the guest failed" >&2
     # Deleted in the guest: this run's records in /dev/shmem, now copied to the host.
-    guest "rm -f /dev/shmem/base$n.*"
+    guest "rm -f /dev/shmem/$NAME$n.*"
 
     verdict="$(python3 tests/measure_report.py --verdict "$RUN" 2>&1)"
     echo "verdict $verdict" >> "$RUN/host.txt"

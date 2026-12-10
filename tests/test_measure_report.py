@@ -1,5 +1,7 @@
 """measure_report.py on a small made-up record set, without QNX: the six quantities, a dropped
-window, a target change, a Failed run, a void run and records that disagree."""
+window, a target change, a Failed run, a void run and records that disagree; and a run under
+the starvation load: the three classes at a load window's edges, a gap across a load, and the
+load records that refuse a run."""
 import subprocess
 import sys
 from pathlib import Path
@@ -287,3 +289,170 @@ def test_verdict_option_and_usage(tmp_path):
     r = subprocess.run([sys.executable, str(SCRIPT), "--verdict", str(tmp_path / "run1")], capture_output=True, text=True)
     assert r.returncode == 1 and r.stdout.startswith("REFUSED: .meas")
     assert subprocess.run([sys.executable, str(SCRIPT)], capture_output=True).returncode == 2
+
+
+# ---------------------------------------------------------------------------------------
+# A run under the starvation load
+
+LOAD_START_US, LOAD_END_US = 30000, 50000
+
+
+def load_lines(start_us=LOAD_START_US, end_us=LOAD_END_US, pid=77):
+    return [f"cpu-load   start pid {pid} policy FIFO priority 15 runmask 0x2 startNs {START_NS + start_us * 1000}",
+            f"cpu-load   end pid {pid} elapsedMs 20 passes 5 endNs {START_NS + end_us * 1000}"]
+
+
+def loaded_run():
+    """One load from 30000 to 50000 us. Force inputs on both sides of its start, of its end and
+    of the end of the 1000 ms after it; five commands, one of them inside the load."""
+    made = Made()
+    made.force(1000, 1, age=100, reset=True)
+    made.tick(5000)
+    made.force(11000, 2, age=200)
+    made.command(12000, 1, last_hop=4, age=701)
+    made.tick(15000)
+    made.force(21000, 3, age=300)
+    made.command(22000, 2, last_hop=5, age=702)       # gap 10000, touches no load
+    made.force(29999, 4, age=400)                     # 1 us before the load: between loads
+    made.force(30000, 5, age=500)                     # the load's startNs: in it
+    made.command(31000, 3, last_hop=6, age=703)       # in the load; gap 9000 runs into it
+    made.tick(40000)                                  # in the load
+    made.force(50000, 6, age=600)                     # the load's endNs: in it
+    made.force(50001, 7, age=700)                     # after it
+    made.tick(60000)                                  # after it
+    made.command(70000, 4, last_hop=7, age=704)       # gap 39000 out of the load
+    made.command(80000, 5, last_hop=8, age=705)       # gap 10000, touches no load
+    made.force(1050000, 8, age=800)                   # the last microsecond of "after a load"
+    made.force(1050001, 9, age=900)                   # between loads again
+    return made
+
+
+def write_loaded(made, directory, lines=None, loads=1, answers=("accepted",), name="load1", where="log"):
+    lines = load_lines() if lines is None else lines
+    if where == "log":      # where `launcher -l` sends its children's output
+        made.log = ["launcher    30 ms  spawn load pid 77: cpu-load (no arguments)"] + lines
+    made.write(directory, name=name)
+    (directory / "status-lines.txt").write_text(
+        "\n".join(['@status {"v":1}'] + (lines if where == "stdout" else []) + ['@status {"v":1}']) + "\n")
+    if answers is not None:
+        (directory / f"{name}.flood").write_text("".join(a + "\n" for a in answers))
+    if loads is not None:
+        with open(directory / "host.txt", "a") as f:
+            f.write(f"loads {loads}\n")
+    return directory
+
+
+def test_samples_go_to_a_class_by_the_stamp_that_ends_their_interval(tmp_path):
+    run = mr.load_run(write_loaded(loaded_run(), tmp_path / "run1"), 10000)
+    c = run.by_class
+    assert c["force_age"] == {"in": [500, 600], "after": [700, 800], "between": [100, 200, 300, 400, 900]}
+    # 2b: each spacing is where its later force input is.
+    assert c["cadence_supervisor"] == {"in": [1, 20000], "after": [1, 999999], "between": [10000, 10000, 8999, 1]}
+    # 2a goes by the later sample's own timestamp (stamp minus age): sample 5 was taken at 29500,
+    # before the load, sample 7 at 49301, still inside it, and sample 9 at 1049101, still after it.
+    assert [len(c["cadence_source"][k]) for k in ("in", "after", "between")] == [2, 2, 4]
+    assert c["window_age"] == {"in": [703], "after": [704, 705], "between": [701, 702]}
+    assert c["tick_spacing"] == {"in": [15000], "after": [10000], "between": [0]}
+    assert c["tick_grid"] == {"in": [15000], "after": [25000], "between": [0]}
+    for key in mr.CLASSIFIED:
+        assert sorted(x for values in c[key].values() for x in values) == sorted(run.values[key]), key
+    # 4a goes by hand-sim's reply. Command 2 (22000) is held with the reply to sample 4 at 30049,
+    # inside the load; command 3 (31000, in the load) with the reply to sample 6 at 50050, after it.
+    assert c["delay_all"]["in"] == [8049.0] and 19050.0 in c["delay_all"]["after"]
+
+
+def test_a_command_gap_that_touches_a_load_is_3d_and_in_no_other_row(tmp_path):
+    run = mr.load_run(write_loaded(loaded_run(), tmp_path / "run1"), 10000)
+    assert run.values["gap_load"] == [9000, 39000]
+    assert run.values["gap_consecutive"] == [10000, 10000]
+    assert run.values["gap_dropped"] == [] and run.values["gap_other"] == []
+    # A load wholly between two commands, and a dropped window in the same gap: still 3d only.
+    made = loaded_run()
+    at = made.trace.index(trace_line(1, seq=3))
+    del made.trace[at], made.times[at]
+    at = made.windows.index("W 3 6 0 409 0 sent 1 30000 3 703 1")
+    made.windows[at] = "G 6 segment"
+    del made.sent[4:6]
+    run = mr.load_run(write_loaded(made, tmp_path / "run2"), 10000)
+    assert run.values["gap_load"] == [48000]
+    assert run.values["gap_dropped"] == []
+
+
+def test_per_load_facts(tmp_path):
+    run = mr.load_run(write_loaded(loaded_run(), tmp_path / "run1"), 10000)
+    # load, start ms, length ms, commands, force samples, ticks, largest force age, last command
+    # from the start, first command from the end
+    assert run.per_load == [[1, 30.0, 20.0, 1, 2, 1, 600, 1000, 20000]]
+    f = run.facts
+    assert (f["loads"], f["commands in the loads"], f["force samples in the loads"], f["ticks in the loads"]) == (1, 1, 2, 1)
+    assert (f["largest force age in a load"], f["largest force age after a load"],
+            f["largest force age between loads"]) == (600, 800, 900)
+    assert (f["largest tick spacing in a load"], f["largest tick spacing after a load"],
+            f["largest tick spacing between loads"]) == (25000, 20000, 10000)
+    assert f["sent windows with no stamp"] == 0
+
+
+def test_load_records_that_refuse_a_run(tmp_path):
+    def verdict(n, **how):
+        v, reason, run, _ = mr.verdict_of(write_loaded(loaded_run(), tmp_path / str(n), **how), 10000)
+        assert run is None or v == "VALID"
+        return v, reason
+
+    assert verdict(0) == ("VALID", "")
+    assert verdict("0b", where="stdout") == ("VALID", "")    # a launcher without -l
+    v, reason = verdict(1, lines=load_lines()[:1])
+    assert v == "REFUSED" and "start line of load pid 77 has no end line" in reason
+    v, reason = verdict(2, loads=2)
+    assert v == "REFUSED" and reason == "1 load windows, 2 loads wanted"
+    v, reason = verdict(3, answers=("rejected: load active",))
+    assert v == "REFUSED" and "not `accepted`" in reason
+    v, reason = verdict(4, answers=("accepted", "accepted"))
+    assert v == "REFUSED" and "2 accepted answers" in reason
+    v, reason = verdict(5, lines=[], answers=None)        # the loop never ran
+    assert v == "REFUSED" and reason == "0 load windows, 1 loads wanted"
+    v, reason = verdict(6, lines=load_lines() + load_lines(45000, 60000, pid=78), loads=2, answers=None)
+    assert v == "REFUSED" and "overlap" in reason
+    v, reason = verdict(7, lines=[load_lines()[0][:40], load_lines()[1]])
+    assert v == "REFUSED" and "not whole" in reason
+    # The memory rule comes first, as for any run.
+    d = write_loaded(loaded_run(), tmp_path / "8")
+    (d / "host.txt").write_text((d / "host.txt").read_text().replace("          87 ", "         900 "))
+    assert mr.verdict_of(d, 10000)[0] == "VOID"
+
+
+def test_series_report_under_the_load_has_three_class_tables_per_quantity(tmp_path):
+    write_loaded(loaded_run(), tmp_path / "run1")
+    write_loaded(loaded_run(), tmp_path / "run2", name="load2")
+    write_loaded(loaded_run(), tmp_path / "run3", name="load3", lines=load_lines()[:1])
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "runs: 3 attempted, 2 VALID, 0 VOID, 1 REFUSED" in r.stdout
+    assert "run3: REFUSED: the start line of load pid 77 has no end line" in r.stdout
+    assert ("run1: 1 loads; largest force age / largest tick spacing, us: in a load 600 / 25000; "
+            "after a load 800 / 20000; between loads 900 / 10000") in r.stdout
+    md = (tmp_path / "report.md").read_text()
+    titles = [line for line in md.splitlines() if line.startswith("**")]
+    for key, title in mr.QUANTITIES:
+        if key in mr.CLASSIFIED:
+            for _, text in mr.CLASSES:
+                assert any(t.startswith(f"**{title}; {text}. ") for t in titles), (title, text)
+            assert not any(t.startswith(f"**{title}. ") for t in titles), title
+    assert any(t.startswith("**3d Command gap across a load. ") for t in titles)
+    assert any(t.startswith("**3a Command gap, windows of consecutive hops; gaps that touch no load. ") for t in titles)
+    assert "| run1 | 2 | 500 | 500 | 600 | 600 | 600 |" in md               # force age in a load
+    assert "| all 2 valid runs under the load | 4 | 9000 | 9000 | 39000 | 39000 | 39000 |" in md   # 3d
+    assert "| run2 | 1 | 30.0 | 20.0 | 1 | 2 | 1 | 600 | 1000 | 20000 |" in md
+    for t in titles:
+        if "host's memory" not in t:
+            assert "QEMU guest times on a laptop" in t, t
+
+
+def test_a_run_without_load_windows_reports_as_before(tmp_path):
+    run = mr.load_run(small_run().write(tmp_path / "run1"), 10000)
+    assert run.loads is None and run.per_load == [] and "loads" not in run.facts
+    assert all(not values for by in run.by_class.values() for values in by.values())
+    # The launcher's status lines alone do not make it a run under the load.
+    (tmp_path / "run1" / "status-lines.txt").write_text('@status {"v":1}\n')
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "load" not in r.stdout and "load" not in (tmp_path / "report.md").read_text()

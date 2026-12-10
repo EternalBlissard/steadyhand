@@ -24,8 +24,11 @@ laptop. None of them is a hardware measurement and none is a worst-case bound.
 | 100 ms periodic timer | 8 pulses during about 0.8 s of client activity | consistent with the period; not a jitter measurement |
 
 Latency and jitter of the real pipeline without load: the section "Baseline, unloaded pipeline"
-below. Force age under the classifier starvation load: the section "Under the starvation load"
-below it. The other quantities under load, and any deadline measurement, have not been made yet.
+below. Force age under the classifier starvation load, from the starvation experiment: the
+section "Under the starvation load: force age only" below it. Every quantity of the baseline
+under that load: the section "Under the starvation load: all quantities". The same under an
+event-request flood (T5idb), a kernel trace under load (T5idc), arrival gaps on the host
+(T5idd) and any deadline measurement have not been made yet.
 
 Priorities and CPUs of the pipeline's processes and threads, and how they were read back from
 the guest's kernel: `docs/scheduling.md`.
@@ -305,8 +308,8 @@ On two earlier boots of the same day the same 1000 sleeps were 0.5 to 1.3 ms and
   What that much swap in use does to the figures was not examined.
 - 2 virtual CPUs under nested KVM on a shared laptop. No hardware claim and no worst-case
   claim: the largest value of a column is the largest seen in 5 runs of 120 s, nothing more.
-- Baseline only: no load, no starvation, no flood, no fault. Force age under the starvation
-  load is in the next section; everything else under load is T5id.
+- Baseline only: no load, no starvation, no flood, no fault. The same quantities under the
+  starvation load are in "Under the starvation load: all quantities" below.
 - Resolution of the stamps: see the clock table. The timer behind the tick and behind
   hand-sim's sleep is as late as the sleep figures show.
 - A freeze of the whole guest (up to 439 ms was seen on Dec 9) shows in these figures only if
@@ -322,7 +325,7 @@ On two earlier boots of the same day the same 1000 sleeps were 0.5 to 1.3 ms and
   for the telemetry, run during a run, as in `make run`. The run is stopped with one `kill`
   from a second ssh session, after the measured time.
 
-## Under the starvation load (2026-12-10): force age only
+## Under the starvation load: force age only (2026-12-10)
 
 Force age (quantity 1 of the baseline: the `ageUs` the wrapper computes for every force input)
 while `cpu-load` spins for 2000 ms on CPU 1, the classifier's CPU. The supervisor and hand-sim
@@ -343,5 +346,408 @@ chosen here.
 No force sample was missing in any load (200 per load, one per 10 ms), no run Failed, and
 `forceMaxAgeMs` (100 ms) was never near. The arms have 4000 samples each against the baseline's
 59982, so their largest values are not comparable with the baseline's as distributions; the
-full distributions under load are T5id. In arms B and C the reader and, in all arms, the
+full distributions under load are in the next section. In arms B and C the reader and, in all arms, the
 5 ms watcher at FIFO 35 run on CPU 0 beside the supervisor and hand-sim.
+
+## Under the starvation load: all quantities (2026-12-10)
+
+**Status: full series. 5 valid runs of the 5 wanted in 5 attempts, none VOID, none REFUSED, 50
+loads, all accepted; no run Failed. Swap limit of the void rule 1000 MB for this day instead
+of the standing 500 MB.**
+
+Every figure in this section is a QEMU guest time on a laptop, taken from the guest's
+`CLOCK_MONOTONIC`. None is a hardware figure, none is a worst case, and no limit is chosen
+here: `forceMaxAgeMs` and every other parameter are as they were.
+
+### How it was measured
+
+`make measure-load` (`qnx/measure.sh load`, report by `tests/measure_report.py`): the baseline's
+series with its tools, void rule and refusals (fresh guest, `clock_probe`, five valid runs of
+120 s in at most eight attempts, every file of a run in `/dev/shmem`, copy after the stop), and
+in addition:
+
+- `faultctl` and `cpu-load` are copied to the guest directory before the series.
+- In every run a second ssh session starts one shell loop in the guest 12 s after the
+  launcher's: 10 times `./faultctl flood 1`, with `sleep 10` between, each answer appended to
+  `/dev/shmem/load<N>.flood`. For each accepted request the launcher starts `cpu-load`
+  (`load/main.cpp`): 2000 ms by its own clock, FIFO 15, CPU 1, the classifier's CPU, as in
+  `docs/scheduling.md`. The load is unchanged.
+- The load windows are the load's own `start … startNs` and `end … endNs` lines (in the
+  launcher's `-l` file), on the same clock as every stamp. The host's clock and the loop's
+  sleeps are not used for them.
+- A run is REFUSED also when an answer is not `accepted`, a start line has no end line, or the
+  run has not 10 load windows. There was none.
+
+Every sample of quantities 1, 2a, 2b, 3c, 4a, 4b, 5a and 5b is in exactly one of three classes,
+by the stamp that ends its interval:
+
+- **in a load**: from a load's `startNs` to its `endNs`, both included;
+- **after a load**: the 1000 ms after an `endNs`, the classifier's way back;
+- **between loads**: every other time of the run, the 12 s before the first load included.
+
+The ending stamp is: for 1 and 2b the supervisor's stamp of the force input; for 2a the later
+sample's own timestamp; for 3c the supervisor's stamp of the window's command; for 4a and 4b
+hand-sim's reply stamp; for 5a the later tick; for 5b the tick. Command gaps: 3a and 3b hold
+only gaps that touch no load; a gap with a load between its two commands is **3d, command gap
+across a load**, and is in no other row. No sample was removed.
+
+The replay joins two recordings every 5 s; the loads fall on the joins as they come. Nothing
+was aligned and nothing removed.
+
+### Environment of the day
+
+| Item | Value |
+|---|---|
+| Date, revision | 2026-12-10, series started 11:42 UTC; code at `485eb07` plus this task's changes (tools and documents only) |
+| Host | the laptop of the first table; Linux 5.15.167.4-microsoft-standard-WSL2; no other session was working in the repository; no restart that day |
+| QEMU | 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18), KVM nested under WSL2, 2 virtual CPUs, 1 GB |
+| Guest | QNX 8.0.0 x86_64, started fresh before the series (a boot other than the baseline's) |
+| Pipeline | priorities and CPUs of `docs/scheduling.md`; status lines and telemetry on |
+| Run length, loads | 120 s from the launcher's start; 10 loads of 2000 ms a run, started 10.007 to 10.009 s apart, the first 11.96 to 12.18 s after the supervisor's start, the last ended 104.0 to 104.3 s after it |
+| Void rule | swap used above 1000 MB (this day's limit; standing limit 500 MB) or less than 1500 MB available, at either reading |
+
+Host memory per run, the `Mem:` and `Swap:` lines of `free -m` as they were (MB; Mem: total
+used free shared buff/cache available; Swap: total used free):
+
+```
+run1  started 2026-12-10T11:42:50Z  VALID, 10 loads accepted
+  before Mem: 7614        4581        1041          13        2295        3032
+  before Swap:2048         879        1168
+  after Mem:  7614        4660         958          13        2300        2953
+  after Swap: 2048         879        1168
+run2  started 2026-12-10T11:44:52Z  VALID, 10 loads accepted
+  before Mem: 7614        4656         959          13        2303        2957
+  before Swap:2048         879        1168
+  after Mem:  7614        4668         943          13        2307        2945
+  after Swap: 2048         879        1168
+run3  started 2026-12-10T11:46:53Z  VALID, 10 loads accepted
+  before Mem: 7614        4657         951          13        2310        2956
+  before Swap:2048         879        1168
+  after Mem:  7614        4630         973          13        2314        2983
+  after Swap: 2048         879        1168
+run4  started 2026-12-10T11:48:54Z  VALID, 10 loads accepted
+  before Mem: 7614        4624         976          13        2318        2989
+  before Swap:2048         879        1168
+  after Mem:  7614        4631         964          13        2323        2982
+  after Swap: 2048         879        1168
+run5  started 2026-12-10T11:50:55Z  VALID, 10 loads accepted
+  before Mem: 7614        4621         971          13        2326        2992
+  before Swap:2048         879        1168
+  after Mem:  7614        4629         958          13        2331        2984
+  after Swap: 2048         879        1168
+```
+
+`clock_probe` on this boot, no pipeline up: 1000 absolute 10 ms sleeps returned 0.99 to 2.26 ms
+late (median 1.10 ms; the baseline's boot: 0.16 to 1.40 ms, median 0.24 ms); back-to-back clock
+readings 1 ns apart at the least, 10 ns in the median, 81 microseconds at the most.
+
+### Figures
+
+In each table the last row repeats the baseline's row over its five runs from the section
+above. It is from another boot of the guest earlier that day, with 59982 samples against the
+classes' 5000 to 45372. It is beside the "between loads" rows for reading, not as their control.
+
+**1 Force age (the wrapper's ageUs of every force input), under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 2000 | 1 | 2 | 16 | 248 | 373 |
+| in a load | run2 | 2000 | 1 | 2 | 14 | 91 | 288 |
+| in a load | run3 | 2000 | 1 | 2 | 10 | 163 | 214 |
+| in a load | run4 | 2000 | 1 | 2 | 8 | 37 | 335 |
+| in a load | run5 | 2000 | 1 | 2 | 29 | 163 | 425 |
+| in a load | all 5 valid runs | 10000 | 1 | 2 | 14 | 176 | 425 |
+| after a load | run1 | 1000 | 1 | 3 | 17 | 343 | 398 |
+| after a load | run2 | 1000 | 1 | 3 | 23 | 240 | 613 |
+| after a load | run3 | 1000 | 1 | 3 | 20 | 362 | 369 |
+| after a load | run4 | 1000 | 1 | 2 | 20 | 111 | 146 |
+| after a load | run5 | 1000 | 1 | 2 | 17 | 178 | 209 |
+| after a load | all 5 valid runs | 5000 | 1 | 3 | 20 | 338 | 613 |
+| between loads | run1 | 9085 | 1 | 3 | 26 | 189 | 456 |
+| between loads | run2 | 9073 | 1 | 3 | 14 | 168 | 831 |
+| between loads | run3 | 9082 | 1 | 3 | 31 | 201 | 490 |
+| between loads | run4 | 9073 | 1 | 2 | 13 | 224 | 790 |
+| between loads | run5 | 9059 | 1 | 2 | 21 | 129 | 343 |
+| between loads | all 5 valid runs | 45372 | 1 | 3 | 23 | 189 | 831 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 59982 | 1 | 3 | 20 | 226 | 1538 |
+
+**2a Force cadence at the source (hand-sim's timestamps), under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 2000 | 8341.2 | 9999.1 | 10265.7 | 11357.4 | 11702.1 |
+| in a load | run2 | 2000 | 8177.1 | 9999.3 | 10149.8 | 10897.9 | 11812.0 |
+| in a load | run3 | 2000 | 8472.9 | 9999.8 | 10131.6 | 11393.8 | 11511.5 |
+| in a load | run4 | 2000 | 8875.6 | 9999.8 | 10097.1 | 11077.9 | 11164.9 |
+| in a load | run5 | 2000 | 7590.5 | 9999.6 | 10230.3 | 11655.0 | 12409.0 |
+| in a load | all 5 valid runs | 10000 | 7590.5 | 9999.5 | 10198.4 | 11442.7 | 12409.0 |
+| after a load | run1 | 1000 | 8878.3 | 9997.4 | 10237.3 | 10833.7 | 11202.8 |
+| after a load | run2 | 1000 | 7864.9 | 9998.1 | 10352.0 | 11750.9 | 12661.4 |
+| after a load | run3 | 1000 | 7971.9 | 9998.2 | 10252.1 | 11720.7 | 11958.2 |
+| after a load | run4 | 1000 | 8897.4 | 9997.4 | 10226.3 | 10961.0 | 11013.4 |
+| after a load | run5 | 1000 | 8728.2 | 9999.2 | 10208.3 | 11118.7 | 11260.6 |
+| after a load | all 5 valid runs | 5000 | 7864.9 | 9998.0 | 10265.2 | 11621.1 | 12661.4 |
+| between loads | run1 | 9085 | 6644.4 | 9998.3 | 10365.0 | 11376.4 | 13318.5 |
+| between loads | run2 | 9073 | 7280.7 | 9999.3 | 10263.7 | 11535.5 | 12781.4 |
+| between loads | run3 | 9082 | 7325.9 | 9998.0 | 10276.6 | 11457.0 | 13088.1 |
+| between loads | run4 | 9073 | 6969.9 | 9999.5 | 10226.3 | 11491.5 | 12992.9 |
+| between loads | run5 | 9059 | 8283.9 | 9998.9 | 10235.2 | 11198.8 | 11739.7 |
+| between loads | all 5 valid runs | 45372 | 6644.4 | 9998.8 | 10277.9 | 11453.2 | 13318.5 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 59982 | 6068.0 | 9999.2 | 10264.4 | 11803.6 | 13610.1 |
+
+**2b Force cadence at the supervisor (its stamps), under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 2000 | 8178 | 9999 | 10267 | 11502 | 11866 |
+| in a load | run2 | 2000 | 8109 | 9999 | 10158 | 11114 | 11881 |
+| in a load | run3 | 2000 | 8308 | 10000 | 10134 | 11610 | 11676 |
+| in a load | run4 | 2000 | 8825 | 10000 | 10097 | 11183 | 11199 |
+| in a load | run5 | 2000 | 7555 | 9999 | 10247 | 11898 | 12444 |
+| in a load | all 5 valid runs | 10000 | 7555 | 10000 | 10199 | 11504 | 12444 |
+| after a load | run1 | 1000 | 8536 | 9997 | 10239 | 11231 | 11547 |
+| after a load | run2 | 1000 | 7506 | 9998 | 10367 | 12367 | 12661 |
+| after a load | run3 | 1000 | 7608 | 9998 | 10254 | 12060 | 12321 |
+| after a load | run4 | 1000 | 8857 | 9998 | 10243 | 11002 | 11052 |
+| after a load | run5 | 1000 | 8508 | 9999 | 10224 | 11135 | 11479 |
+| after a load | all 5 valid runs | 5000 | 7506 | 9998 | 10272 | 11908 | 12661 |
+| between loads | run1 | 9084 | 6481 | 9998 | 10366 | 11557 | 13448 |
+| between loads | run2 | 9072 | 7281 | 9999 | 10265 | 11674 | 12782 |
+| between loads | run3 | 9081 | 7312 | 9998 | 10283 | 11586 | 12992 |
+| between loads | run4 | 9072 | 6771 | 9999 | 10238 | 11707 | 13159 |
+| between loads | run5 | 9058 | 8145 | 9999 | 10237 | 11236 | 11880 |
+| between loads | all 5 valid runs | 45367 | 6481 | 9999 | 10283 | 11609 | 13448 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 59977 | 4703 | 9999 | 10271 | 11983 | 13875 |
+
+**3a Command gap, windows of consecutive hops, under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| gaps that touch no load | run1 | 1865 | 46426 | 50002 | 50454 | 53414 | 53712 |
+| gaps that touch no load | run2 | 1861 | 47199 | 49999 | 50393 | 52024 | 52820 |
+| gaps that touch no load | run3 | 1863 | 47106 | 50001 | 50451 | 52468 | 52881 |
+| gaps that touch no load | run4 | 1862 | 47110 | 50002 | 50401 | 52549 | 52886 |
+| gaps that touch no load | run5 | 1860 | 46609 | 50002 | 50506 | 52979 | 54057 |
+| gaps that touch no load | all 5 valid runs | 9311 | 46426 | 50001 | 50435 | 52549 | 54057 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 11507 | 46670 | 50000 | 50500 | 52595 | 53245 |
+
+**3b Command gap across a dropped window (join, wrap, overrun), under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| gaps that touch no load | run1 | 34 | 199469 | 200072 | 243779 | 243779 | 243779 |
+| gaps that touch no load | run2 | 34 | 199770 | 200109 | 249939 | 249939 | 249939 |
+| gaps that touch no load | run3 | 34 | 199750 | 200101 | 248097 | 248097 | 248097 |
+| gaps that touch no load | run4 | 34 | 197627 | 200109 | 250563 | 250563 | 250563 |
+| gaps that touch no load | run5 | 34 | 199749 | 200047 | 244227 | 244227 | 244227 |
+| gaps that touch no load | all 5 valid runs | 170 | 197627 | 200101 | 249939 | 250563 | 250563 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 115 | 199651 | 199996 | 200273 | 200341 | 200341 |
+
+**3d Command gap across a load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| across a load | run1 | 10 | 2006116 | 2024813 | 2047558 | 2047558 | 2047558 |
+| across a load | run2 | 10 | 2005265 | 2022140 | 2050065 | 2050065 | 2050065 |
+| across a load | run3 | 10 | 2002293 | 2026169 | 2052093 | 2052093 | 2052093 |
+| across a load | run4 | 10 | 2002189 | 2017056 | 2049460 | 2049460 | 2049460 |
+| across a load | run5 | 10 | 2005772 | 2021907 | 2047077 | 2047077 | 2047077 |
+| across a load | all 5 valid runs | 50 | 2002189 | 2024813 | 2052093 | 2052093 | 2052093 |
+
+**3c Window age at the send (classifier's ageUs), under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 0 | - | - | - | - | - |
+| in a load | run2 | 0 | - | - | - | - | - |
+| in a load | run3 | 0 | - | - | - | - | - |
+| in a load | run4 | 0 | - | - | - | - | - |
+| in a load | run5 | 0 | - | - | - | - | - |
+| in a load | all 5 valid runs | 0 | - | - | - | - | - |
+| after a load | run1 | 155 | 41 | 66 | 1989915 | 1997999 | 1997999 |
+| after a load | run2 | 144 | 39 | 70 | 1989243 | 1999224 | 1999224 |
+| after a load | run3 | 150 | 40 | 76 | 1995461 | 2002206 | 2002206 |
+| after a load | run4 | 169 | 40 | 72 | 1992441 | 1999825 | 1999825 |
+| after a load | run5 | 170 | 39 | 65 | 1989418 | 1997377 | 1997377 |
+| after a load | all 5 valid runs | 788 | 39 | 70 | 1992441 | 2002206 | 2002206 |
+| between loads | run1 | 1755 | 40 | 70 | 136 | 664 | 973 |
+| between loads | run2 | 1762 | 39 | 71 | 150 | 516 | 764 |
+| between loads | run3 | 1758 | 38 | 70 | 201 | 579 | 766 |
+| between loads | run4 | 1738 | 37 | 66 | 155 | 749 | 790 |
+| between loads | run5 | 1735 | 39 | 71 | 163 | 623 | 716 |
+| between loads | all 5 valid runs | 8748 | 37 | 70 | 160 | 674 | 973 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 11627 | 37 | 71 | 192 | 656 | 1173 |
+
+**4a Command-to-application delay, every command, under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 1 | 5707.5 | 5707.5 | 5707.5 | 5707.5 | 5707.5 |
+| in a load | run2 | 0 | - | - | - | - | - |
+| in a load | run3 | 1 | 4321.6 | 4321.6 | 4321.6 | 4321.6 | 4321.6 |
+| in a load | run4 | 1 | 5713.3 | 5713.3 | 5713.3 | 5713.3 | 5713.3 |
+| in a load | run5 | 0 | - | - | - | - | - |
+| in a load | all 5 valid runs | 3 | 4321.6 | 5707.5 | 5713.3 | 5713.3 | 5713.3 |
+| after a load | run1 | 155 | 802.6 | 5794.3 | 9260.4 | 9688.7 | 9688.7 |
+| after a load | run2 | 144 | 723.0 | 3798.7 | 8743.0 | 9573.1 | 9573.1 |
+| after a load | run3 | 150 | 1823.9 | 4764.6 | 9550.4 | 9938.4 | 9938.4 |
+| after a load | run4 | 168 | 58.4 | 5776.7 | 8373.7 | 9870.8 | 9870.8 |
+| after a load | run5 | 170 | 128.2 | 4815.4 | 9111.9 | 9429.4 | 9429.4 |
+| after a load | all 5 valid runs | 787 | 58.4 | 4886.4 | 9111.9 | 9938.4 | 9938.4 |
+| between loads | run1 | 1754 | 2006.2 | 5785.2 | 6135.5 | 8400.8 | 9381.3 |
+| between loads | run2 | 1762 | 894.8 | 3774.3 | 4094.8 | 5743.7 | 5762.1 |
+| between loads | run3 | 1757 | 1857.8 | 4787.0 | 5109.0 | 6477.0 | 7982.4 |
+| between loads | run4 | 1738 | 2761.8 | 5787.1 | 6088.7 | 8521.3 | 8893.4 |
+| between loads | run5 | 1735 | 815.3 | 4771.9 | 5068.1 | 7129.5 | 7732.3 |
+| between loads | all 5 valid runs | 8746 | 815.3 | 4861.8 | 6029.6 | 7696.8 | 9381.3 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 11627 | 42.8 | 3797.7 | 4946.6 | 5318.0 | 6349.9 |
+
+**4b Command-to-application delay, commands that changed the target, under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 0 | - | - | - | - | - |
+| in a load | run2 | 0 | - | - | - | - | - |
+| in a load | run3 | 0 | - | - | - | - | - |
+| in a load | run4 | 0 | - | - | - | - | - |
+| in a load | run5 | 0 | - | - | - | - | - |
+| in a load | all 5 valid runs | 0 | - | - | - | - | - |
+| after a load | run1 | 0 | - | - | - | - | - |
+| after a load | run2 | 0 | - | - | - | - | - |
+| after a load | run3 | 0 | - | - | - | - | - |
+| after a load | run4 | 0 | - | - | - | - | - |
+| after a load | run5 | 0 | - | - | - | - | - |
+| after a load | all 5 valid runs | 0 | - | - | - | - | - |
+| between loads | run1 | 18 | 2752.7 | 5730.5 | 5923.3 | 5923.3 | 5923.3 |
+| between loads | run2 | 18 | 3512.1 | 3787.7 | 3986.7 | 3986.7 | 3986.7 |
+| between loads | run3 | 18 | 4630.6 | 4777.1 | 5063.8 | 5063.8 | 5063.8 |
+| between loads | run4 | 18 | 5508.2 | 5802.3 | 5926.4 | 5926.4 | 5926.4 |
+| between loads | run5 | 18 | 4448.2 | 4805.2 | 4945.2 | 4945.2 | 4945.2 |
+| between loads | all 5 valid runs | 90 | 2752.7 | 4847.6 | 5926.4 | 5926.4 | 5926.4 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 90 | 480.9 | 3773.0 | 4908.8 | 4908.8 | 4908.8 |
+
+**5a Tick lateness: spacing minus the tick period, under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 2000 | -717 | 0 | 79 | 275 | 747 |
+| in a load | run2 | 2000 | -734 | -2 | 157 | 644 | 718 |
+| in a load | run3 | 2000 | -1064 | -1 | 139 | 636 | 973 |
+| in a load | run4 | 2000 | -746 | 0 | 150 | 653 | 729 |
+| in a load | run5 | 2000 | -816 | 0 | 150 | 807 | 838 |
+| in a load | all 5 valid runs | 10000 | -1064 | -1 | 144 | 653 | 973 |
+| after a load | run1 | 1000 | -1466 | -3 | 186 | 689 | 1501 |
+| after a load | run2 | 1000 | -858 | 0 | 221 | 685 | 826 |
+| after a load | run3 | 1000 | -654 | -2 | 192 | 504 | 632 |
+| after a load | run4 | 1000 | -1008 | 1 | 201 | 731 | 1072 |
+| after a load | run5 | 1000 | -1141 | -3 | 228 | 340 | 1008 |
+| after a load | all 5 valid runs | 5000 | -1466 | -1 | 215 | 694 | 1501 |
+| between loads | run1 | 9084 | -1222 | -1 | 184 | 652 | 1227 |
+| between loads | run2 | 9071 | -1165 | -2 | 195 | 584 | 1168 |
+| between loads | run3 | 9080 | -2892 | -1 | 195 | 760 | 2808 |
+| between loads | run4 | 9072 | -1439 | -2 | 202 | 608 | 1462 |
+| between loads | run5 | 9057 | -1045 | -1 | 283 | 748 | 1014 |
+| between loads | all 5 valid runs | 45364 | -2892 | -1 | 207 | 696 | 2808 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 59977 | -6478 | -1 | 203 | 674 | 6474 |
+
+**5b Tick lateness: stamp minus a grid from the run's first tick, under the starvation load. QEMU guest times on a laptop, microseconds**
+
+| class | run | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| in a load | run1 | 2000 | -55 | -16 | 129 | 271 | 730 |
+| in a load | run2 | 2000 | -72 | -14 | 169 | 684 | 709 |
+| in a load | run3 | 2000 | -98 | -42 | 114 | 582 | 1032 |
+| in a load | run4 | 2000 | -57 | 0 | 152 | 657 | 756 |
+| in a load | run5 | 2000 | -143 | -93 | 89 | 680 | 737 |
+| in a load | all 5 valid runs | 10000 | -143 | -20 | 137 | 680 | 1032 |
+| after a load | run1 | 1000 | -49 | 13 | 191 | 662 | 1498 |
+| after a load | run2 | 1000 | -60 | 20 | 255 | 847 | 848 |
+| after a load | run3 | 1000 | -85 | -4 | 186 | 506 | 597 |
+| after a load | run4 | 1000 | -47 | 34 | 234 | 765 | 1051 |
+| after a load | run5 | 1000 | -137 | -51 | 145 | 301 | 1060 |
+| after a load | all 5 valid runs | 5000 | -137 | 7 | 218 | 765 | 1498 |
+| between loads | run1 | 9084 | -62 | 21 | 210 | 675 | 1221 |
+| between loads | run2 | 9071 | -75 | 18 | 217 | 585 | 1192 |
+| between loads | run3 | 9080 | -102 | -7 | 208 | 770 | 2868 |
+| between loads | run4 | 9072 | -55 | 37 | 245 | 656 | 1451 |
+| between loads | run5 | 9057 | -146 | -52 | 284 | 729 | 1056 |
+| between loads | all 5 valid runs | 45364 | -146 | 6 | 227 | 682 | 2868 |
+| baseline, unloaded (another boot, section above) | all 5 valid runs | 59977 | -124 | 21 | 224 | 677 | 6515 |
+
+**Per run under the load. QEMU guest times on a laptop; force age and tick spacing in microseconds**
+
+| run | supervisor runs | force samples | ticks | commands | windows dropped | timer overruns | loads | commands stamped in the loads | force samples in the loads | ticks in the loads | largest force age: in a load | after a load | between loads | largest tick spacing: in a load | after a load | between loads |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| run1 | 1 | 12085 | 12085 | 1910 | 34 | 0 | 10 | 0 | 2000 | 2000 | 373 | 398 | 456 | 10747 | 11501 | 11227 |
+| run2 | 1 | 12073 | 12072 | 1906 | 34 | 0 | 10 | 0 | 2000 | 2000 | 288 | 613 | 831 | 10718 | 10826 | 11168 |
+| run3 | 1 | 12082 | 12081 | 1908 | 34 | 0 | 10 | 0 | 2000 | 2000 | 214 | 369 | 490 | 10973 | 10632 | 12808 |
+| run4 | 1 | 12073 | 12073 | 1907 | 34 | 0 | 10 | 0 | 2000 | 2000 | 335 | 146 | 790 | 10729 | 11072 | 11462 |
+| run5 | 1 | 12059 | 12058 | 1905 | 34 | 0 | 10 | 0 | 2000 | 2000 | 425 | 209 | 343 | 10838 | 11008 | 11014 |
+
+**Per run: the 10 loads and the commands around them. QEMU guest times on a laptop**
+
+| run | load length, ms | force samples in one load | ticks in one load | last command before a load, ms before its start: nearest to farthest | first command after a load, microseconds after its end: smallest to largest |
+|---|---:|---:|---:|---:|---:|
+| run1 | 2000.0 | 200 | 200 | 5.3 to 47.0 | 553 to 824 |
+| run2 | 2000.0 | 200 | 200 | 4.6 to 46.8 | 614 to 3283 |
+| run3 | 2000.0 | 200 | 200 | 1.6 to 51.5 | 634 to 932 |
+| run4 | 2000.0 | 200 | 200 | 1.4 to 48.7 | 686 to 945 |
+| run5 | 2000.0 | 200 | 200 | 5.1 to 46.3 | 591 to 829 |
+
+### What the figures say, as facts
+
+- In the 50 loads the supervisor handled 200 force samples and 200 ticks per load, 10000 of
+  each in all, none missing. Largest force age in a load 425 microseconds, in the 1000 ms
+  after a load 613, between loads 831 (baseline row: 1538). Largest tick spacing in a load
+  10.97 ms, after a load 11.50 ms, between loads 12.81 ms (baseline: 16.47 ms). The supervisor
+  and hand-sim are on CPU 0, the load on CPU 1.
+- No command was stamped inside any load. The last command before a load came 1.4 to 51.5 ms
+  before the load's start, the first after it 0.55 to 0.95 ms after the load's end, once
+  3.28 ms. So the 50 gaps across a load are 2002 to 2052 ms: the load's 2000 ms plus what
+  was left of a 50 ms hop.
+- The first window sent after each load had waited through it: its age at the send (3c) is
+  1.99 to 2.00 s, which is 50 of the 788 "after a load" samples; the largest of the other 738
+  is 513 microseconds. The classifier sends such a window; whether it should is not this
+  section's question.
+- Each run has 34 dropped windows, 24 at joins or the wrap and 10 marked `overrun`, one for
+  each load (the baseline: 23 per run, no `overrun`). The command gaps across those are in
+  3b: its values above 201 ms (up to 250.6 ms) are of this kind. Which gap belongs to which
+  drop was not listed.
+- Command-to-application delay (4a) in the 1000 ms after a load: up to 9.94 ms, 99th
+  percentile 9.11 ms, against 6.03 ms between loads in the same runs (99th) and 4.95 ms in the
+  baseline. The medians differ from run to run as in the baseline (3.8 to 5.8 ms). Three
+  commands sent just before a load were held by hand-sim inside it. No command that changed
+  the target was applied in or within 1000 ms after a load (4b: 0 samples in both classes).
+- Mode changes, read from the supervisor's lines in the launcher's log (not from the report
+  tool): in each of the 50 loads there was exactly one, out of ACTIVE, 30 to 82 ms after the
+  load's start (25 to HOLD_SAFE, 25 to RELAX_SAFE); ACTIVE came back 403 to 453 ms after the
+  load's end, in every case with the same classifier. One supervisor run per series run, no
+  restart, no run Failed.
+
+### Limits
+
+- One load shape only: 2000 ms at FIFO 15 on CPU 1. No load on CPU 0, no longer load, no two
+  loads at once, no event-request flood.
+- 50 loads in all, 10 a run, on one day and one boot of the guest. "In a load" has 10000 force
+  samples and ticks, "after a load" 5000, 3d has 50 gaps: the largest value of a row is the
+  largest seen in that many, nothing more. No worst-case claim and no hardware claim.
+- The loads meet the replay's joins as they fall; they were not aligned with them, and no load
+  or join was left out.
+- During a run the shell loop, its `sleep` and, ten times, `faultctl` run in the guest beside
+  the pipeline, at the shell's priority and not pinned to a CPU, started over a second ssh
+  session. The baseline's runs had none of that.
+- "Between loads" is not the baseline: it is the same run, with a load every 10 s and the
+  classifier back in ACTIVE for most but not all of it. The baseline rows beside it are from
+  another boot of the guest, about an hour earlier, on which absolute sleeps were about
+  0.9 ms less late (see `clock_probe` above). Differences between a "between loads" row and
+  its baseline row may come from the boot as well as from the loads.
+- Host memory: every run had 879 MB of host swap in use, above the standing 500 MB limit and
+  inside the 1000 MB limit given for this day; available memory was 2.9 to 3.0 GB. What that
+  much swap in use does to the figures was not examined.
+- The class of a sample is that of the one stamp named above. A force sample taken just
+  before a load's start and handled just after it counts as "in a load".
+- The limits of the baseline section hold here too: the supervisor's stamp is taken when it
+  handles an input; force age is elapsed sample age and no execution-time guarantee; a reply
+  is not proof of application; a freeze of the whole guest shows only if the guest's clock
+  runs on through it; the timer and clock resolution of the clock table.
+- No limit is chosen from this section (T5ie, T5if).
