@@ -495,7 +495,8 @@ void stopRequests() {
 void argumentLists() {
     const Config a = audit();
     expect(join(childArgs(a, Role::Supervisor, 0)) == "supervisor -o logs/run", "audit: supervisor gets -o");
-    expect(join(childArgs(a, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent", "audit: hand-sim record");
+    expect(join(childArgs(a, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent -m logs/run.force.1.meas",
+           "audit: hand-sim send record and measurement record");
     expect(join(childArgs(a, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins", "audit: emg-resmgr file and joins");
     expect(join(childArgs(a, Role::Classifier, 1)) == "classifier -r logs/run.producer.1.sent -w logs/run.producer.1.windows",
            "audit: classifier 1 records");
@@ -512,11 +513,11 @@ void argumentLists() {
     d.joins.clear();
     expect(join(childArgs(d, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg", "no joins file: no -j");
 
-    // -t goes to hand-sim only, unchanged, after the record option; demo runs too.
+    // -t goes to hand-sim only, unchanged, after the record options; demo runs too.
     Config t = audit();
     t.telemetry = "10.0.2.2:9200";
-    expect(join(childArgs(t, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent -t 10.0.2.2:9200",
-           "audit with -t: hand-sim gets it after its record");
+    expect(join(childArgs(t, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent -m logs/run.force.1.meas -t 10.0.2.2:9200",
+           "audit with -t: hand-sim gets it after its records");
     expect(join(childArgs(t, Role::Supervisor, 0)) == "supervisor -o logs/run" &&
                join(childArgs(t, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins" &&
                join(childArgs(t, Role::Classifier, 1)) == join(childArgs(a, Role::Classifier, 1)),

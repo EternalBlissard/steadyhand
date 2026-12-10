@@ -285,8 +285,6 @@ bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr
 
 void doSpawn(Launcher& l, Role role, int number) {
     std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
-    // Audit run: hand-sim also keeps its measurement record, next to its send record.
-    if (role == Role::HandSim && launch::auditRun(l.cfg)) args.insert(args.end(), {"-m", l.cfg.prefix + ".force.1.meas"});
     const std::string path = l.bin + "/" + launch::program(role);
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));

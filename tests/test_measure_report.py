@@ -59,7 +59,7 @@ class Made:
         self.windows.append(f"W {last_hop - 3} {last_hop} 0 409 0 sent 1 30000 {seq} {age} 1")
         self.sent += [f"S {seq}", f"A {seq} run 1 0"]
 
-    def write(self, directory, name="base1", mem=GOOD_MEM, mem_after=GOOD_MEM):
+    def write(self, directory, name="base1", mem=GOOD_MEM, mem_after=GOOD_MEM, swap_limit=None):
         directory.mkdir(parents=True, exist_ok=True)
         files = {".trace": self.trace, ".times": self.times, ".meas": self.meas, ".force.1.meas": self.m,
                  ".producer.1.sent": self.sent, ".producer.1.windows": self.windows, ".log": self.log}
@@ -67,7 +67,8 @@ class Made:
             (directory / (name + suffix)).write_text("\n".join(lines) + "\n")
         (directory / "host.txt").write_text(
             f"run 1\nstarted 2026-12-10T12:00:00Z\nbefore {mem[0]}\nbefore {mem[1]}\n"
-            f"after {mem_after[0]}\nafter {mem_after[1]}\n")
+            f"after {mem_after[0]}\nafter {mem_after[1]}\n"
+            + ("" if swap_limit is None else f"swap_limit_mb {swap_limit}\n"))
         return directory
 
 
@@ -220,6 +221,34 @@ def test_last_sample_and_last_send_may_lack_their_answer(tmp_path):
     made.windows.append("W 9 12 0 409 0 sent 1 30000 5 700 1")
     made.log = []
     assert mr.verdict_of(made.write(tmp_path / "run1"), 10000)[0] == "VALID"
+
+
+def test_the_swap_limit_is_the_one_the_run_was_started_with(tmp_path):
+    at_900 = (GOOD_MEM[0], "Swap:           2048         900        1148")
+    at_1001 = (GOOD_MEM[0], "Swap:           2048        1001        1047")
+    low = ("Mem:            7614        6400         100          15        1100        1499", at_900[1])
+    assert mr.verdict_of(small_run().write(tmp_path / "a", mem=at_900), 10000)[0] == "VOID"
+    assert mr.verdict_of(small_run().write(tmp_path / "b", mem=at_900, mem_after=at_900, swap_limit=1000),
+                         10000)[0] == "VALID"
+    verdict, reason, _, _ = mr.verdict_of(small_run().write(tmp_path / "c", mem_after=at_1001, swap_limit=1000), 10000)
+    assert verdict == "VOID" and reason == "swap used 1001 MB after the run (limit 1000)"
+    # Another swap limit leaves the limit on available memory where it was.
+    verdict, reason, _, _ = mr.verdict_of(small_run().write(tmp_path / "d", mem=low, swap_limit=1000), 10000)
+    assert verdict == "VOID" and "available 1499 MB before the run" in reason and "swap" not in reason
+    # A limit line that is no number voids the run; it is not replaced by the default.
+    verdict, reason, _, _ = mr.verdict_of(small_run().write(tmp_path / "e", swap_limit="lots"), 10000)
+    assert verdict == "VOID" and "swap limit not understood" in reason
+
+    series = tmp_path / "series"
+    small_run().write(series / "run1", mem=at_900, mem_after=at_900, swap_limit=1000)
+    small_run().write(series / "run2", name="base2", mem=at_1001, swap_limit=1000)
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(series)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "runs: 2 attempted, 1 VALID, 1 VOID, 0 REFUSED" in r.stdout
+    assert "void rule: swap used above 1000 MB (the limit each run was started with), or less than 1500 MB" in r.stdout
+    md = (series / "report.md").read_text()
+    assert "| run1 | 2026-12-10T12:00:00Z | VALID | 1000 |" in md
+    assert "void rule: swap used above 1000 MB" in md
 
 
 def test_series_report_lists_void_and_refused_runs_and_keeps_them_out_of_the_figures(tmp_path):

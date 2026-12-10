@@ -17,8 +17,10 @@ and after the run) and the records of one audit run of the launcher under one pr
     <p>.log                    optional: the launcher's -l file (timer overruns, fail reason)
 
 Verdict of a run:
-    VOID     a `free -m` reading before or after it shows swap used above 500 MB or less
-             than 1500 MB available. Listed, in no figure.
+    VOID     a `free -m` reading before or after it shows swap used above the run's limit or
+             less than 1500 MB available. The swap limit is 500 MB unless the run's host.txt
+             has a line `swap_limit_mb <n>` (qnx/measure.sh writes the limit the series was
+             started with); the limit of every run is printed. Listed, in no figure.
     REFUSED  the step log is INCOMPLETE or the records do not agree: the force sample numbers
              of .times, .meas and the M lines that say `run`; the command inputs of the log
              and the windows the classifiers sent and had answered `run`. Listed, in no
@@ -127,9 +129,21 @@ def read_host(run_dir):
     return out
 
 
+def swap_limit(host):
+    """The run's void limit for swap used, MB: its own `swap_limit_mb` line, else the default.
+    None when the line is there and is not a whole number."""
+    text = host.get("swap_limit_mb")
+    if text is None:
+        return SWAP_USED_MAX_MB
+    return int(text) if text.strip().isdigit() else None
+
+
 def memory_verdict(host):
     """(ok, text): the void rule on the four kept `free -m` lines."""
     reasons = []
+    limit = swap_limit(host)
+    if limit is None:
+        return (False, f"swap limit not understood: {host['swap_limit_mb']!r}")
     for when in ("before", "after"):
         mem, swap = host.get(f"{when} Mem:"), host.get(f"{when} Swap:")
         if mem is None or swap is None:
@@ -141,8 +155,8 @@ def memory_verdict(host):
         except (IndexError, ValueError):
             reasons.append(f"`free -m` reading {when} the run not understood")
             continue
-        if swap_used > SWAP_USED_MAX_MB:
-            reasons.append(f"swap used {swap_used} MB {when} the run (limit {SWAP_USED_MAX_MB})")
+        if swap_used > limit:
+            reasons.append(f"swap used {swap_used} MB {when} the run (limit {limit})")
         if available < AVAILABLE_MIN_MB:
             reasons.append(f"available {available} MB {when} the run (at least {AVAILABLE_MIN_MB} wanted)")
     return (not reasons, "; ".join(reasons))
@@ -482,11 +496,13 @@ def build_tables(entries, clock):
     rows = []
     for name, verdict, reason, _, host in entries:
         rows.append([name, host.get("started", "-"), verdict + (f": {reason}" if reason else ""),
+                     fmt(swap_limit(host)),
                      host.get("before Mem:", "-"), host.get("before Swap:", "-"),
                      host.get("after Mem:", "-"), host.get("after Swap:", "-")])
     tables.append(("Runs and the host's memory (`free -m`, MB: Mem total used free shared buff/cache "
-                   "available; Swap total used free)",
-                   ["run", "started (UTC)", "verdict", "Mem before", "Swap before", "Mem after", "Swap after"], rows))
+                   "available; Swap total used free). Void rule: swap used above the run's limit, or less than "
+                   f"{AVAILABLE_MIN_MB} MB available, at either reading",
+                   ["run", "started (UTC)", "verdict", "swap limit MB", "Mem before", "Swap before", "Mem after", "Swap after"], rows))
     valid = [(name, run) for name, verdict, _, run, _ in entries if verdict == "VALID"]
 
     def label(name, run):
@@ -555,7 +571,11 @@ def main(argv):
     valid = [e for e in entries if e[1] == "VALID"]
     summary = [f"runs: {len(entries)} attempted, {len(valid)} VALID, "
                f"{sum(1 for e in entries if e[1] == 'VOID')} VOID, "
-               f"{sum(1 for e in entries if e[1] == 'REFUSED')} REFUSED. {LABEL}; no limit is chosen here."]
+               f"{sum(1 for e in entries if e[1] == 'REFUSED')} REFUSED. {LABEL}; no limit is chosen here.",
+               "void rule: swap used above "
+               + " or ".join(str(n) for n in sorted({swap_limit(e[4]) for e in entries} - {None})) +
+               f" MB (the limit each run was started with), or less than {AVAILABLE_MIN_MB} MB available, "
+               "at either `free -m` reading."]
     for name, verdict, reason, run, _ in entries:
         if verdict != "VALID":
             summary.append(f"  {name}: {verdict}: {reason}")

@@ -6,7 +6,10 @@
 #                              the guest while a run is measured
 #
 # Environment: RUNS (valid runs wanted, default 5), ATTEMPTS (at most, default 8), DURATION
-# (seconds per run, default 120), PORT (host port for hand-sim's telemetry, default 9300).
+# (seconds per run, default 120), PORT (host port for hand-sim's telemetry, default 9300),
+# SWAP_LIMIT_MB (a run is void above this much host swap used; default 500, the standing rule.
+# Another value is the owner's to give for a day; it is written into series.txt, into every
+# run's host.txt and so into the report).
 #
 # The series:
 #   1. The guest is stopped and started (a fresh guest), the programs are copied to
@@ -23,8 +26,8 @@
 #      Deleted in the guest: those copied files, so the next run starts with the memory file
 #      system as empty as the first.
 #   3. Each run gets a verdict from tests/measure_report.py --verdict:
-#        VOID     a `free -m` reading before or after it had swap used above 500 MB or less
-#                 than 1500 MB available. Kept, listed, in no figure.
+#        VOID     a `free -m` reading before or after it had swap used above SWAP_LIMIT_MB or
+#                 less than 1500 MB available. Kept, listed, in no figure.
 #        REFUSED  its records do not agree, or its step log is INCOMPLETE. Kept, listed, in no
 #                 figure. Never repaired.
 #        VALID    everything else, a run the supervisor Failed included (marked in the report).
@@ -51,12 +54,14 @@ RUNS="${RUNS:-5}"
 ATTEMPTS="${ATTEMPTS:-8}"
 DURATION="${DURATION:-120}"
 PORT="${PORT:-9300}"
+SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-500}"
 STOP_WAIT_S=15
 SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
 [ "${1:-}" = baseline ] && [ $# -eq 1 ] || { echo "usage: measure.sh baseline" >&2; exit 2; }
+case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "measure.sh: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
 cd "$ROOT"
 
 OUT="$ROOT/build/measure/baseline"
@@ -65,7 +70,7 @@ if [ -e "$OUT" ]; then
 fi
 mkdir -p "$OUT" || exit 1
 
-echo "measure    baseline: $RUNS valid runs of $DURATION s wanted, at most $ATTEMPTS attempts; QEMU guest times on a laptop"
+echo "measure    baseline: $RUNS valid runs of $DURATION s wanted, at most $ATTEMPTS attempts; void above $SWAP_LIMIT_MB MB of host swap used; QEMU guest times on a laptop"
 qnx/run-guest.sh stop
 qnx/check.sh guest-up || exit 1
 if guest "pidin -F '%n' | grep -Eq 'supervisor|launcher'"; then
@@ -84,6 +89,7 @@ guest "mkdir -p $GUEST_DIR" || exit 1
     echo "# qemu:      $(qemu-system-x86_64 --version | head -1), $([ -w /dev/kvm ] && echo KVM || echo TCG), 2 vCPU, 1G"
     echo "# host:      $(uname -sr)"
     echo "# duration:  $DURATION s per run"
+    echo "# void rule: host swap used above $SWAP_LIMIT_MB MB or less than 1500 MB available, at either reading"
     echo "# All times are QEMU guest times on a laptop, not hardware measurements."
 } > "$OUT/series.txt"
 
@@ -101,6 +107,7 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
         echo "run $n"
         echo "started $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "duration_s $DURATION"
+        echo "swap_limit_mb $SWAP_LIMIT_MB"
         free -m | sed -n 's/^\(Mem:\|Swap:\)/before \1/p'
     } > "$RUN/host.txt"
 

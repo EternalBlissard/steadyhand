@@ -210,7 +210,10 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
             if (auditRun(c)) args.insert(args.end(), {"-o", c.prefix});
             break;
         case Role::HandSim:
-            if (auditRun(c)) args.insert(args.end(), {"-r", c.prefix + ".force.1.sent"});
+            // Audit run: its send record and, next to it, its measurement record.
+            if (auditRun(c)) {
+                args.insert(args.end(), {"-r", c.prefix + ".force.1.sent", "-m", c.prefix + ".force.1.meas"});
+            }
             if (!c.telemetry.empty()) args.insert(args.end(), {"-t", c.telemetry});
             break;
         case Role::Resmgr:
