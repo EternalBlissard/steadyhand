@@ -26,6 +26,20 @@ def require_session(session) -> None:
                          "session 3 is the untouched test set")
 
 
+# The one exception, docs/ml-final-evaluation.md: session 3 as the evaluation session of
+# ml/modal_final_eval.py::final, with the confirmation word. Never a training session.
+FINAL_SESSION = 3
+FINAL_CONFIRM = "session-3-once"
+
+
+def require_evaluation_session(session, confirm=None) -> None:
+    """The session a final-evaluation job evaluates on: 1 or 2 as `require_session` (the dry
+    run), or FINAL_SESSION when `confirm` is FINAL_CONFIRM. Raises ValueError otherwise."""
+    if type(session) is int and session == FINAL_SESSION and confirm == FINAL_CONFIRM:
+        return
+    require_session(session)
+
+
 def segment_windows(segments, sample_rate_hz: int, n_recording: int) -> list:
     """Every complete window of every segment as (start, end, gesture, trial), end exclusive,
     in sample indices of the recording; segment order, then window order.
