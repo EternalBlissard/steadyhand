@@ -9,12 +9,17 @@ build/dashboard/state-<row>.png. Rows with event keys also check the event list 
 incident sentence (scripted event batches inside the page, EVENT_SCRIPT). Every row checks the
 header, the fixed chips, the source mode, the gesture chips, the replay watermark and the
 mode-change cue; one more run with reduced motion checks that the cue has no transition.
+Fault toolbar (DD-8): every row checks the six cells (label, key, state line, the reason a
+button may not be pressed); the rows of FAULT_ROWS (switches ?fault, ?answer, ?focus) check a
+request and its answers, the keys that must do nothing and the reason shown on focus, each with
+build/dashboard/state-<row>.png. The badge has its fill only while the run is Running.
 The live row starts host/bridge.py on free ports, plays hand-sim's part on the telemetry port
 and reads the page (?live=1) through Chromium's DevTools port while the frames arrive: before
 any telemetry, rest pose, closed pose in a running trial, a failed run, sender closed. Then it
 plays the launcher's part on the bridge's stdin (status and event lines of launcher -s): mode,
-fail reason and event list from the supervisor's data, a lost range, a late batch, and the
-status going stale while telemetry stays fresh.
+fail reason and event list from the supervisor's data, a lost range, a late batch, the restart
+button, the fault keys against a script that plays the bridge's --fault-command (acknowledged,
+rejected, no answer), and the status going stale while telemetry stays fresh.
 Fonts: every run waits until the page's font faces have ended loading (a virtual-time budget
 for the file:// runs, a wait on the probe for the live row), then checks that each face of
 FONT_FACES is loaded and that both families are drawn from the files in host/fonts/ (a text
@@ -145,36 +150,40 @@ REDUCED_MOTION = "frame=7&age=0.5"   # a row with the cue on, run again with red
 # Row keys added by the header and chips task: lit (index of the lit gesture chip, None: none
 # lit; script: 0 rest, 1 hand close, 5 wrist extension, 7 hand close, 8-11 rest, 12 hand open),
 # replay (watermark, no fault buttons), cue (mode-cue class; mode changes arrive at 1, 7, 11, 12).
+# why: the reason the four built fault buttons may not be pressed (none: they may).
+WAITING_WHY, FAILED_WHY, STALE_WHY, CLOSED_WHY = "run waiting", "run failed", "source stale", "disconnected"
+PENDING_WHY = "restart not yet confirmed"
 ROWS = [
     ("1", "running live", "frame=1", dict(
         source=FIXTURE, lit=2, cue=True, badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False)),
     ("2", "waiting live", "frame=0", dict(
-        source=FIXTURE, lit=0, cue=False, badge="RELAX_SAFE", run="WAITING", dim=False, hatch=False, panel=False)),
+        source=FIXTURE, lit=0, cue=False, badge="RELAX_SAFE", run="WAITING", dim=False, hatch=False, panel=False,
+        why=WAITING_WHY)),
     ("3", "stale", "frame=1&age=3", dict(
         source="STALE · 3 s", lit=None, cue=False, last="Last confirmed: ACTIVE, 3 s ago", run="RUNNING",
-        dim=True, hatch=True, panel=False, small=True)),
+        dim=True, hatch=True, panel=False, small=True, why=STALE_WHY)),
     ("4", "disconnected", "frame=6", dict(
         source="DISCONNECTED", lit=None, last="Last confirmed: ACTIVE, 1 s ago", run="RUNNING",
-        dim=True, hatch=False, panel=False, outline=True)),
+        dim=True, hatch=False, panel=False, outline=True, why=CLOSED_WHY)),
     ("5", "failed live", "frame=8", dict(
         source=FIXTURE, lit=0, badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
         panel=True, reason=REASON, restart_disabled=False, small=True,
-        incident="Run failed: " + REASON, lost=LOST)),
+        incident="Run failed: " + REASON, lost=LOST, why=FAILED_WHY)),
     ("6a", "failed stale", "frame=8&age=3", dict(
         source="STALE · 3 s", lit=None, last="Last confirmed: HOLD_SAFE, 3 s ago", run="FAILED: " + REASON,
-        dim=True, hatch=True, panel=True, reason=REASON, restart_disabled=True)),
+        dim=True, hatch=True, panel=True, reason=REASON, restart_disabled=True, why=STALE_WHY)),
     ("6b", "failed disconnected", "frame=9", dict(
         source="DISCONNECTED", lit=None, last="Last confirmed: HOLD_SAFE, 1 s ago", run="FAILED: " + REASON,
-        dim=True, hatch=False, panel=True, reason=REASON, restart_disabled=True)),
+        dim=True, hatch=False, panel=True, reason=REASON, restart_disabled=True, why=CLOSED_WHY)),
     ("6c", "failed replay", "frame=8&replay=1", dict(
         source=REPLAY, replay=True, lit=0, small=True, badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False, hatch=False,
         panel=True, reason=REASON, restart_disabled=True)),
     ("7", "restart pressed", "frame=8&pressed=1", dict(
         source=FIXTURE, lit=0, badge="HOLD_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
-        faults_disabled=True, small=True)),
+        why=PENDING_WHY, small=True)),
     ("7b", "restart pressed, echo pending", "frame=11&pressed=1", dict(
         source=RECORDED, lit=0, badge="RELAX_SAFE", run=PENDING, dim=True, hatch=False, panel=False,
-        faults_disabled=True)),
+        why=PENDING_WHY)),
     ("8", "new run", "frame=12&pressed=1", dict(
         source=RECORDED, lit=1, badge="ACTIVE", run="RUNNING", dim=False, hatch=False, panel=False,
         dividers=["Trial 8 started"], trial="Trial 8", small=True, lost=LOST, denied=DENIED,
@@ -200,11 +209,108 @@ ROWS = [
         panel=False)),
     ("12", "mode cue settled", "frame=8&age=0.5", dict(
         source=FIXTURE, lit=0, cue=False, badge="HOLD_SAFE", run="FAILED: " + REASON, dim=False,
-        hatch=False, panel=True, reason=REASON, restart_disabled=False)),
+        hatch=False, panel=True, reason=REASON, restart_disabled=False, why=FAILED_WHY)),
     ("13", "mode change, then stale", "frame=7&age=2", dict(
         source="STALE · 2 s", last="Last confirmed: HOLD_SAFE, 2 s ago", run="RUNNING", lit=None,
-        cue=False, dim=True, hatch=True, panel=False)),
+        cue=False, dim=True, hatch=True, panel=False, why=STALE_WHY)),
 ]
+
+# Fault toolbar (DD-8), in DOM order: label, is a request built for it.
+FAULTS = [("Kill classifier", True), ("Freeze classifier", True), ("Flood CPU", False),
+          ("Add sensor noise", True), ("Flatline sensor", True), ("Send rogue command", False)]
+NOT_BUILT = "not built yet"
+BUSY = "another request is waiting for its answer"
+REJECTED = "rejected: sensor fault active"
+NOISE_7 = {"path": "/fault/noise", "body": {"runId": 7}}
+KILL_7 = {"path": "/fault/kill-classifier", "body": {"runId": 7, "classifier": 1}}
+# Rows for the toolbar alone: (row, name, switches, want). Keys of want: why as in ROWS; focus
+# (the button ?focus names: its reason, if it has one, is in its state line); states ({key:
+# state line text}, every other line empty); request and requests (the last request built and
+# how many); like (a row of ROWS whose incident, events, status texts and classes must be
+# equal; with requests=0 also the toolbar and the announcements: the key changed nothing).
+FAULT_ROWS = [
+    ("f-focus-enabled", "focus on a button that may be pressed", "frame=1&focus=1", dict(focus=1)),
+    ("f-focus-not-built", "focus on Flood CPU", "frame=1&focus=3", dict(focus=3)),
+    ("f-focus-waiting", "focus, run waiting", "frame=0&focus=2", dict(why=WAITING_WHY, focus=2)),
+    ("f-focus-stale", "focus, stale", "frame=1&age=3&focus=2", dict(why=STALE_WHY, focus=2)),
+    ("f-focus-disconnected", "focus, disconnected", "frame=6&focus=2", dict(why=CLOSED_WHY, focus=2)),
+    ("f-focus-failed", "focus, run failed", "frame=8&focus=2", dict(why=FAILED_WHY, focus=2)),
+    ("f-focus-pending", "focus, restart pressed", "frame=8&pressed=1&focus=2", dict(why=PENDING_WHY, focus=2)),
+    ("f-requested", "key 4", "frame=1&fault=4", dict(why=BUSY, states={4: "requested"}, request=NOISE_7, requests=1)),
+    ("f-requested-focus", "key 4, focus on its button", "frame=1&fault=4&focus=4",
+     dict(why=BUSY, focus=4, states={4: "requested"}, request=NOISE_7, requests=1)),
+    ("f-kill", "key 1", "frame=1&fault=1", dict(why=BUSY, states={1: "requested"}, request=KILL_7, requests=1)),
+    ("f-ack", "key 4, acknowledged", "frame=1&fault=4&answer=ack&age=0.5",
+     dict(states={4: "acknowledged"}, request=NOISE_7, requests=1, like="1")),
+    ("f-reject", "key 4, rejected", "frame=1&fault=4&answer=reject&age=0.5",
+     dict(states={4: REJECTED}, request=NOISE_7, requests=1, like="1")),
+    ("f-none", "key 4, no answer after 6 s", "frame=7&fault=4&answer=none",
+     dict(states={4: "no answer"}, request=NOISE_7, requests=1, like="10")),
+    ("f-key-not-built", "key 3", "frame=1&fault=3", dict(requests=0, like="1")),
+    ("f-key-waiting", "key 4, run waiting", "frame=0&fault=4", dict(why=WAITING_WHY, requests=0, like="2")),
+    ("f-key-replay", "key 4, replay", "frame=5&fault=4&replay=1", dict(replay=True, requests=0, like="6d")),
+]
+
+
+def fault_problems(p, want, base=None):
+    """The fault toolbar of a probe against a row of ROWS or FAULT_ROWS; `base`: the probe of
+    the row named by want["like"]."""
+    bad = []
+
+    def same(name, got, exp):
+        if got != exp:
+            bad.append(f"{name} {got!r}, expected {exp!r}")
+
+    faults = p["faults"]
+    same("fault labels", [f["label"] for f in faults], [label for label, _ in FAULTS])
+    same("fault keys", [(f["key"], f["shortcut"]) for f in faults], [(str(i), str(i)) for i in range(1, 7)])
+    same("state lines named by their buttons", [f["describedBy"] for f in faults], [f["stateId"] for f in faults])
+    same("fault buttons disabled natively", [f["nativeDisabled"] for f in faults], [False] * 6)
+    same("requests built", p["faultRequests"], want.get("requests", 0))
+    same("last request", p["faultRequest"], want.get("request"))
+    if base is not None:
+        same("incident as without the key", p["incident"], base["incident"])
+        same("events as without the key", p["events"], base["events"])
+        same("classes as without the key", p["classes"], base["classes"])
+        same("status texts as without the key", {k: v["text"] for k, v in p["status"].items()},
+             {k: v["text"] for k, v in base["status"].items()})
+        if want.get("requests", 0) == 0:
+            same("toolbar as without the key", faults, base["faults"])
+            same("announcements as without the key", p["a11y"]["live"]["log"], base["a11y"]["live"]["log"])
+    if want.get("replay"):
+        same("fault buttons rendered", [f["rendered"] for f in faults], [False] * 6)
+        return bad
+    reasons = [want.get("why") if built else NOT_BUILT for _, built in FAULTS]
+    same("fault reasons", [f["reason"] for f in faults], reasons)
+    same("fault buttons disabled", [f["disabled"] for f in faults], [r is not None for r in reasons])
+    states = [want.get("states", {}).get(i, "") for i in range(1, 7)]
+    focus = want.get("focus")
+    shown = [False] * 6
+    if focus and reasons[focus - 1] is not None and states[focus - 1] != "requested":
+        states[focus - 1] = reasons[focus - 1]
+        shown[focus - 1] = True
+    same("state lines", [f["state"] for f in faults], states)
+    same("reason shown", [f["reasonShown"] for f in faults], shown)
+    same("focus", p["activeElement"], FAULTS[focus - 1][0] if focus else None)
+    region = p["regions"]["region-faults"]
+    edge = None
+    for f in faults:
+        for part in ("box", "buttonBox", "stateBox"):
+            if not inside(f[part], region):
+                bad.append(f'{f["label"]}: {part} leaves the fault toolbar')
+        if f["statePx"] < 18:
+            bad.append(f'{f["label"]}: state line {f["statePx"]:g} px')
+        if f["stateBox"]["y"] + EPS < f["buttonBox"]["y"] + f["buttonBox"]["h"]:
+            bad.append(f'{f["label"]}: state line not beneath its button')
+        if f["stateCut"]:
+            bad.append(f'{f["label"]}: state line {f["state"]!r} is cut')
+        if edge is not None and f["box"]["x"] + EPS < edge:
+            bad.append(f'{f["label"]}: overlaps the cell before it')
+        edge = f["box"]["x"] + f["box"]["w"]
+    small = p["smallestText"]
+    if small is None or small["px"] < 18:
+        bad.append(f"smallest text {small}")
+    return bad
 
 
 def event_problems(p, want):
@@ -293,10 +399,17 @@ def identity_problems(p, want):
         bad.append("caption leaves the hand region")
 
     # live: badge and hand-region border carry the mode colour; otherwise the border is a hairline
-    if "badge" in want:
+    # only while the run is Running; else the badge keeps its word without a fill, muted, and
+    # the border is muted with it
+    if "badge" in want and want["run"] == "RUNNING":
         if p["badgeBackground"] in (p["hairlineColour"], "rgba(0, 0, 0, 0)"):
             bad.append(f"badge background {p['badgeBackground']} is not a mode colour")
         same("hand border colour", p["handBorderColour"], p["badgeBackground"])
+    elif "badge" in want:
+        same("badge background", p["badgeBackground"], "rgba(0, 0, 0, 0)")
+        same("badge word colour", [t["colour"] for t in p["a11y"]["texts"] if t["element"] == "#mode-badge"],
+             [p["mutedColour"]])
+        same("hand border colour", p["handBorderColour"], p["mutedColour"])
     else:
         same("hand border colour", p["handBorderColour"], p["hairlineColour"])
     if "cue" in want:
@@ -336,7 +449,7 @@ def row_problems(p, want):
         same("fail reason", st["fail-reason"]["text"], want["reason"])
         same("restart text", st["restart"]["text"], "Restart simulated trial")
         same("restart disabled", p["restartDisabled"], want["restart_disabled"])
-    same("fault buttons disabled", p["faultsDisabled"], [want.get("faults_disabled", False)] * 6)
+    bad += fault_problems(p, want)
     same("dividers", p["dividers"], want.get("dividers", []))
     if "trial" in want:
         same("trial", st["trial"]["text"], want["trial"])
@@ -366,7 +479,7 @@ def row_problems(p, want):
 BODY_RATIO, LARGE_RATIO, RING_RATIO = 4.5, 3.0, 3.0
 # Large status text (3:1); every other text is body text (4.5:1).
 LARGE_TEXT = ("#mode-badge", "#force-value", "#incident-sentence", "#watermark", "#source-status")
-FAULT_STOPS = [f'#region-faults button "Fault {i}"' for i in range(1, 7)]
+FAULT_STOPS = [f'#region-faults button "{label}"' for label, _ in FAULTS]
 MOVING = ["#mode-badge", "#region-hand"]     # the two 200 ms border colours of DD-11, nothing else
 SOURCE_SAID = {FIXTURE: "Source: live, fixture input", RECORDED: "Source: live, recorded EMG input",
                REPLAY: "Telemetry replay", "DISCONNECTED": "Source: disconnected"}
@@ -400,6 +513,18 @@ SAID_RUNS = [
     ("whole session, restart pressed", "frame=12&pressed=1&steps=1", session_said(12)),
     ("failed, then 3 s without a frame", "frame=8&age=3&steps=1", session_said(8, pressed=False) + ["Source: stale"]),
     ("replay", "frame=5&replay=1&steps=1",
+     ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started", "Source: stale",
+      "Telemetry replay"]),
+    # Key 4 at script index 1; the script's answer is due at index 2, "no answer" at index 7.
+    ("key 4, acknowledged", "frame=5&fault=4&answer=ack&steps=1",
+     session_said(1) + ["Add sensor noise: requested", "Add sensor noise: acknowledged"] + session_said(5)[2:]),
+    ("key 4, rejected", "frame=5&fault=4&answer=reject&steps=1",
+     session_said(1) + ["Add sensor noise: requested", "Add sensor noise: rejected, sensor fault active"]
+     + session_said(5)[2:]),
+    ("key 4, no answer", "frame=7&fault=4&answer=none&steps=1",
+     session_said(1) + ["Add sensor noise: requested"] + session_said(6)[2:]
+     + [SESSION_SAID[7][0] + ". Add sensor noise: no answer"]),
+    ("key 4 in replay", "frame=5&fault=4&replay=1&steps=1",
      ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started", "Source: stale",
       "Telemetry replay"]),
 ]
@@ -480,11 +605,12 @@ def contrast_problems(p):
 
 
 def expected_stops(want):
-    """Tab order of a row: source bar, restart when enabled, fault buttons left to right."""
+    """Tab order of a row: source bar, restart when enabled, the six fault buttons left to right
+    (a tab stop also when they may not be pressed; none in replay)."""
     stops = ["#source-status"]
     if want.get("panel") and not want.get("restart_disabled", True):
         stops.append("#restart")
-    if not want.get("replay") and not want.get("faults_disabled"):
+    if not want.get("replay"):
         stops += FAULT_STOPS
     return stops
 
@@ -756,9 +882,28 @@ def live_problems(chrome):
                       "    sys.exit(1)\n"
                       "open(sys.argv[1], 'a').write('restart\\n')\nprint('accepted')\n")
     sent = lambda: sent_file.read_text().count("\n") if sent_file.exists() else 0
+    # The fault command of this row writes its words (action, run id, classifier) to a file,
+    # then plays the launcher: accepted; a rejection while the reject file exists; no end
+    # while the slow file exists (the bridge kills it at its limit).
+    fault_file = Path(work.name) / "faults"
+    fault_reject = Path(work.name) / "fault-reject"
+    fault_slow = Path(work.name) / "fault-slow"
+    fault_script = Path(work.name) / "fault.py"
+    fault_script.write_text("import os, sys, time\n"
+                            "log, reject, slow = sys.argv[1:4]\n"
+                            "open(log, 'a').write(' '.join(sys.argv[4:]) + '\\n')\n"
+                            "if os.path.exists(slow):\n"
+                            "    time.sleep(60)\n"
+                            "if os.path.exists(reject):\n"
+                            "    print('rejected: ' + open(reject).read())\n"
+                            "    sys.exit(1)\n"
+                            "print('accepted')\n")
+    asked = lambda: fault_file.read_text().splitlines() if fault_file.exists() else []
     bridge = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
                                "--http-port", "0", "--launcher-lines", "-", "--restart-command",
-                               f"'{sys.executable}' '{script}' '{sent_file}' '{reject_file}'"], stdin=subprocess.PIPE,
+                               f"'{sys.executable}' '{script}' '{sent_file}' '{reject_file}'", "--fault-command",
+                               f"'{sys.executable}' '{fault_script}' '{fault_file}' '{fault_reject}' '{fault_slow}'"],
+                              stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True)
     browser = sender = launcher = None
     try:
@@ -817,7 +962,7 @@ def live_problems(chrome):
                     if png_size(path) != (W, H):
                         bad.append(f"screenshot {name} is {png_size(path)}")
 
-                def common(step, p, source):
+                def common(step, p, source, border="hairlineColour"):
                     st = p["status"]
                     same(step, "source bar", st["source-status"]["text"], source)
                     same(step, "mode badge", p["modeBadge"], {"text": NO_MODE, "rendered": True})
@@ -826,8 +971,11 @@ def live_problems(chrome):
                     same(step, "caption", (st["gesture-caption"]["text"], st["gesture-caption"]["rendered"]),
                          (NO_PREDICTION, True))
                     same(step, "restart disabled", p["restartDisabled"], True)
-                    same(step, "hand border colour", p["handBorderColour"], p["hairlineColour"])
+                    same(step, "hand border colour", p["handBorderColour"], p[border])
                     same(step, "incident", p["incident"], "No event data received")
+                    same(step, "fault reasons", [f["reason"] for f in p["faults"]],
+                         [NOT_BUILT if not built else "disconnected" if source == "DISCONNECTED" else
+                          "supervisor status not received" for _, built in FAULTS])
                     same(step, "supervisor row", ["Supervisor status", "not received"] in p["diagnostics"], True)
                     same(step, "fixed chips", p["fixedChips"], FIXED_CHIPS)
                     same(step, "force value px", p["forceValuePx"], 40)
@@ -865,11 +1013,11 @@ def live_problems(chrome):
                 sender = Sender(telemetry_port)
                 sender.start()
                 p = wait(step, lambda p: p["status"]["source-status"]["text"] == RECORDED)
-                common(step, p, RECORDED)
+                common(step, p, RECORDED, border="mutedColour")
                 same(step, "bones", p["bones"], REST_BONES)
                 same(step, "run line", p["status"]["run-line"]["text"], "WAITING")
                 same(step, "trial", p["status"]["trial"]["text"], "")
-                same(step, "force text", (p["forceText"], p["forceUnit"]), ("0", "of limit 300 · sensor units"))
+                same(step, "force text", (p["forceText"], p["forceUnit"]), ("0", "no limit: run waiting · sensor units"))
                 same(step, "feed row", feed_row(p), "simulator telemetry")
 
                 step = "running"
@@ -888,13 +1036,20 @@ def live_problems(chrome):
                 running_bones = p["bones"]
                 shot("state-live.png")
 
+                step = "running, limit 0"
+                sender.pose = dict(sender.pose, limit=0)
+                p = wait(step, lambda p: p["forceUnit"] != "of limit 300 · sensor units")
+                same(step, "force unit", p["forceUnit"], "no limit: hand not driven · sensor units")
+
+                # A failed run as hand-sim reports it: limit 0 by its contract.
                 step = "failed"
-                sender.pose = dict(sender.pose, run="Failed", force=310, skipped=7)
+                sender.pose = dict(sender.pose, run="Failed", force=310, limit=0, skipped=7)
                 sender.sock.sendall(b"not a telemetry line\n")
                 p = wait(step, lambda p: p["status"]["run-line"]["text"].startswith("FAILED"))
                 same(step, "skipped row", ["snapshots skipped by the simulator", "7"] in p["diagnostics"], True)
                 same(step, "bad row", ["lines dropped as bad", "1"] in p["diagnostics"], True)
-                common(step, p, RECORDED)
+                same(step, "force text", (p["forceText"], p["forceUnit"]), ("310", "no limit: run failed · sensor units"))
+                common(step, p, RECORDED, border="mutedColour")
                 same(step, "run line", p["status"]["run-line"]["text"], "FAILED: reason not received")
                 same(step, "fail reason", (p["status"]["fail-reason"]["text"], p["status"]["fail-reason"]["rendered"]),
                      ("reason not received", True))
@@ -937,6 +1092,10 @@ def live_problems(chrome):
                 st = p["status"]
                 same(step, "source bar", st["source-status"]["text"], RECORDED)
                 same(step, "mode badge", p["modeBadge"], {"text": "HOLD_SAFE", "rendered": True})
+                same(step, "badge fill, hand border in a failed run", (p["badgeBackground"], p["handBorderColour"]),
+                     ("rgba(0, 0, 0, 0)", p["mutedColour"]))
+                same(step, "fault reasons", [f["reason"] for f in p["faults"]],
+                     [FAILED_WHY if built else NOT_BUILT for _, built in FAULTS])
                 same(step, "last-confirmed shown", st["mode-last"]["rendered"], False)
                 same(step, "run line", st["run-line"]["text"], "FAILED: " + REASON)
                 same(step, "fail reason", (st["fail-reason"]["text"], st["fail-reason"]["rendered"]), (REASON, True))
@@ -979,7 +1138,7 @@ def live_problems(chrome):
                                   "document.activeElement === document.body ? '(page)' : "
                                   "document.activeElement.id || document.activeElement.textContent.slice(0, 20)")
                     walk.append(at["result"].get("value"))
-                stops = ["source-status", "restart"] + [f"Fault {i}" for i in range(1, 7)]
+                stops = ["source-status", "restart"] + [label for label, _ in FAULTS]
                 same(step, "Tab key order", walk, ((["(page)"] + stops) * 2)[:11])
                 cdp.call("Runtime.evaluate", expression="document.activeElement.blur()")
                 said = p["a11y"]["live"]["log"]
@@ -1021,6 +1180,93 @@ def live_problems(chrome):
                 same(step, "trial", p["status"]["trial"]["text"], "Trial 5")
                 same(step, "divider row", "Trial 5 started" in rows(p), True)
                 same(step, "restarts sent", sent(), 1)
+
+                # The fault keys on the live feed: one POST to the bridge per key, with the frame's
+                # run id and, for a classifier fault, the number of the status line; the answer in
+                # the button's state line; none when the stream opens again.
+                def key(digit):
+                    for kind in ("keyDown", "keyUp"):
+                        cdp.call("Input.dispatchKeyEvent", type=kind, key=str(digit), code=f"Digit{digit}",
+                                 windowsVirtualKeyCode=48 + digit, nativeVirtualKeyCode=48 + digit)
+
+                states = lambda p: [f["state"] for f in p["faults"]]
+                reasons = lambda p: [f["reason"] for f in p["faults"]]
+                free = [None if built else NOT_BUILT for _, built in FAULTS]
+
+                step = "faults may be pressed"
+                p = wait(step, lambda p: reasons(p) == free)
+                same(step, "state lines", states(p), [""] * 6)
+                same(step, "badge filled", p["badgeBackground"] not in ("rgba(0, 0, 0, 0)", p["hairlineColour"]), True)
+                same(step, "hand border colour", p["handBorderColour"], p["badgeBackground"])
+                same(step, "force unit", p["forceUnit"], "of limit 300 · sensor units")
+                same(step, "commands run", asked(), [])
+                incident = p["incident"]
+
+                step = "key 4"
+                key(4)
+                p = wait(step, lambda p: states(p)[3] == "acknowledged")
+                same(step, "state lines", states(p), ["", "", "", "acknowledged", "", ""])
+                same(step, "commands run", asked(), ["noise 5"])
+                same(step, "request", p["faultRequest"], {"path": "/fault/noise", "body": {"runId": 5}})
+                same(step, "may be pressed again", reasons(p), free)
+                same(step, "incident", p["incident"], incident)
+                shot("state-live-fault-acknowledged.png")
+
+                step = "key 1"
+                key(1)
+                p = wait(step, lambda p: states(p)[0] == "acknowledged")
+                same(step, "commands run", asked(), ["noise 5", "kill-classifier 5 1"])
+                same(step, "request", p["faultRequest"],
+                     {"path": "/fault/kill-classifier", "body": {"runId": 5, "classifier": 1}})
+
+                step = "key 5, rejected by the launcher"
+                fault_reject.write_text("sensor fault active")
+                key(5)
+                p = wait(step, lambda p: states(p)[4] != "" and states(p)[4] != "requested")
+                same(step, "state lines", states(p), ["acknowledged", "", "", "acknowledged", REJECTED, ""])
+                same(step, "commands run", len(asked()), 3)
+                same(step, "may be pressed again", reasons(p), free)
+                fault_reject.unlink()
+
+                step = "key 4 in a text field"
+                cdp.call("Runtime.evaluate", expression="{ const i = document.createElement('input'); "
+                         "i.id = 'probe-input'; document.body.append(i); i.focus(); }")
+                key(4)
+                time.sleep(0.3)
+                p = probe()
+                same(step, "commands run", len(asked()), 3)
+                same(step, "requests built", p["faultRequests"], 3)
+                cdp.call("Runtime.evaluate", expression="document.getElementById('probe-input').remove()")
+
+                step = "key 4, no answer"
+                fault_slow.write_text("")
+                key(4)
+                pressed = time.monotonic()
+                p = wait(step + " (requested)", lambda p: states(p)[3] == "requested")
+                same(step, "reasons while it waits", reasons(p), [BUSY if built else NOT_BUILT for _, built in FAULTS])
+                key(5)      # a second request while one is open: not made
+                shot("state-live-fault-requested.png")
+                cdp.call("Runtime.evaluate", expression="window.probeReopenStream()")
+                p = wait(step + " (stream open again)", lambda p: p["status"]["source-status"]["text"] == RECORDED)
+                same(step, "still requested", states(p)[3], "requested")
+                p = wait(step, lambda p: states(p)[3] == "no answer")
+                same(step, "ended at the bridge's limit", 4.5 <= time.monotonic() - pressed <= 7.5, True)
+                fault_slow.unlink()
+                time.sleep(0.5)
+                p = probe()
+                same(step, "state lines", states(p), ["acknowledged", "", "", "no answer", REJECTED, ""])
+                same(step, "commands run", asked(), ["noise 5", "kill-classifier 5 1", "flatline 5", "noise 5"])
+                same(step, "may be pressed again", reasons(p), free)
+                same(step, "smallest text", p["smallestText"]["px"] >= 18, True)
+                bad.extend(f"{step}: {problem}" for problem in fault_problems(
+                    p, dict(states={1: "acknowledged", 4: "no answer", 5: REJECTED}, requests=4,
+                            request={"path": "/fault/noise", "body": {"runId": 5}})))
+                said = p["a11y"]["live"]["log"]
+                for sentence in ("Add sensor noise: requested", "Add sensor noise: acknowledged",
+                                 "Kill classifier: acknowledged", "Flatline sensor: rejected, sensor fault active",
+                                 "Add sensor noise: no answer"):
+                    same(step, f"announced {sentence!r}", any(sentence in text for text in said), True)
+                shot("state-live-fault-no-answer.png")
 
                 # The page still shows run 5 failed while the bridge already has it Running: the
                 # page's thread is kept busy for 400 ms, the status changes after 100 ms, and the
@@ -1104,7 +1350,7 @@ def live_problems(chrome):
                 same(step, "trial 5 announced", [text for text in said if "Trial 5 started" in text] != [], True)
                 same(step, "pending announced", PENDING_SAID in said, True)
                 same(step, "ages, forces or rows announced", [text for text in said if re.search(r"\d s\b|\d{3}", text)], [])
-                if len(said) > 30:
+                if len(said) > 45:
                     bad.append(f"{step}: {len(said)} announcements in one short session: {said[-6:]!r}")
                 sender.stop()
                 sender = None
@@ -1123,8 +1369,10 @@ def live_problems(chrome):
         work.cleanup()
     shown = (f"{len(FONT_FACES)} faces loaded through the bridge, both families drawn | {RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
              f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
-             f"FAILED: {REASON} | {LOST} | rows{LATE} | no chip lit | Tab key: source bar, restart, six faults | announced without ages | restart pressed: 1 sent, WAITING, none "
-             f"on reopen | Trial 5 started | refused: run 5 is not failed | rejected by the launcher: no fresh status | "
+             f"FAILED: {REASON}, badge without fill | {LOST} | rows{LATE} | no chip lit | Tab key: source bar, restart, six faults by label | announced without ages | restart pressed: 1 sent, WAITING, none "
+             f"on reopen | Trial 5 started | key 4: noise 5 acknowledged | key 1: kill-classifier 5 1 | key 5: {REJECTED} | "
+             f"key 4 in a text field: nothing | key 4: no answer at the bridge's limit, none on reopen | failed, limit 0: "
+             f"no limit: run failed | refused: run 5 is not failed | rejected by the launcher: no fresh status | "
              f"restart sent · no new run after 6 s, 2 sent, second press refused | then status stale, last confirmed")
     return bad, shown
 
@@ -1152,6 +1400,15 @@ def main():
                 row_shot.unlink()
             run_chrome(chrome, profile, f"--screenshot={row_shot}", row_url)
             rows.append((read_probe(row_dom), row_shot))
+        fault_rows = []
+        for row, _name, switches, _want in FAULT_ROWS:
+            row_url = PAGE.as_uri() + "?" + switches
+            row_dom = run_chrome(chrome, profile, "--dump-dom", row_url + "&probe=1")
+            row_shot = OUT_DIR / f"state-{row}.png"
+            if row_shot.exists():
+                row_shot.unlink()
+            run_chrome(chrome, profile, f"--screenshot={row_shot}", row_url)
+            fault_rows.append((read_probe(row_dom), row_shot))
 
         calm = read_probe(run_chrome(chrome, profile, "--force-prefers-reduced-motion", "--dump-dom",
                                      PAGE.as_uri() + "?" + REDUCED_MOTION + "&probe=1"))
@@ -1264,6 +1521,28 @@ def main():
             shown += f' | caption "{CAPTION}"'
         if want.get("cue"):
             shown += " | mode cue"
+        check(f"row {row} {name}", not bad, shown if not bad else "; ".join(bad))
+
+    by_row = {row: row_probe for (row, _n, _s, _w), (row_probe, _shot) in zip(ROWS, rows)}
+    for (row, name, switches, want), (row_probe, row_shot) in zip(FAULT_ROWS, fault_rows):
+        base = by_row.get(want["like"]) if "like" in want else None
+        if row_probe is None or ("like" in want and base is None):
+            check(f"row {row} {name}", False, f"no probe output for ?{switches}")
+            continue
+        contrast_bad, _ = contrast_problems(row_probe)
+        bad = font_problems(row_probe) + fault_problems(row_probe, want, base) + contrast_bad
+        if not row_shot.exists() or png_size(row_shot) != (W, H):
+            bad.append(f"screenshot {row_shot.name} not written")
+        if want.get("replay"):
+            shown = "0 fault buttons"
+        else:
+            lines = [f'{label}: {f["state"]}' for (label, _), f in zip(FAULTS, row_probe["faults"]) if f["state"]]
+            shown = "; ".join(lines) if lines else "six empty state lines"
+            if want.get("why"):
+                shown += f' | may not be pressed: {want["why"]}'
+        shown += f' | {want.get("requests", 0)} request(s)'
+        if want.get("request"):
+            shown += f' {want["request"]["path"]} {json.dumps(want["request"]["body"])}'
         check(f"row {row} {name}", not bad, shown if not bad else "; ".join(bad))
 
     if calm is None:
