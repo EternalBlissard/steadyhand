@@ -650,9 +650,41 @@ void orphanRecords() {
            "orphans: the label names the classifier's number");
 }
 
+// The scheduling table: the order the plan fixes, the rows the launcher uses, and a row this
+// machine cannot apply.
+void schedulingTable() {
+    namespace sc = steadyhand::sched;
+    expect(sc::kSupervisor.priority > sc::kEmgResmgr.priority && sc::kEmgResmgr.priority > sc::kHandSim.priority &&
+               sc::kHandSim.priority > sc::kLoad.priority && sc::kLoad.priority > sc::kClassifier.priority &&
+               sc::kClassifier.priority > sc::kLauncher.priority && sc::kLauncher.priority > sc::kTelemetry.priority &&
+               sc::kTelemetry.priority == sc::kFaultctl.priority,
+           "sched: supervisor > emg-resmgr > hand-sim > load slot > classifier > launcher > telemetry = faultctl");
+    expect(sc::kLoad.cpu == sc::kClassifier.cpu && sc::kLauncher.cpu == sc::kNotPinned && sc::kSupervisor.cpu != sc::kClassifier.cpu &&
+               sc::kHandSim.cpu == sc::kSupervisor.cpu && sc::kTelemetry.cpu == sc::kHandSim.cpu,
+           "sched: the load slot is on the classifier's CPU, the launcher is not pinned, supervisor and hand-sim are elsewhere");
+    expect(schedFor(Role::Supervisor).priority == 40 && schedFor(Role::Supervisor).cpu == 0 && schedFor(Role::Resmgr).priority == 30 &&
+               schedFor(Role::Resmgr).cpu == 1 && schedFor(Role::HandSim).priority == 20 && schedFor(Role::HandSim).cpu == 0 &&
+               schedFor(Role::Classifier).priority == 10 && schedFor(Role::Classifier).cpu == 1,
+           "sched: each child's row");
+    for (const Role r : {Role::Supervisor, Role::HandSim, Role::Resmgr, Role::Classifier})
+        expect(schedProblem(schedFor(r), 2, 1, 255).empty(), std::string("sched: a 2-CPU machine can apply the row of ") + program(r));
+    expect(schedProblem(sc::kLauncher, 2, 1, 255).empty() && schedProblem(sc::kLauncher, 1, 1, 255).empty(),
+           "sched: a row that is not pinned needs no particular CPU");
+    expect(schedProblem({10, 7}, 2, 1, 255) == "CPU 7 does not exist: this machine has 2 (0..1)", "sched: CPU 7 of 2 is refused, with the reason");
+    expect(!schedProblem({10, 2}, 2, 1, 255).empty() && schedProblem({10, 1}, 2, 1, 255).empty() && !schedProblem({10, -2}, 2, 1, 255).empty() &&
+               !schedProblem(sc::kClassifier, 1, 1, 255).empty() && !schedProblem({10, 64}, 128, 1, 255).empty(),
+           "sched: the first CPU that does not exist is refused, the last that does is not; a 64-bit run mask ends at CPU 63");
+    expect(schedProblem({0, 0}, 2, 1, 255) == "priority 0 is outside FIFO's 1..255" && !schedProblem({256, sc::kNotPinned}, 2, 1, 255).empty() &&
+               schedProblem({255, 0}, 2, 1, 255).empty() && !schedProblem({40, 0}, 2, 1, 39).empty(),
+           "sched: a priority outside the policy's range is refused");
+    expect(schedText(sc::kEmgResmgr) == "FIFO priority 30, CPU 1" && schedText(sc::kLauncher) == "FIFO priority 8, not pinned",
+           "sched: the text of a row");
+}
+
 }  // namespace
 
 int main() {
+    schedulingTable();
     startOrder();
     startTimeouts();
     failuresDuringStart();

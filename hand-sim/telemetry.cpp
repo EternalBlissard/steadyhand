@@ -1,5 +1,7 @@
 #include "telemetry.h"
 
+#include "../common/sched.h"
+
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -184,15 +186,12 @@ bool startTelemetry(Slot& slot, const Target& target) {
 
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
-    int policy = 0;
+    // Its own policy and priority, from the table (common/sched.h), whatever the caller runs at.
     sched_param param{};
-    bool ok = pthread_getschedparam(pthread_self(), &policy, &param) == 0;
-    if (ok) {
-        if (param.sched_priority > sched_get_priority_min(policy)) --param.sched_priority;
-        ok = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0 &&
-             pthread_attr_setschedpolicy(&attr, policy) == 0 && pthread_attr_setschedparam(&attr, &param) == 0 &&
-             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0;
-    }
+    param.sched_priority = sched::kTelemetry.priority;
+    bool ok = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0 &&
+              pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0 && pthread_attr_setschedparam(&attr, &param) == 0 &&
+              pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0;
     pthread_t id;
     ok = ok && pthread_create(&id, &attr, senderMain, &sender) == 0;
     pthread_attr_destroy(&attr);

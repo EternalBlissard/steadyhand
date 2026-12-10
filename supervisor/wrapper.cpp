@@ -58,6 +58,7 @@
 
 #include "../common/messages.h"
 #include "../common/params.h"
+#include "../common/sched.h"
 #include "event_ring.h"
 #include "run_control.h"
 #include "step.h"
@@ -67,7 +68,7 @@ namespace p = steadyhand::params;
 
 namespace {
 
-constexpr int kSupervisorPriority = 40;
+constexpr int kSupervisorPriority = sched::kSupervisor.priority;   // 40: fixtures/scenario.cpp checks the number
 constexpr int kTickPulse = _PULSE_CODE_MINAVAIL + 1;
 constexpr std::size_t kMaxRecords = 400000;
 // Event requests that read the ring between two ticks; the rest are answered "throttled".

@@ -227,6 +227,34 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
     return args;
 }
 
+sched::Entry schedFor(Role role) {
+    switch (role) {
+        case Role::Supervisor: return sched::kSupervisor;
+        case Role::HandSim: return sched::kHandSim;
+        case Role::Resmgr: return sched::kEmgResmgr;
+        case Role::Classifier: return sched::kClassifier;
+    }
+    return sched::kClassifier;   // not reached: the lowest row of the data path
+}
+
+std::string schedProblem(const sched::Entry& e, int cpus, int minPriority, int maxPriority) {
+    if (e.priority < minPriority || e.priority > maxPriority) {
+        return "priority " + std::to_string(e.priority) + " is outside FIFO's " + std::to_string(minPriority) + ".." +
+               std::to_string(maxPriority);
+    }
+    if (e.cpu == sched::kNotPinned) return "";
+    if (e.cpu < 0 || e.cpu >= cpus || e.cpu >= 64) {
+        return "CPU " + std::to_string(e.cpu) + " does not exist: this machine has " + std::to_string(cpus) + " (0.." +
+               std::to_string(cpus - 1) + ")";
+    }
+    return "";
+}
+
+std::string schedText(const sched::Entry& e) {
+    return "FIFO priority " + std::to_string(e.priority) +
+           (e.cpu == sched::kNotPinned ? std::string(", not pinned") : ", CPU " + std::to_string(e.cpu));
+}
+
 std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
     std::vector<Action> out;
     if (lc.phase == Phase::Stopped) {

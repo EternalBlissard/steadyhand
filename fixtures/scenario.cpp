@@ -22,6 +22,8 @@
 // then not the supervisor's parent. The launcher's log is <name>.launcher. launch-orphan-cleanup
 // runs two launchers one after the other; the first one's files are <name>-a.*, and
 // <name>.children is the record of started children both are given (launcher -k).
+// launch-sched reads policy, priority and run mask of every thread of the launcher and of its
+// children from the kernel (/proc/<pid>/as) and compares them with common/sched.h.
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
 #include <cerrno>
@@ -37,11 +39,15 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <devctl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
 #include <sys/ioctl.h>
 #include <sys/neutrino.h>
+#include <sys/procfs.h>
+#include <sys/syspage.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -49,6 +55,7 @@
 #include "../common/messages.h"
 #include "../launcher/control.h"
 #include "../common/params.h"
+#include "../common/sched.h"
 
 using namespace steadyhand;
 namespace p = steadyhand::params;
@@ -3064,6 +3071,271 @@ void simTelemetryStalled() {
     finish(sup);
 }
 
+// ---- scheduling as the kernel reports it -------------------------------------------------
+
+// One thread of another process, from that process's /proc entry: nothing here comes from what
+// the process says about itself.
+struct ThreadSeen {
+    int tid = 0;
+    int policy = 0;
+    int priority = 0;       // at this moment; see checkSched() for a thread that serves messages
+    int lastCpu = 0;
+    bool haveMask = false;
+    unsigned runMask = 0;
+    unsigned inheritMask = 0;
+};
+
+// Every thread of `pid`. The run mask is asked for with the thread-control command that returns
+// the masks and changes nothing when the masks it is handed are zero. Empty, with `why`: the
+// process could not be read.
+std::vector<ThreadSeen> kernelThreads(pid_t pid, std::string& why) {
+    std::vector<ThreadSeen> out;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/%d/as", static_cast<int>(pid));
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd == -1) {
+        why = std::string(path) + ": " + strerror(errno);
+        return out;
+    }
+    for (pthread_t next = 1;;) {
+        procfs_status st{};
+        st.tid = next;
+        if (devctl(fd, DCMD_PROC_TIDSTATUS, &st, sizeof st, nullptr) != EOK) break;   // no thread with this or a higher number
+        ThreadSeen t;
+        t.tid = static_cast<int>(st.tid);
+        t.policy = st.policy;
+        t.priority = st.priority;
+        t.lastCpu = st.last_cpu;
+        procfs_threadctl tc{};
+        tc.tid = static_cast<std::uint32_t>(st.tid);
+        tc.cmd = _NTO_TCTL_RUNMASK_GET_AND_SET_INHERIT;
+        unsigned masks[3] = {1, 0, 0};   // size in words (at most 32 CPUs here), run mask, inherit mask
+        memcpy(tc.data, masks, sizeof masks);
+        const int rc = devctl(fd, DCMD_PROC_THREADCTL, &tc, sizeof tc, nullptr);
+        if (rc == EOK) {
+            memcpy(masks, tc.data, sizeof masks);
+            t.haveMask = true;
+            t.runMask = masks[1];
+            t.inheritMask = masks[2];
+        } else if (why.empty()) {
+            why = std::string("run mask of ") + path + " tid " + num(t.tid) + ": " + strerror(rc);
+        }
+        out.push_back(t);
+        next = st.tid + 1;
+    }
+    close(fd);
+    if (out.empty() && why.empty()) why = std::string(path) + ": no thread listed";
+    return out;
+}
+
+const char* policyName(int policy) {
+    switch (policy) {
+        case SCHED_FIFO: return "FIFO";
+        case SCHED_RR: return "RR";
+        case SCHED_OTHER: return "OTHER";
+        case SCHED_SPORADIC: return "SPORADIC";
+    }
+    return "?";
+}
+
+std::string maskText(unsigned mask) {
+    char hex[16];
+    snprintf(hex, sizeof hex, "0x%x", mask);
+    std::string cpus;
+    for (int cpu = 0; cpu < 32; ++cpu)
+        if ((mask >> cpu) & 1u) cpus += (cpus.empty() ? "CPU " : ", ") + num(cpu);
+    return std::string(hex) + " (" + (cpus.empty() ? "no CPU" : cpus) + ")";
+}
+
+// Reads every thread of `pid` `samples` times, 20 ms apart, prints one line per thread and
+// checks: at least one thread (exactly `threads` if that is not 0), the same threads in every
+// read; every thread SCHED_FIFO with a run mask and inherit mask of exactly the row's CPU (all
+// `cpus` CPUs for a row that is not pinned) in every read; and its priority the row's in every
+// read. `second`, if given, is the row of thread 2 instead. `clients`: priorities of the
+// processes whose messages this process serves. The kernel runs a thread that has received a
+// message at the sender's priority until the thread receives the next one (the channel is not
+// a fixed-priority one), and reports that number as the thread's priority; so for such a
+// process a read may show a client's priority, and the row's must be there in at least one read.
+bool checkSched(const std::string& who, pid_t pid, const sched::Entry& row, int threads, int cpus, const char* what,
+                const sched::Entry* second = nullptr, const std::vector<int>& clients = {}, int samples = 10) {
+    struct Sum {
+        ThreadSeen first;
+        std::vector<std::pair<int, int>> ranAt;   // priority, reads
+        std::vector<int> ranOn;
+        bool same = true;
+    };
+    std::vector<Sum> sums;
+    std::string why;
+    bool sameThreads = true;
+    for (int i = 0; i < samples; ++i) {
+        if (i != 0) sleepMs(20);
+        const std::vector<ThreadSeen> seen = kernelThreads(pid, why);
+        if (i == 0) {
+            for (const ThreadSeen& t : seen) sums.push_back({t, {}, {}, true});
+        } else if (seen.size() != sums.size()) {
+            sameThreads = false;
+            continue;
+        }
+        for (std::size_t k = 0; k < seen.size() && k < sums.size(); ++k) {
+            const ThreadSeen& t = seen[k];
+            Sum& u = sums[k];
+            u.same = u.same && t.tid == u.first.tid && t.policy == u.first.policy && t.haveMask == u.first.haveMask &&
+                     t.runMask == u.first.runMask && t.inheritMask == u.first.inheritMask;
+            bool known = false;
+            for (auto& v : u.ranAt) {
+                if (v.first != t.priority) continue;
+                ++v.second;
+                known = true;
+            }
+            if (!known) u.ranAt.push_back({t.priority, 1});
+            known = false;
+            for (int v : u.ranOn) known = known || v == t.lastCpu;
+            if (!known) u.ranOn.push_back(t.lastCpu);
+        }
+    }
+    const unsigned all = cpus >= 32 ? ~0u : (1u << cpus) - 1u;
+    bool ok = !sums.empty() && sameThreads && (threads == 0 || static_cast<int>(sums.size()) == threads);
+    std::string observed;
+    for (const Sum& u : sums) {
+        const ThreadSeen& t = u.first;
+        const sched::Entry& want = second != nullptr && t.tid == 2 ? *second : row;
+        const unsigned wantMask = want.cpu == sched::kNotPinned ? all : 1u << want.cpu;
+        bool own = false, others = true;
+        std::string ranAt, ranOn;
+        for (const auto& v : u.ranAt) {
+            bool client = false;
+            for (int c : clients) client = client || c == v.first;
+            if (v.first == want.priority) own = true;
+            else others = others && client;
+            ranAt += (ranAt.empty() ? "" : ", ") + num(v.first) + " in " + num(v.second);
+        }
+        for (int v : u.ranOn) ranOn += (ranOn.empty() ? "" : ", ") + num(v);
+        const bool good = u.same && t.policy == SCHED_FIFO && own && others && t.haveMask && t.runMask == wantMask && t.inheritMask == wantMask;
+        ok = ok && good;
+        printf("scenario   info  kernel: %-12s pid %d tid %d: policy %s, run mask %s, inherit mask %s; priority %s of %d reads;"
+               " last ran on CPU %s%s%s\n",
+               who.c_str(), static_cast<int>(pid), t.tid, policyName(t.policy), t.haveMask ? maskText(t.runMask).c_str() : "NOT READ",
+               t.haveMask ? maskText(t.inheritMask).c_str() : "NOT READ", ranAt.c_str(), samples, ranOn.c_str(),
+               u.same ? "" : "; policy or masks NOT the same in every read", good ? "" : "  <-- not the table's row");
+        observed += (observed.empty() ? "" : "; ") + std::string("tid ") + num(t.tid) + " " + policyName(t.policy) + " priority " + ranAt +
+                    " read(s), mask " + (t.haveMask ? maskText(t.runMask) : std::string("not read"));
+    }
+    if (sums.empty()) observed = why;
+    else if (!sameThreads) observed += "; the number of threads changed between reads";
+    check(ok, what, observed);
+    return ok;
+}
+
+// The scheduling table on the real pipeline, as the kernel reports it. The launcher starts the
+// pipeline with telemetry (so hand-sim's telemetry thread exists) and status lines (so its own
+// writer thread exists); every thread of the five processes is read from /proc and compared
+// with common/sched.h; classifier 1 is killed on request and classifier 2 must have the same
+// row; the supervisor's receive loop is at 40 in every status the launcher got.
+void launchSched() {
+    const std::string name = "launch-sched";
+    const int cpus = static_cast<int>(_syspage_ptr->num_cpu);
+    const Listener tele = bindListener(262144);
+    listen(tele.fd, 4);
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s", "-t", "127.0.0.1:" + num(tele.port)});
+    const std::string& log = l.logFile;
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0 && line.find("run=Running runId=1") != std::string::npos,
+          "the pipeline the launcher started reaches ACTIVE in run 1: commands and force samples are being taken",
+          active1 > 0 ? lineText(line) : "no such line");
+    const int teleFd = acceptWithin(tele, 2000);
+    check(teleFd != -1, "hand-sim's telemetry thread is connected to this scenario's listener", teleFd != -1 ? "connected" : "no connection");
+
+    std::string ownLine, supLine, simLine, emgLine, clfLine;
+    waitForLine(log, "scheduling: launcher pid ", 0, &ownLine);
+    waitForLine(log, "scheduling: supervisor pid ", 0, &supLine);
+    waitForLine(log, "scheduling: hand-sim pid ", 0, &simLine);
+    waitForLine(log, "scheduling: emg-resmgr pid ", 0, &emgLine);
+    waitForLine(log, "scheduling: classifier 1 pid ", 0, &clfLine);
+    const long sup = numberAfter(supLine, "scheduling: supervisor pid ");
+    const long sim = numberAfter(simLine, "scheduling: hand-sim pid ");
+    const long emg = numberAfter(emgLine, "scheduling: emg-resmgr pid ");
+    const long clf1 = numberAfter(clfLine, "scheduling: classifier 1 pid ");
+    const bool said = ownLine.find("runs with FIFO priority 8, not pinned") != std::string::npos &&
+                      supLine.find("started with FIFO priority 40, CPU 0") != std::string::npos &&
+                      simLine.find("started with FIFO priority 20, CPU 0") != std::string::npos &&
+                      emgLine.find("started with FIFO priority 30, CPU 1") != std::string::npos &&
+                      clfLine.find("started with FIFO priority 10, CPU 1") != std::string::npos;
+    check(said, "the launcher's start lines name the priority and CPU it asked for: itself 8 not pinned, 40/0, 20/0, 30/1, 10/1",
+          lineText(ownLine) + " | " + lineText(supLine) + " | " + lineText(simLine) + " | " + lineText(emgLine) + " | " + lineText(clfLine));
+    if (active1 < 0 || sup <= 0 || sim <= 0 || emg <= 0 || clf1 <= 0) {
+        check(false, "the pids of the four children are in the launcher's log", "missing");
+        if (teleFd != -1) close(teleFd);
+        close(tele.fd);
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    check(cpus == 2, "the guest has the 2 CPUs the table is written for", num(cpus) + " CPU(s)");
+
+    printf("scenario   -- every thread as the kernel reports it (/proc/<pid>/as), reads 20 ms apart; QEMU guest\n");
+    checkSched("launcher", l.pid, sched::kLauncher, 2, cpus, "kernel: launcher, both threads: FIFO 8, every CPU");
+    checkSched("supervisor", static_cast<pid_t>(sup), sched::kSupervisor, 0, cpus, "kernel: supervisor, every thread: FIFO 40, CPU 0");
+    checkSched("emg-resmgr", static_cast<pid_t>(emg), sched::kEmgResmgr, 0, cpus,
+               "kernel: emg-resmgr, every thread: FIFO, CPU 1, priority 30 or, serving the classifier's read, the classifier's 10", nullptr,
+               {sched::kClassifier.priority}, 40);
+    checkSched("hand-sim", static_cast<pid_t>(sim), sched::kHandSim, 2, cpus,
+               "kernel: hand-sim: thread 1 (physics, force exchange) FIFO 20, thread 2 (telemetry) FIFO 5, both CPU 0", &sched::kTelemetry);
+    checkSched("classifier 1", static_cast<pid_t>(clf1), sched::kClassifier, 0, cpus, "kernel: classifier 1, every thread: FIFO 10, CPU 1");
+
+    printf("scenario   -- kill request for classifier 1 of run 1\n");
+    expectFaultctl({"kill-classifier", "1", "1"}, "accepted", 0, "the launcher accepts the kill of classifier 1 in run 1");
+    std::string spawn2Line, sched2Line, auth2Line, active2Line;
+    const long spawn2 = waitForLine(log, "spawn classifier 2 pid ", 3000, &spawn2Line, active1);
+    const long clf2 = numberAfter(spawn2Line, "spawn classifier 2 pid ");
+    const long auth2 = waitForLine(log, "authorize producer: classifier 2 pid " + num(clf2) + ": ok", 1000, &auth2Line, spawn2);
+    waitForLine(log, "scheduling: classifier 2 pid " + num(clf2) + " started with FIFO priority 10, CPU 1", 0, &sched2Line, spawn2);
+    const long active2 = waitForLine(log, "mode=ACTIVE", 4000, &active2Line, auth2);
+    check(spawn2 > 0 && auth2 > 0 && clf2 > 0 && clf2 != clf1 && !sched2Line.empty() && active2 > 0 &&
+              active2Line.find("run=Running runId=1") != std::string::npos,
+          "classifier 2 is started with the same row and authorized, and run 1 is ACTIVE again with it",
+          (sched2Line.empty() ? "spawn: " + lineText(spawn2Line) : lineText(sched2Line)) + "; " +
+              (active2 > 0 ? lineText(active2Line) : std::string("not ACTIVE again")));
+    if (clf2 > 0) {
+        checkSched("classifier 2", static_cast<pid_t>(clf2), sched::kClassifier, 0, cpus,
+                   "kernel: the respawned classifier, every thread: FIFO 10, CPU 1");
+    }
+    printf("scenario   -- the others once more, after the respawn\n");
+    checkSched("launcher", l.pid, sched::kLauncher, 2, cpus,
+               "kernel, second read: launcher back at 8 after it served faultctl's request (a client at 10)");
+    checkSched("supervisor", static_cast<pid_t>(sup), sched::kSupervisor, 0, cpus, "kernel, second read: supervisor unchanged");
+    checkSched("emg-resmgr", static_cast<pid_t>(emg), sched::kEmgResmgr, 0, cpus, "kernel, second read: emg-resmgr unchanged", nullptr,
+               {sched::kClassifier.priority}, 40);
+    checkSched("hand-sim", static_cast<pid_t>(sim), sched::kHandSim, 2, cpus, "kernel, second read: hand-sim unchanged", &sched::kTelemetry);
+
+    // The launcher writes a line for the first status and for every status whose receive
+    // priority differs from the one before. It asks every 10 ms, so one line that says 40 means
+    // 40 in every status of the run, the ones after commands and force samples included.
+    Stream st;
+    if (teleFd != -1) receiveFor(teleFd, 200, st);
+    long prioLines = 0, prioOther = 0;
+    std::string prioText;
+    for (const std::string& text : readLines(log)) {
+        const long v = numberAfter(text, "supervisor's receive loop ran at priority ");
+        if (v < 0) continue;
+        ++prioLines;
+        if (v != 40) ++prioOther;
+        prioText += (prioText.empty() ? "" : " | ") + lineText(text);
+    }
+    check(prioLines == 1 && prioOther == 0 && active2 > 0,
+          "the supervisor's receive loop ran at 40 in every status of the run, after classifier commands and force samples",
+          prioLines == 0 ? std::string("no such line") : prioText);
+    check(!st.lines.empty(), "telemetry lines arrive from the thread at priority 5", num(static_cast<long>(st.lines.size())) + " line(s) waiting or read in 200 ms");
+    const bool noFail = waitForLine(log, "run=Failed", 0) == -1 && waitForLine(log, "runId=2", 0) == -1;
+    check(noFail, "run 1 never failed and no second run was started", noFail ? "run 1 only" : "a failed run or run 2 is in the log");
+
+    if (teleFd != -1) close(teleFd);
+    close(tele.fd);
+    const int rc = finishLauncher(l, SIGTERM, 3000);
+    check(rc == 0, "SIGTERM: the launcher stops the pipeline and exits 0", "exit " + num(rc));
+}
+
 struct Entry {
     const char* name;
     void (*run)();
@@ -3110,6 +3382,7 @@ const Entry kScenarios[] = {
     {"launch-orphan-cleanup", launchOrphanCleanup},
     {"launch-freeze-recover", launchFreezeRecover},
     {"launch-sensor-faults", launchSensorFaults},
+    {"launch-sched", launchSched},
     {"emg-fault", emgFault},
 };
 

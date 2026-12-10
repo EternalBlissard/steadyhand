@@ -73,6 +73,17 @@
 // With -K <record> and nothing else: that cleanup alone, then exit 0 (nothing listed, or
 // every listed process ended, gone or not the recorded one) or 1. Nothing is started.
 //
+// Scheduling (common/sched.h, docs/scheduling.md). Before it starts anything the launcher makes
+// itself SCHED_FIFO at its own row's priority with every CPU in its run mask, so the writer
+// thread created later has the same. Each child is started with SCHED_FIFO, its row's priority
+// and a run mask of its row's one CPU, all three as posix_spawn attributes: the kernel applies
+// them or the spawn fails, and a child that was not given them does not exist. A row this
+// machine cannot apply (a CPU it does not have) is found before the first start, and then
+// nothing is started: exit 1. A control request is received at the client's priority (the name's
+// channel is not a fixed-priority one) and answered at it; the loop sets its own priority again
+// after every pass's receive. The launcher's lines name what was asked for; what the kernel
+// then reports is read by scenario launch-sched, not by the launcher.
+//
 // Only the four fixed programs under -b are started, with arguments built here; nothing a
 // caller says selects a program or a pid. Only pids this process spawned are authorized or
 // killed, with the one case above: a pid from the record, checked against its start time
@@ -94,15 +105,18 @@
 
 #include <pthread.h>
 #include <devctl.h>
+#include <sched.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
 #include <sys/procfs.h>
+#include <sys/syspage.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "../common/emg_stream.h"
 #include "../common/messages.h"
+#include "../common/sched.h"
 #include "control.h"
 #include "lifecycle.h"
 #include "status_lines.h"
@@ -158,6 +172,9 @@ struct Launcher {
     bool statusFailed = false;
     msg::StatusReply status{};
     std::uint64_t statusMs = 0;      // monotonicMs() when `status` arrived
+    bool priorityFailed = false;     // said once: the loop could not go back to its own priority
+    bool prioritySaid = false;       // a line gave `saidPriority` as the supervisor's receive priority
+    std::uint32_t saidPriority = 0;
 
     // The control channel, and the request being answered in this pass (rcvid -1: none).
     name_attach_t* control = nullptr;
@@ -282,17 +299,30 @@ void doSpawn(Launcher& l, Role role, int number) {
     sigaddset(&defaults, SIGINT);
     posix_spawnattr_setsigmask(&attr, &none);
     posix_spawnattr_setsigdefault(&attr, &defaults);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+
+    // Policy, priority and run mask from the table, applied by the kernel as part of the spawn.
+    // An attribute that cannot be set counts as a failed spawn: nothing is started without it.
+    const sched::Entry row = launch::schedFor(role);
+    std::uint32_t flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM;
+    sched_param sp{};
+    sp.sched_priority = row.priority;
+    int rc = posix_spawnattr_setschedpolicy(&attr, SCHED_FIFO);
+    if (rc == 0) rc = posix_spawnattr_setschedparam(&attr, &sp);
+    if (rc == 0 && row.cpu != sched::kNotPinned) {
+        flags |= POSIX_SPAWN_EXPLICIT_CPU;
+        rc = row.cpu >= 0 && row.cpu < 64 ? pthread_spawnattr_setrunmask_np(&attr, std::uint64_t{1} << row.cpu) : EINVAL;
+    }
+    if (rc == 0) rc = posix_spawnattr_setxflags(&attr, flags);
 
     pid_t pid = -1;
-    const int rc = posix_spawn(&pid, path.c_str(), nullptr, &attr, argv.data(), environ);
+    if (rc == 0) rc = posix_spawn(&pid, path.c_str(), nullptr, &attr, argv.data(), environ);
     posix_spawnattr_destroy(&attr);
 
     Child& c = child(l, role);
     c.number = number;
     if (rc != 0) {
         c.pid = -1;
-        say(l, "spawn %s FAILED: %s: %s", label(role, c).c_str(), path.c_str(), strerror(rc));
+        say(l, "spawn %s FAILED: %s with %s: %s", label(role, c).c_str(), path.c_str(), launch::schedText(row).c_str(), strerror(rc));
         launch::Event failed;
         failed.kind = launch::EventKind::SpawnFailed;
         failed.nowMs = sinceStart(l);
@@ -313,6 +343,7 @@ void doSpawn(Launcher& l, Role role, int number) {
     std::string line;
     for (std::size_t i = 1; i < args.size(); ++i) line += " " + args[i];
     say(l, "spawn %s pid %d:%s", label(role, c).c_str(), static_cast<int>(pid), line.empty() ? " (no arguments)" : line.c_str());
+    say(l, "scheduling: %s pid %d started with %s", label(role, c).c_str(), static_cast<int>(pid), launch::schedText(row).c_str());
 }
 
 void doAuthorize(Launcher& l, Role role) {
@@ -586,6 +617,14 @@ bool pollStatus(Launcher& l) {
         return false;
     }
     l.statusFailed = false;
+    // The priority the supervisor's receive loop last ran at: a line for the first status and
+    // for every status in which it differs from the line before, so one line covers the run.
+    if (!l.prioritySaid || r.receivePriority != l.saidPriority) {
+        say(l, "scheduling: supervisor's receive loop ran at priority %u%s", r.receivePriority,
+            r.receivePriority == static_cast<std::uint32_t>(sched::kSupervisor.priority) ? "" : ": NOT the table's");
+        l.prioritySaid = true;
+        l.saidPriority = r.receivePriority;
+    }
     const bool changed = !l.haveStatus || r.run != l.status.run || r.runId != l.status.runId || r.mode != l.status.mode;
     l.status = r;
     l.statusMs = monotonicMs();
@@ -692,6 +731,51 @@ void checkAwait(Launcher& l) {
     if (!done) return;
     l.await = launch::Await::None;
     feed(l, launch::EventKind::StepDone);
+}
+
+// The launcher's own row, and whether this machine can apply every row a child is started
+// with. Called before anything is started and before the writer thread exists. False, after a
+// line that says which row and why: the launcher must not start.
+bool applyOwnScheduling(Launcher& l) {
+    const int cpus = static_cast<int>(_syspage_ptr->num_cpu);
+    const int lo = sched_get_priority_min(SCHED_FIFO), hi = sched_get_priority_max(SCHED_FIFO);
+    std::string problem = launch::schedProblem(sched::kLauncher, cpus, lo, hi);
+    if (!problem.empty()) {
+        say(l, "scheduling: launcher: %s cannot be applied: %s", launch::schedText(sched::kLauncher).c_str(), problem.c_str());
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const Role role = static_cast<Role>(i);
+        problem = launch::schedProblem(launch::schedFor(role), cpus, lo, hi);
+        if (problem.empty()) continue;
+        say(l, "scheduling: %s: %s cannot be applied: %s", launch::program(role), launch::schedText(launch::schedFor(role)).c_str(),
+            problem.c_str());
+        return false;
+    }
+    // Run mask and inherit mask: every CPU, whatever the process that started the launcher had.
+    // The layout is the one sys/neutrino.h gives for this command: size, run mask, inherit mask.
+    const int words = RMSK_SIZE(cpus);
+    std::vector<unsigned> mask(static_cast<std::size_t>(1 + 2 * words), 0u);
+    mask[0] = static_cast<unsigned>(words);
+    for (int cpu = 0; cpu < cpus; ++cpu) {
+        const unsigned bit = 1u << (cpu % __INT_BITS__);
+        mask[static_cast<std::size_t>(1 + cpu / __INT_BITS__)] |= bit;
+        mask[static_cast<std::size_t>(1 + words + cpu / __INT_BITS__)] |= bit;
+    }
+    if (ThreadCtl(_NTO_TCTL_RUNMASK_GET_AND_SET_INHERIT, mask.data()) == -1) {
+        say(l, "scheduling: launcher: a run mask of all %d CPU(s) cannot be set: %s", cpus, strerror(errno));
+        return false;
+    }
+    sched_param sp{};
+    sp.sched_priority = sched::kLauncher.priority;
+    const int rc = pthread_setschedparam(pthread_self(), SCHED_FIFO, &sp);
+    if (rc != 0) {
+        say(l, "scheduling: launcher: %s cannot be applied: %s", launch::schedText(sched::kLauncher).c_str(), strerror(rc));
+        return false;
+    }
+    say(l, "scheduling: launcher pid %d runs with %s (%d CPUs); children get theirs at spawn (common/sched.h)",
+        static_cast<int>(getpid()), launch::schedText(sched::kLauncher).c_str(), cpus);
+    return true;
 }
 
 int usage() {
@@ -876,6 +960,8 @@ int main(int argc, char** argv) {
     say(l, "sensor fault %u hops, counted as running for %llu ms", control::kSensorFaultHops,
         static_cast<unsigned long long>(control::kSensorFaultCountedMs));
 
+    if (!applyOwnScheduling(l)) leave(l, 1, "the scheduling table cannot be applied: nothing started");
+
     // The control channel, before anything is started: a second launcher cannot take the name.
     l.control = name_attach(nullptr, control::kLauncherName, 0);
     if (l.control == nullptr) {
@@ -933,6 +1019,13 @@ int main(int argc, char** argv) {
         // spent on the stop signals, so requests cannot make the loop run faster.
         const std::uint64_t waitFrom = monotonicMs();
         takeRequest(l, kLoopMs);
+        // The kernel runs this thread at the priority of the client whose message it received,
+        // and leaves it there after the reply. Back to the launcher's own row before the pass
+        // goes on, so no client chooses what the loop runs at.
+        if (const int rc = pthread_setschedprio(pthread_self(), sched::kLauncher.priority); rc != 0 && !l.priorityFailed) {
+            say(l, "scheduling: launcher: cannot go back to priority %d: %s", sched::kLauncher.priority, strerror(rc));
+            l.priorityFailed = true;
+        }
         const std::uint64_t spent = monotonicMs() - waitFrom;
         const long leftMs = spent >= static_cast<std::uint64_t>(kLoopMs) ? 0 : kLoopMs - static_cast<long>(spent);
         const timespec wait{0, leftMs * 1000000L};

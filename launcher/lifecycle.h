@@ -7,7 +7,9 @@
 // stop request becomes, the verdict on every control request (restart, classifier kill,
 // classifier freeze, sensor noise, sensor flatline) and when a frozen classifier is continued, the
 // argument list of every child, the text of the record of started children (launcher -k) and
-// what a later launcher does with each line of such a record (orphanVerdict).
+// what a later launcher does with each line of such a record (orphanVerdict), which row of
+// the scheduling table (common/sched.h) each child is started with, and whether this machine
+// can apply a row at all (schedProblem).
 // Not done here: spawning, message I/O, signals, waiting and the log (launcher/main.cpp).
 //
 // Rules this code keeps:
@@ -40,6 +42,7 @@
 #include <vector>
 
 #include "../common/messages.h"
+#include "../common/sched.h"
 #include "control.h"
 
 namespace steadyhand::launch {
@@ -63,6 +66,17 @@ inline bool auditRun(const Config& c) { return !c.prefix.empty(); }
 // Arguments of a child, program name first. `number` counts classifiers from 1 and is
 // ignored for the other roles.
 std::vector<std::string> childArgs(const Config& c, Role role, int number);
+
+// The row of the scheduling table a child is started with (SCHED_FIFO, priority, CPU).
+sched::Entry schedFor(Role role);
+
+// Why a machine with `cpus` CPUs and SCHED_FIFO priorities minPriority..maxPriority cannot
+// apply `e`; empty when it can. The launcher asks this for its own row and for every child's
+// before it starts anything, and starts nothing on an answer: no fallback to inherited values.
+std::string schedProblem(const sched::Entry& e, int cpus, int minPriority, int maxPriority);
+
+// "FIFO priority 30, CPU 1" or "FIFO priority 8, not pinned": the launcher's lines.
+std::string schedText(const sched::Entry& e);
 
 // What the launcher waits for before the next start step.
 enum class Await : std::uint8_t {

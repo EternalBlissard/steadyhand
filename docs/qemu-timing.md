@@ -24,3 +24,6 @@ laptop. None of them is a hardware measurement and none is a worst-case bound.
 | 100 ms periodic timer | 8 pulses during about 0.8 s of client activity | consistent with the period; not a jitter measurement |
 
 No latency, jitter or deadline measurement has been made yet.
+
+Priorities and CPUs of the pipeline's processes and threads, and how they were read back from
+the guest's kernel: `docs/scheduling.md`.
