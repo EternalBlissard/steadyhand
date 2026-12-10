@@ -26,9 +26,11 @@ laptop. None of them is a hardware measurement and none is a worst-case bound.
 Latency and jitter of the real pipeline without load: the section "Baseline, unloaded pipeline"
 below. Force age under the classifier starvation load, from the starvation experiment: the
 section "Under the starvation load: force age only" below it. Every quantity of the baseline
-under that load: the section "Under the starvation load: all quantities". The same under an
-event-request flood (T5idb), a kernel trace under load (T5idc), arrival gaps on the host
-(T5idd) and any deadline measurement have not been made yet.
+under that load: the section "Under the starvation load: all quantities". Arrival gaps of
+telemetry and status lines on the host, unloaded and under that load: the section "Arrival on
+the host: telemetry and status lines". The kernel trace under the load is in `docs/trace.md`
+and `docs/scheduling.md`. The same distributions under an event-request flood and any deadline
+measurement have not been made yet.
 
 Priorities and CPUs of the pipeline's processes and threads, and how they were read back from
 the guest's kernel: `docs/scheduling.md`.
@@ -751,3 +753,264 @@ classes' 5000 to 45372. It is beside the "between loads" rows for reading, not a
   is not proof of application; a freeze of the whole guest shows only if the guest's clock
   runs on through it; the timer and clock resolution of the clock table.
 - No limit is chosen from this section (T5ie, T5if).
+
+## Arrival on the host: telemetry and status lines (2026-12-10)
+
+**Status: both series full. Baseline: 5 valid runs of 5 attempts; under the starvation load:
+5 valid runs of 5 attempts, 50 loads, all accepted. None VOID, none REFUSED, no run Failed, no
+run NOT CHECKED. Swap limit of the void rule 1000 MB for this day instead of the standing
+500 MB.**
+
+Every figure in this section is an arrival time on the host, by the host's monotonic clock, of
+a line sent by a QEMU guest on a laptop. None is a hardware figure, none is a worst case, and
+none is what a page showed: no bridge and no browser ran. No limit is chosen here and none is
+proposed: the page's `STALE_AFTER_MS`, the bridge's `RESTART_STATUS_MAX_AGE_MS` and
+`LATE_AFTER_MS` and their PROVISIONAL marks are as they were.
+
+### How it was measured
+
+`make measure` and `make measure-load`, once each, as in the two sections above, with two
+stamps added in the host readers that these series already had:
+
+- **Telemetry lines** come from hand-sim's sender thread (period 20 ms, FIFO 5, CPU 0) over a
+  TCP connection through QEMU's user-mode network to `tests/telemetry_listen.py`. With its
+  third argument the listener writes, per complete line, the host's `time.monotonic_ns()`
+  read once after the `recv()` that completed the line, the connection's number and the
+  line's `seq` (`run<N>/telemetry.stamps`).
+- **Launcher lines** (`@status` at least every 250 ms and on a change, `@events`) come from
+  `launcher -s` through sshd and the ssh session. The session's output now passes
+  `tests/stamp_lines.py` on its way to `status-lines.txt`, which stays byte for byte what ssh
+  wrote. Per complete line: the host's `time.monotonic_ns()` read once after the `read()`
+  that brought its end, its length and its kind by prefix (`run<N>/status.stamps`).
+- Right before the launcher is told to end, the script writes the same clock into the run's
+  record (`stop_host_ns`). Lines that arrived later, and gaps that end later, are in no
+  figure (6 or 7 telemetry lines and at most 1 launcher line a run).
+
+`tests/host_gaps.py` pairs stamp and line by position and refuses a run whose counts, `seq`,
+lengths or kinds do not match or whose stamps fall (`host-gaps NOT CHECKED run <N>`); there
+was none. Only runs that `tests/measure_report.py` calls VALID are read. No value was removed.
+The reports are `build/measure/baseline/host-gaps.md` and `build/measure/load/host-gaps.md`
+(not committed, written anew by every series); the tables here were copied by hand.
+
+### Environment of the day
+
+| Item | Value |
+|---|---|
+| Date, revision | 2026-12-10; baseline series started 12:27 UTC, load series 12:37 UTC; code at `f4c1f5a` plus this task's changes (host tools, the series script, documents) |
+| Host | the laptop of the first table; Linux 5.15.167.4-microsoft-standard-WSL2; no other session was working in the repository; no restart that day |
+| QEMU | 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18), KVM nested under WSL2, 2 virtual CPUs, 1 GB |
+| Guest | QNX 8.0.0 x86_64, started fresh before each series (two boots) |
+| Pipeline, load | as in the two sections above; the load unchanged (2000 ms, FIFO 15, CPU 1), 10 a run |
+| Host readers | Python 3 processes at the host's default scheduling, one for telemetry, one for the launcher's lines |
+| Void rule | swap used above 1000 MB (this day's limit; standing limit 500 MB) or less than 1500 MB available, at either reading |
+
+Host memory per run, the `Mem:` and `Swap:` lines of `free -m` as they were (MB; Mem: total
+used free shared buff/cache available; Swap: total used free):
+
+```
+baseline
+run1  started 2026-12-10T12:27:19Z  VALID
+  before Mem:  7614        4504         621          13        2793        3109
+  before Swap: 2048         876        1171
+  after Mem:   7614        4552         570          13        2797        3061
+  after Swap:  2048         876        1171
+run2  started 2026-12-10T12:29:18Z  VALID
+  before Mem:  7614        4547         571          13        2800        3066
+  before Swap: 2048         876        1171
+  after Mem:   7614        4565         549          13        2804        3048
+  after Swap:  2048         876        1171
+run3  started 2026-12-10T12:31:18Z  VALID
+  before Mem:  7614        4557         554          13        2807        3056
+  before Swap: 2048         876        1171
+  after Mem:   7614        4586         522          13        2811        3027
+  after Swap:  2048         876        1172
+run4  started 2026-12-10T12:33:17Z  VALID
+  before Mem:  7614        4582         522          13        2814        3031
+  before Swap: 2048         876        1172
+  after Mem:   7614        4584         517          13        2817        3029
+  after Swap:  2048         876        1172
+run5  started 2026-12-10T12:35:16Z  VALID
+  before Mem:  7614        4577         520          13        2821        3036
+  before Swap: 2048         876        1172
+  after Mem:   7614        4590         503          13        2824        3023
+  after Swap:  2048         876        1172
+under the load
+run1  started 2026-12-10T12:37:46Z  VALID, 10 loads accepted
+  before Mem:  7614        4488         588          13        2842        3125
+  before Swap: 2048         876        1172
+  after Mem:   7614        4519         554          13        2845        3094
+  after Swap:  2048         876        1172
+run2  started 2026-12-10T12:39:45Z  VALID, 10 loads accepted
+  before Mem:  7614        4514         556          13        2848        3099
+  before Swap: 2048         876        1172
+  after Mem:   7614        4698         369          13        2852        2915
+  after Swap:  2048         876        1172
+run3  started 2026-12-10T12:41:44Z  VALID, 10 loads accepted
+  before Mem:  7614        4695         368          13        2855        2918
+  before Swap: 2048         876        1172
+  after Mem:   7614        4640         420          13        2859        2973
+  after Swap:  2048         875        1172
+run4  started 2026-12-10T12:43:44Z  VALID, 10 loads accepted
+  before Mem:  7614        4636         420          13        2862        2977
+  before Swap: 2048         875        1172
+  after Mem:   7614        4646         407          13        2866        2967
+  after Swap:  2048         875        1172
+run5  started 2026-12-10T12:45:43Z  VALID, 10 loads accepted
+  before Mem:  7614        4637         412          13        2869        2976
+  before Swap: 2048         875        1172
+  after Mem:   7614        4643         398          13        2877        2970
+  after Swap:  2048         875        1172
+```
+
+`clock_probe` with no pipeline up, 1000 absolute 10 ms sleeps: on the baseline's boot 0.15 to
+2.77 ms late (median 0.23 ms), on the load series' boot 0.46 to 1.69 ms late (median 0.56 ms).
+
+### What each quantity is
+
+- **H1, telemetry gap**: arrival of a telemetry line minus the arrival of the line before it
+  on the same connection. A gap across a new connection would be listed apart; every run had
+  one connection, so there is none.
+- **H2, status gap**: the same between consecutive `@status` lines.
+- **H3, frame-making gap**: the same between telemetry lines and `@status` lines taken
+  together in the order of their arrival, from the first telemetry line on. These are the
+  two kinds of line after which the bridge owes its clients a frame, so H3 is the nearest
+  thing here to the gaps between the frames a page would get. It is not that: see "Limits".
+- **H4, events lateness**: per `@events` line with entries, the figure `host/bridge.py`
+  computes for it (`Feed._store()`, `late_ms()`): arrival in ms minus `tick * tickMs` of the
+  line's oldest entry, minus the smallest such difference among the lines of the last 60 s.
+  Computed again in `tests/host_gaps.py`; a host test gives both functions the same numbers.
+  Every value is in the tables, not only those the bridge would report.
+- **H5, telemetry delay over the run's smallest**: arrival minus the line's `tNs` (the
+  guest's `CLOCK_MONOTONIC` stamp of the force sample), minus the run's smallest such
+  difference. The smallest difference is used as the run's offset between the two clocks.
+
+Under the load every value is in one of the three classes of the section above, by the guest
+time of the line that ends it: a telemetry line's `tNs`; a launcher line's arrival minus the
+run's clock offset. The second is good only to H5's spread, which was up to 0.23 s (see the
+facts below): a launcher line within that much of a class's edge may be in the neighbouring
+class.
+
+Columns: count, median, 99th and 99.9th percentile (nearest rank), largest, and the number of
+values above 250, 500 and 1000 ms. Those three are the status period and the two values the
+present limits have; they are counted, nothing more.
+
+### Figures
+
+All in milliseconds. "All runs" pools the five valid runs of a series.
+
+**Baseline, all 5 runs**
+
+| quantity | count | median | 99th | 99.9th | largest | above 250 | above 500 | above 1000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| H1 telemetry gap | 28506 | 21.0 | 21.5 | 23.0 | 147.1 | 0 | 0 | 0 |
+| H2 status gap | 2580 | 252.1 | 259.0 | 261.9 | 262.4 | 2127 | 0 | 0 |
+| H3 frame-making gap | 31086 | 21.0 | 21.5 | 22.9 | 75.2 | 0 | 0 | 0 |
+| H4 events lateness | 455 | 21.3 | 120.9 | 123.6 | 123.6 | 0 | 0 | 0 |
+| H5 telemetry delay over the smallest | 28511 | 30.8 | 163.2 | 169.7 | 220.3 | 0 | 0 | 0 |
+
+**Baseline, largest per run**
+
+| run | telemetry lines | `@status` lines | `@events` lines | H1 | H2 | H3 | H4 | H5 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| run1 | 5705 | 517 | 91 | 24.5 | 258.6 | 24.5 | 22.3 | 23.5 |
+| run2 | 5704 | 517 | 91 | 23.7 | 258.8 | 23.7 | 26.3 | 36.7 |
+| run3 | 5703 | 517 | 91 | 24.2 | 260.6 | 24.2 | 117.8 | 123.0 |
+| run4 | 5699 | 517 | 91 | 24.3 | 262.4 | 24.3 | 123.6 | 172.2 |
+| run5 | 5700 | 517 | 91 | 147.1 | 260.0 | 75.2 | 63.1 | 220.3 |
+
+**Under the load, all 5 runs, by class**
+
+| quantity, class | count | median | 99th | 99.9th | largest | above 250 | above 500 | above 1000 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| H1, in a load | 4758 | 21.0 | 22.4 | 26.0 | 27.7 | 0 | 0 | 0 |
+| H1, after a load | 2378 | 21.0 | 21.9 | 24.0 | 26.2 | 0 | 0 | 0 |
+| H1, between loads | 21353 | 21.0 | 21.9 | 25.0 | 46.1 | 0 | 0 | 0 |
+| H2, in a load | 425 | 252.1 | 263.1 | 267.8 | 267.8 | 358 | 0 | 0 |
+| H2, after a load | 290 | 196.0 | 258.6 | 261.7 | 261.7 | 88 | 0 | 0 |
+| H2, between loads | 1966 | 251.9 | 260.3 | 269.0 | 269.5 | 1455 | 0 | 0 |
+| H3, in a load | 5183 | 21.0 | 21.9 | 25.3 | 27.7 | 0 | 0 | 0 |
+| H3, after a load | 2668 | 21.0 | 21.8 | 23.1 | 26.2 | 0 | 0 | 0 |
+| H3, between loads | 23318 | 21.0 | 21.8 | 24.8 | 46.1 | 0 | 0 | 0 |
+| H4, in a load | 50 | 16.2 | 219.8 | 219.8 | 219.8 | 0 | 0 | 0 |
+| H4, after a load | 200 | 23.2 | 225.3 | 231.3 | 231.3 | 0 | 0 | 0 |
+| H4, between loads | 455 | 21.8 | 222.8 | 230.6 | 230.6 | 0 | 0 | 0 |
+| H5, in a load | 4758 | 33.9 | 227.4 | 232.2 | 232.7 | 0 | 0 | 0 |
+| H5, after a load | 2378 | 35.0 | 226.9 | 231.8 | 232.1 | 0 | 0 | 0 |
+| H5, between loads | 21358 | 37.5 | 227.4 | 232.9 | 233.9 | 0 | 0 | 0 |
+
+**Under the load, largest per run and class (in a load / after a load / between loads)**
+
+| run | telemetry lines | `@status` lines | `@events` lines | H1 | H2 | H3 | H4 | H5 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| run1 | 5704 | 538 | 141 | 27.7 / 26.2 / 24.9 | 263.1 / 258.0 / 259.2 | 27.7 / 26.2 / 24.9 | 7.1 / 21.1 / 19.1 | 49.7 / 49.4 / 58.7 |
+| run2 | 5688 | 537 | 141 | 24.1 / 22.0 / 46.1 | 264.1 / 258.2 / 264.5 | 24.1 / 22.0 / 46.1 | 83.0 / 142.8 / 212.4 | 134.7 / 159.0 / 207.2 |
+| run3 | 5699 | 537 | 141 | 25.1 / 24.0 / 25.8 | 267.8 / 261.7 / 269.5 | 23.4 / 22.9 / 25.8 | 219.8 / 231.3 / 230.6 | 232.7 / 232.1 / 233.9 |
+| run4 | 5702 | 537 | 141 | 25.1 / 24.2 / 25.1 | 260.3 / 258.6 / 258.8 | 24.5 / 24.2 / 25.1 | 39.0 / 47.3 / 47.7 | 50.9 / 51.3 / 59.8 |
+| run5 | 5701 | 537 | 141 | 24.7 / 22.0 / 25.6 | 258.3 / 258.3 / 258.9 | 24.7 / 21.8 / 25.6 | 42.7 / 50.4 / 52.2 | 70.0 / 70.8 / 80.9 |
+
+### What the figures say, as facts
+
+- Every run of both series had one telemetry connection from its first line to the stop.
+- No gap of H1, H2 or H3 was above 500 ms in either series, in any class. The only values
+  above 250 ms are status gaps, and they are the status period itself: the median status gap
+  is 252 ms, the largest 262.4 ms (baseline) and 269.5 ms (under the load).
+- Telemetry lines arrived 21.0 ms apart in the median, in every run and class (hand-sim's
+  period is 20 ms on a clock of 1 ms resolution). The largest telemetry gap under the load
+  was 46.1 ms, between loads; in a load 27.7 ms. The largest of all was in the baseline:
+  147.1 ms, once, in run5 5.9 s before the stop; the line that ended it and the next five
+  arrived in the same read, a seventh 0.3 ms later (their delays, H5, fall from 220 ms in
+  steps of 20 ms). The next largest telemetry gap of the baseline is 24.5 ms.
+- H3 follows H1: with a telemetry line every 21 ms the status lines add little. Largest
+  75.2 and 71.9 ms (the same moment of baseline run5), otherwise at most 46.1 ms.
+- Under the load the launcher wrote more lines: 537 or 538 `@status` lines a run against 517,
+  and 141 `@events` lines against 91, since each load brings mode changes. In the 1000 ms
+  after a load the median status gap is 196 ms for that reason.
+- The CPU load did not show in the arrival gaps: the "in a load" rows of H1, H2 and H3 are
+  within a few ms of the "between loads" rows and of the baseline. The load runs on CPU 1;
+  hand-sim's sender thread is on CPU 0; the launcher is not pinned.
+- H5 and H4 are mostly not delay. A run's largest H5 is 23.5 to 233.9 ms, and it is not a
+  matter of single late lines: arrival minus `tNs` moved slowly through each run, up and
+  down, while the gaps between arrivals stayed at 21 ms.
+  The status lines show the same movement at the same times when their arrival is set against
+  the launcher's own `ms` (checked by hand in four runs, at 10 s steps, within 5 ms), although
+  they travel by ssh and the telemetry by QEMU's user-mode network. That fits the guest's
+  clock and the host's clock running at slightly different and changing rates, or the guest's
+  whole output being held back by a slowly changing time; which of the two was not examined.
+- So the bridge's lateness figure for an events line (H4) reached 123.6 ms in the baseline and
+  231.3 ms under the load with no gap in the arrivals behind it. It was never above 250 ms.
+- H4's and H5's largest values differ more between runs (22 to 234 ms) than between classes
+  of one run.
+
+### Limits
+
+- No bridge and no browser ran. The bridge's own work, its pacing of at most one frame per
+  50 ms and client, the browser's timers and its rendering are not in any figure: a gap at
+  the page can be larger than the gap measured here. H3 is the arrival of the lines that
+  make a frame due, not the arrival of frames.
+- The readers were `tests/telemetry_listen.py` and `tests/stamp_lines.py`, not the bridge's
+  two reader threads. Each is one Python process on the host at default scheduling; a stamp
+  is taken after the read returns, so the host's own scheduling of that process is in every
+  figure.
+- Status lines pass the launcher's writer thread, sshd in the guest and ssh on the host;
+  telemetry passes QEMU's user-mode network. The guest's share and the path's share of a gap
+  are not told apart.
+- Lines that one `recv()` or `read()` completed together carry the same stamp, so a gap of
+  0.0 ms means "in the same read".
+- H4, H5 and the classes of launcher lines rest on comparing the guest's clock with the
+  host's. The run's smallest telemetry delay is taken as the offset between them; with the
+  movement described above that offset is right only to the run's H5 spread (up to 0.23 s).
+  H1, H2 and H3 use the host's clock alone and do not depend on it, except for the class of
+  a status gap.
+- One load shape (2000 ms, FIFO 15, CPU 1), no load on CPU 0, no event-request flood. One
+  laptop, one day, five runs of 120 s a series, two boots of the guest. "Largest" is the
+  largest seen in that many values; the "in a load" row of H2 has 425 values, of H4 50.
+- Host memory: every run had 875 or 876 MB of host swap in use, above the standing 500 MB
+  limit and inside the 1000 MB limit given for this day; available memory was 2.9 to 3.1 GB.
+  What that much swap in use does to the figures was not examined.
+- Both series wrote their guest-side reports anew as well. The guest-side tables of the two
+  sections above are the earlier series of the same day and were not changed. In the new
+  load series one run (run2) has a largest force age in a load of 3044 microseconds and a
+  largest tick spacing in a load of 16.97 ms, where the documented series has 425 and
+  10.97 ms; the new baseline's largest force age is 788 microseconds (documented 1538), its
+  largest tick spacing 14.77 ms (documented 16.47 ms).
+- No limit is chosen from this section, and no value or margin is recommended (T5ie).

@@ -40,6 +40,15 @@
 #      The series ends with RUNS valid runs, or after ATTEMPTS attempts (exit 1: free memory
 #      on the host and run it again).
 #   4. tests/measure_report.py writes report.txt and report.md, anew every time.
+#   5. Arrival on the host, in both modes and every run: the listener stamps every telemetry
+#      line (run<N>/telemetry.stamps), and the launcher's standard output passes
+#      tests/stamp_lines.py on its way from the ssh session to status-lines.txt, which stays
+#      byte for byte what ssh wrote (run<N>/status.stamps). Both stamps are the host's
+#      time.monotonic_ns() when the reader had the line whole. Right before the launcher is
+#      told to end, host.txt gets `stop_host_ns <ns>` from the same clock. The stamper ends
+#      with the ssh session, before the verdict; `launcher_exit` is still ssh's own status.
+#      tests/host_gaps.py then writes host-gaps.txt and host-gaps.md, anew every time: the
+#      gaps between arrivals, no bridge and no browser running. It changes no verdict.
 #
 # `load` differs from `baseline` in this only:
 #   - faultctl and cpu-load are copied to the guest directory as well;
@@ -62,7 +71,7 @@
 # pid file, under `load` the answers to faultctl. The guest's disk is written before the series only (the programs).
 #
 # Output: build/measure/baseline/ or build/measure/load/ (run<N>/, clock_probe.txt,
-# report.txt, report.md). An earlier series there is kept: it is moved to
+# report.txt, report.md, host-gaps.txt, host-gaps.md). An earlier series there is kept: it is moved to
 # build/measure/<name>-<its time> first.
 # Nothing under build/ is ever committed; figures for docs/qemu-timing.md are taken from
 # report.md by hand. This script chooses no limit and changes no parameter.
@@ -155,11 +164,13 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
         free -m | sed -n 's/^\(Mem:\|Swap:\)/before \1/p'
     } > "$RUN/host.txt"
 
-    python3 tests/telemetry_listen.py "$PORT" $((DURATION + STOP_WAIT_S)) > "$RUN/telemetry.txt" 2>&1 &
+    python3 tests/telemetry_listen.py "$PORT" $((DURATION + STOP_WAIT_S)) "$RUN/telemetry.stamps" > "$RUN/telemetry.txt" 2>&1 &
     LISTENER=$!
     sleep 0.5
-    guest "cd $GUEST_DIR && echo \$\$ > /dev/shmem/$NAME$n.pid && exec ./launcher -b . -f replay_p18.emg -j replay_p18.joins -o /dev/shmem/$NAME$n -l /dev/shmem/$NAME$n.log -s -t 10.0.2.2:$PORT" \
-        > "$RUN/status-lines.txt" 2> "$RUN/ssh.err" < /dev/null &
+    # The subshell ends when ssh and the stamper have both ended; its status is ssh's.
+    ( guest "cd $GUEST_DIR && echo \$\$ > /dev/shmem/$NAME$n.pid && exec ./launcher -b . -f replay_p18.emg -j replay_p18.joins -o /dev/shmem/$NAME$n -l /dev/shmem/$NAME$n.log -s -t 10.0.2.2:$PORT" \
+          2> "$RUN/ssh.err" < /dev/null | python3 tests/stamp_lines.py "$RUN/status.stamps" > "$RUN/status-lines.txt"
+      exit "${PIPESTATUS[0]}" ) &
     SSH=$!
 
     if [ "$MODE" = load ]; then
@@ -177,6 +188,7 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
         wait "$LOOP" 2>/dev/null
     fi
 
+    echo "stop_host_ns $(python3 -c 'import time; print(time.monotonic_ns())')" >> "$RUN/host.txt"
     guest "kill -TERM \$(cat /dev/shmem/$NAME$n.pid)"
     for _ in $(seq 1 $((STOP_WAIT_S * 10))); do
         kill -0 "$SSH" 2>/dev/null || break
@@ -207,6 +219,10 @@ python3 tests/measure_report.py "$OUT" > "$OUT/report.txt"
 report=$?
 tail -n 12 "$OUT/report.txt" | sed 's/^/measure    /'
 echo "measure    report: $OUT/report.txt and $OUT/report.md"
+python3 tests/host_gaps.py "$OUT" > /dev/null
+gaps=$?
+sed -n '/^host-gaps: /,$p' "$OUT/host-gaps.txt" | sed 's/^/measure    /'
+echo "measure    arrival on the host: $OUT/host-gaps.txt and $OUT/host-gaps.md (exit $gaps)"
 if [ "$valid" -lt "$RUNS" ]; then
     echo "measure    INCOMPLETE SERIES: $valid valid run(s) of $RUNS after $n attempts. Free memory on the host and run it again." >&2
     exit 1
