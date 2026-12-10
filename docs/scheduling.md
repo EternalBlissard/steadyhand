@@ -101,7 +101,8 @@ the next message or pulse. Two rows of the table are affected:
   30. That is why the read-back shows 30 in most reads and 10 in the rest. The table's 30 is
   the priority of the cadence, not of the work done for a client. Whether a queued pulse at 30
   lifts the thread while it serves a starved client's read has not been examined; it matters
-  for the starvation experiment.
+  for the starvation experiment. The baseline timing figures (`docs/qemu-timing.md`, "Baseline,
+  unloaded pipeline") were measured with this as it is.
 - **launcher.** A control request is received and answered at the client's priority (10 from a
   shell today). Left alone, the loop stayed at 10 afterwards (seen in the first version of the
   scenario). The loop now sets its own priority again after every pass's receive, and the

@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""Distributions of the timing quantities of a measurement series (qnx/measure.sh).
+
+    tests/measure_report.py [--tick-ms <n>] <series dir>
+    tests/measure_report.py --verdict <run dir>
+
+A series directory holds run<N>/ directories and, optionally, clock_probe.txt and series.txt.
+A run directory holds host.txt (written by qnx/measure.sh: the host's `free -m` lines before
+and after the run) and the records of one audit run of the launcher under one prefix:
+
+    <p>.trace <p>.times        the supervisor's step log (supervisor/wrapper.cpp)
+    <p>.meas                   `start <ns>`, then `<sampleSeq> <ageUs>` per force input
+    <p>.force.1.meas           hand-sim's `M <sampleSeq> <timestampNs> <replyNs> <outcome>
+                               <runId> <generation>` lines (hand-sim/main.cpp, -m)
+    <p>.producer.<n>.sent      each classifier's send record (S and A lines)
+    <p>.producer.<n>.windows   each classifier's window record (O, G and W lines)
+    <p>.log                    optional: the launcher's -l file (timer overruns, fail reason)
+
+Verdict of a run:
+    VOID     a `free -m` reading before or after it shows swap used above 500 MB or less
+             than 1500 MB available. Listed, in no figure.
+    REFUSED  the step log is INCOMPLETE or the records do not agree: the force sample numbers
+             of .times, .meas and the M lines that say `run`; the command inputs of the log
+             and the windows the classifiers sent and had answered `run`. Listed, in no
+             figure. Nothing is repaired.
+    VALID    otherwise. A run the supervisor Failed is VALID, kept in every figure and marked.
+
+Quantities, all from stamps of the target's CLOCK_MONOTONIC, in microseconds:
+    1   force age: the ageUs the wrapper computed for every force input
+    2a  force cadence at the source: timestampNs of consecutive samples of hand-sim
+    2b  force cadence at the supervisor: its stamps of consecutive force inputs of one run
+    3a  command gap, windows of consecutive hops: the supervisor's stamps of consecutive
+        command inputs of one run and one classifier
+    3b  command gap across a dropped window (a G line between the two windows)
+    3x  command gap of any other kind (a flat window or an unlogged command between); only
+        shown when there is one
+    3c  window age at the send: the W lines' ageUs
+    4a  command-to-application delay: from the supervisor's stamp of a command handled as
+        input number g of its run to the moment hand-sim holds an accepted reply of the same
+        run with generation >= g. The plant step that uses it comes one period later.
+    4b  the same, only for commands whose record shows a changed target
+    5a  tick lateness, spacing: spacing of consecutive ticks of one run minus the tick period
+    5b  tick lateness, grid: each tick's stamp minus a grid of one tick period laid from the
+        run's first tick (also contains any drift between timer and clock)
+For each: count, smallest, median, 99th and 99.9th percentile (nearest rank), largest, per
+run and over all valid runs. No sample is removed.
+
+Prints the tables as text and writes <series dir>/report.md with the same tables as Markdown.
+Exit status: 0 when at least one run is VALID (with --verdict: when the run is VALID), else 1;
+2 on a usage error. The numbers are whatever clock the target had: for the QEMU guest, guest
+times on a laptop, never hardware figures. This tool chooses no limit.
+"""
+import bisect
+import math
+import re
+import sys
+from pathlib import Path
+
+SWAP_USED_MAX_MB = 500
+AVAILABLE_MIN_MB = 1500
+FIELDS = 28
+TICK, COMMAND, REJECTED, FORCE = 0, 1, 2, 3
+TARGET_FIELD = 12
+EVENT_FIELD = 27
+EVENT_TARGET_CHANGED = 6
+LABEL = "QEMU guest times on a laptop"
+
+QUANTITIES = [
+    ("force_age", "1 Force age (the wrapper's ageUs of every force input)"),
+    ("cadence_source", "2a Force cadence at the source (hand-sim's timestamps)"),
+    ("cadence_supervisor", "2b Force cadence at the supervisor (its stamps)"),
+    ("gap_consecutive", "3a Command gap, windows of consecutive hops"),
+    ("gap_dropped", "3b Command gap across a dropped window (join, wrap, overrun)"),
+    ("gap_other", "3x Command gap of any other kind"),
+    ("window_age", "3c Window age at the send (classifier's ageUs)"),
+    ("delay_all", "4a Command-to-application delay, every command"),
+    ("delay_changed", "4b Command-to-application delay, commands that changed the target"),
+    ("tick_spacing", "5a Tick lateness: spacing minus the tick period"),
+    ("tick_grid", "5b Tick lateness: stamp minus a grid from the run's first tick"),
+]
+OPTIONAL = {"gap_other"}
+
+
+class Refused(Exception):
+    """The run's records cannot be used as they are."""
+
+
+def percentile(values, q):
+    """Nearest-rank percentile of a non-empty list."""
+    ordered = sorted(values)
+    # Rounded first: 99.9 / 100 * 1000 is a hair above 999 in floating point.
+    return ordered[max(0, math.ceil(round(q * len(ordered) / 100, 9)) - 1)]
+
+
+def stats(values):
+    """[count, smallest, median, 99th, 99.9th, largest]; the five are None for no values."""
+    if not values:
+        return [0, None, None, None, None, None]
+    return [len(values), min(values), percentile(values, 50), percentile(values, 99),
+            percentile(values, 99.9), max(values)]
+
+
+def fmt(value):
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.1f}"
+    return str(value)
+
+
+# ---------------------------------------------------------------------------------------
+# The host's memory readings
+
+def read_host(run_dir):
+    """host.txt as {key: text}; the four free lines under 'before Mem:' and so on."""
+    out = {}
+    path = Path(run_dir) / "host.txt"
+    if not path.is_file():
+        return out
+    for line in path.read_text().splitlines():
+        m = re.match(r"(before|after) (Mem:|Swap:)\s*(.*)", line)
+        if m:
+            out[f"{m.group(1)} {m.group(2)}"] = m.group(3)
+        elif " " in line:
+            key, _, rest = line.partition(" ")
+            out.setdefault(key, rest)
+    return out
+
+
+def memory_verdict(host):
+    """(ok, text): the void rule on the four kept `free -m` lines."""
+    reasons = []
+    for when in ("before", "after"):
+        mem, swap = host.get(f"{when} Mem:"), host.get(f"{when} Swap:")
+        if mem is None or swap is None:
+            reasons.append(f"no `free -m` reading {when} the run")
+            continue
+        try:
+            available = int(mem.split()[5])
+            swap_used = int(swap.split()[1])
+        except (IndexError, ValueError):
+            reasons.append(f"`free -m` reading {when} the run not understood")
+            continue
+        if swap_used > SWAP_USED_MAX_MB:
+            reasons.append(f"swap used {swap_used} MB {when} the run (limit {SWAP_USED_MAX_MB})")
+        if available < AVAILABLE_MIN_MB:
+            reasons.append(f"available {available} MB {when} the run (at least {AVAILABLE_MIN_MB} wanted)")
+    return (not reasons, "; ".join(reasons))
+
+
+# ---------------------------------------------------------------------------------------
+# One run's records
+
+def find_prefix(run_dir):
+    traces = sorted(Path(run_dir).glob("*.trace"))
+    if len(traces) != 1:
+        raise Refused(f"{len(traces)} step logs (*.trace) in the run directory, expected one")
+    return traces[0].with_suffix("")
+
+
+def read_lines(path):
+    try:
+        return Path(path).read_text().splitlines()
+    except OSError as e:
+        raise Refused(f"{Path(path).name}: {e.strerror}") from e
+
+
+def read_log(prefix):
+    """[[record, ...] per supervisor run]; record = (kind, fields, us, sampleSeq, g)."""
+    trace, times = read_lines(f"{prefix}.trace"), read_lines(f"{prefix}.times")
+    if "INCOMPLETE" in trace or "INCOMPLETE" in times:
+        raise Refused("the step log is INCOMPLETE")
+    if len(trace) != len(times):
+        raise Refused(f"trace has {len(trace)} lines, times has {len(times)}")
+    runs = []
+    for n, (t, at) in enumerate(zip(trace, times), 1):
+        if t == "R" or at == "R":
+            if t != at:
+                raise Refused(f"log line {n}: run start in only one of trace and times")
+            runs.append([])
+            continue
+        f, when = t.split(), at.split()
+        if len(f) != FIELDS or len(when) != 2 or not when[0].isdigit():
+            raise Refused(f"log line {n}: not a step log line")
+        if not runs:
+            raise Refused(f"log line {n}: input before the first run start")
+        run = runs[-1]
+        us = int(when[0])
+        if run and us < run[-1][2]:
+            raise Refused(f"log line {n}: time goes backwards")
+        run.append((int(f[0]), f, us, int(when[1]), len(run) + 1))
+    return runs
+
+
+def read_meas(prefix):
+    lines = read_lines(f"{prefix}.meas")
+    if not lines or not re.fullmatch(r"start \d+", lines[0]):
+        raise Refused(".meas: no `start <ns>` line")
+    ages = []
+    for n, line in enumerate(lines[1:], 2):
+        f = line.split()
+        if len(f) != 2 or not all(x.isdigit() for x in f):
+            raise Refused(f".meas line {n}: not `<sampleSeq> <ageUs>`")
+        ages.append((int(f[0]), int(f[1])))
+    return int(lines[0].split()[1]), ages
+
+
+def read_exchanges(prefix):
+    """hand-sim's M lines: [(seq, timestampNs, replyNs, outcome, runId, generation)]."""
+    out = []
+    for n, line in enumerate(read_lines(f"{prefix}.force.1.meas"), 1):
+        f = line.split()
+        if len(f) != 7 or f[0] != "M" or not all(x.isdigit() for x in f[1:4] + f[5:]):
+            raise Refused(f".force.1.meas line {n}: not an M line")
+        seq = int(f[1])
+        if out and seq != out[-1][0] + 1:
+            raise Refused(f".force.1.meas line {n}: sample {seq} after sample {out[-1][0]}")
+        out.append((seq, int(f[2]), int(f[3]), f[4], int(f[5]), int(f[6])))
+    return out
+
+
+class Producer:
+    """One classifier's two records."""
+
+    def __init__(self, number, sent_lines, window_lines):
+        self.number = number
+        self.answered_run = []   # seqs answered `run`, in order
+        self.pending = None      # a last send without an answer
+        self.windows = {}        # seq -> (order of the W line, lastHop, class of the gap before it)
+        self.ages = []           # ageUs of every sent window
+        self.dropped = 0
+        sends = []
+        for n, line in enumerate(sent_lines, 1):
+            f = line.split()
+            if len(f) >= 2 and f[0] == "S" and f[1].isdigit():
+                if self.pending is not None:
+                    raise Refused(f"producer {number} .sent line {n}: a send before the answer to the last")
+                self.pending = int(f[1])
+                sends.append(self.pending)
+            elif len(f) >= 3 and f[0] == "A" and f[1].isdigit():
+                if self.pending != int(f[1]):
+                    raise Refused(f"producer {number} .sent line {n}: answer without its send")
+                self.pending = None
+                if f[2] == "run":
+                    self.answered_run.append(int(f[1]))
+            else:
+                raise Refused(f"producer {number} .sent line {n}: not an S or A line")
+        between = "consecutive"
+        order = 0
+        for n, line in enumerate(window_lines, 1):
+            f = line.split()
+            if f and f[0] == "G":
+                self.dropped += 1
+                between = "dropped"
+            elif f and f[0] == "W" and len(f) == 12:
+                if f[6] != "sent":
+                    if between != "dropped":
+                        between = "other"
+                    continue
+                if not (f[2].isdigit() and f[9].isdigit() and f[10].isdigit()):
+                    raise Refused(f"producer {number} .windows line {n}: not a W line")
+                order += 1
+                self.windows[int(f[9])] = (order, int(f[2]), between)
+                self.ages.append(int(f[10]))
+                between = "consecutive"
+            elif f and f[0] == "O":
+                continue
+            else:
+                raise Refused(f"producer {number} .windows line {n}: not an O, G or W line")
+        sent_windows = list(self.windows)   # in the order of the file
+        # The W line is written before the send: the last window may have no send line.
+        if sent_windows != sends and sent_windows[:-1] != sends:
+            raise Refused(f"producer {number}: {len(sent_windows)} sent windows in .windows, "
+                          f"{len(sends)} sends in .sent, or other numbers")
+
+    def gap_class(self, seq_a, seq_b):
+        """The class of the gap between two logged commands of this classifier."""
+        a, b = self.windows[seq_a], self.windows[seq_b]
+        if b[0] != a[0] + 1:
+            return "other"       # a window between them was sent and not logged
+        if b[2] == "consecutive" and b[1] != a[1] + 1:
+            return "other"
+        return b[2]
+
+
+def read_producers(prefix):
+    out = []
+    base = Path(str(prefix) + ".producer")
+    numbers = sorted(int(p.name.split(".")[-2]) for p in base.parent.glob(base.name + ".*.sent"))
+    for number in numbers:
+        out.append(Producer(number, read_lines(f"{prefix}.producer.{number}.sent"),
+                            read_lines(f"{prefix}.producer.{number}.windows")))
+    return out
+
+
+def match_commands(runs, producers):
+    """{(run index, g): (producer, seq)} for every command input, or Refused."""
+    commands = [(r, rec) for r, run in enumerate(runs) for rec in run if rec[0] in (COMMAND, REJECTED)]
+    owner = {}
+    at = 0
+
+    def claim(producer, seq, must):
+        nonlocal at
+        if at >= len(commands):
+            if must:
+                raise Refused(f"producer {producer.number} had command {seq} answered `run`; the log has "
+                              f"only {len(commands)} command inputs")
+            return
+        r, rec = commands[at]
+        if rec[0] == COMMAND and int(rec[1][1]) != seq:
+            if must:
+                raise Refused(f"command input {at + 1} of the log has seq {rec[1][1]}; producer "
+                              f"{producer.number}'s record says {seq}")
+            return
+        if not must and rec[0] != COMMAND:
+            return
+        owner[(r, rec[4])] = (producer, seq)
+        at += 1
+
+    for producer in producers:
+        for seq in producer.answered_run:
+            claim(producer, seq, True)
+        if producer.pending is not None:
+            claim(producer, producer.pending, False)   # an unanswered last send may be in the log
+    if at != len(commands):
+        raise Refused(f"the log has {len(commands)} command inputs; the classifiers' records account for {at}")
+    return owner
+
+
+class Run:
+    """The quantities of one valid run."""
+
+    def __init__(self):
+        self.values = {key: [] for key, _ in QUANTITIES}
+        self.facts = {}
+        self.failed = None   # the reason when the supervisor Failed a run
+
+
+def load_run(run_dir, tick_us):
+    """A Run, or Refused."""
+    prefix = find_prefix(run_dir)
+    runs = read_log(prefix)
+    start_ns, ages = read_meas(prefix)
+    exchanges = read_exchanges(prefix)
+    producers = read_producers(prefix)
+    out = Run()
+    v = out.values
+
+    # Force samples: .times, .meas and hand-sim's `run` answers name the same samples.
+    logged = [rec[3] for run in runs for rec in run if rec[0] == FORCE]
+    if logged != [seq for seq, _ in ages]:
+        raise Refused(f"force samples: .times has {len(logged)}, .meas has {len(ages)}, or other numbers")
+    said_run = [e[0] for e in exchanges if e[3].startswith("run")]
+    # hand-sim writes its line after the reply: the last logged sample may have none.
+    if said_run != logged and said_run != logged[:-1]:
+        raise Refused(f"force samples: the log has {len(logged)}, hand-sim's M lines say `run` for "
+                      f"{len(said_run)}, or other numbers")
+    owner = match_commands(runs, producers)
+
+    v["force_age"] = [age for _, age in ages]
+    v["cadence_source"] = [(b[1] - a[1]) / 1000 for a, b in zip(exchanges, exchanges[1:])]
+    for p in producers:
+        v["window_age"] += p.ages
+
+    by_seq = {e[0]: e for e in exchanges}
+    unseen = 0
+    for r, run in enumerate(runs):
+        force = [rec for rec in run if rec[0] == FORCE]
+        v["cadence_supervisor"] += [b[2] - a[2] for a, b in zip(force, force[1:])]
+        ticks = [rec[2] for rec in run if rec[0] == TICK]
+        v["tick_spacing"] += [b - a - tick_us for a, b in zip(ticks, ticks[1:])]
+        v["tick_grid"] += [t - ticks[0] - k * tick_us for k, t in enumerate(ticks) if k > 0]
+
+        # The run's id is the one hand-sim was told for the sample that started the run.
+        first = by_seq.get(run[0][3]) if run and run[0][0] == FORCE else None
+        run_id = first[4] if first else None
+        held = [(e[5], e[2]) for e in exchanges
+                if e[4] == run_id and e[3] in ("run", "waiting", "failed")]
+        generations = [g for g, _ in held]
+        if generations != sorted(generations):
+            raise Refused(f"run {run_id}: hand-sim's accepted generations go backwards")
+
+        last = None        # (producer, seq, us) of the previous command input of this run
+        target = None
+        for rec in run:
+            kind, f, us, _, g = rec
+            changed = target is not None and f[TARGET_FIELD] != target
+            target = f[TARGET_FIELD]
+            if kind not in (COMMAND, REJECTED):
+                continue
+            producer, seq = owner[(r, g)]
+            if last is not None and last[0] is producer:
+                v["gap_" + producer.gap_class(last[1], seq)].append(us - last[2])
+            last = (producer, seq, us)
+            i = bisect.bisect_left(generations, g)
+            if i == len(held):
+                unseen += 1      # the run or hand-sim ended before the next exchange
+                continue
+            delay = (held[i][1] - (start_ns + us * 1000)) / 1000
+            v["delay_all"].append(delay)
+            if changed or int(f[EVENT_FIELD]) == EVENT_TARGET_CHANGED:
+                v["delay_changed"].append(delay)
+
+    log = Path(f"{prefix}.log")
+    text = log.read_text(errors="replace") if log.is_file() else ""
+    m = re.search(r"exit: (\d+) inputs logged.*?, (\d+) timer overruns", text)
+    inputs = sum(len(run) for run in runs)
+    if m and int(m.group(1)) != inputs:
+        raise Refused(f"the supervisor said {m.group(1)} inputs logged; the log has {inputs}")
+    reasons = re.findall(r"RUN (\d+) FAILED: ([^.]*)\.", text)
+    if reasons:
+        out.failed = "; ".join(f"run {n}: {why}" for n, why in reasons)
+    elif any(e[3].startswith("failed") for e in exchanges):
+        out.failed = "reason not in the log"
+    out.facts = {
+        "supervisor runs": len(runs),
+        "inputs": inputs,
+        "force samples": len(logged),
+        "ticks": sum(1 for run in runs for rec in run if rec[0] == TICK),
+        "commands": len(owner),
+        "windows dropped": sum(p.dropped for p in producers),
+        "timer overruns": int(m.group(2)) if m else None,
+        "commands with no application seen": unseen,
+        "largest force age": max(v["force_age"]) if v["force_age"] else None,
+        "largest tick spacing": max(v["tick_spacing"]) + tick_us if v["tick_spacing"] else None,
+    }
+    return out
+
+
+def verdict_of(run_dir, tick_us):
+    """('VALID' | 'VOID' | 'REFUSED', reason, Run or None, host readings)."""
+    host = read_host(run_dir)
+    ok, why = memory_verdict(host)
+    if not ok:
+        return "VOID", why, None, host
+    try:
+        return "VALID", "", load_run(run_dir, tick_us), host
+    except Refused as e:
+        return "REFUSED", str(e), None, host
+
+
+# ---------------------------------------------------------------------------------------
+# The clock probe
+
+def read_clock(path):
+    """(key/value rows, lateness list in ns) of fixtures/clock_probe.cpp's output."""
+    rows, late = [], []
+    for line in Path(path).read_text().splitlines():
+        key, _, value = line.partition(" ")
+        if key == "L":
+            late.append(int(value))
+        elif value:
+            rows.append((key, value))
+    return rows, late
+
+
+# ---------------------------------------------------------------------------------------
+# Tables
+
+def table_text(title, header, rows):
+    widths = [max(len(str(c)) for c in col) for col in zip(header, *rows)] if rows else [len(h) for h in header]
+    lines = [title, "  " + "  ".join(str(h).ljust(w) for h, w in zip(header, widths))]
+    for row in rows:
+        lines.append("  " + "  ".join(str(c).ljust(w) if i == 0 else str(c).rjust(w)
+                                      for i, (c, w) in enumerate(zip(row, widths))))
+    return "\n".join(lines) + "\n"
+
+
+def table_md(title, header, rows):
+    lines = [f"**{title}**", "", "| " + " | ".join(header) + " |",
+             "|" + "|".join(["---"] + ["---:"] * (len(header) - 1)) + "|"]
+    lines += ["| " + " | ".join(str(c) for c in row) + " |" for row in rows]
+    return "\n".join(lines) + "\n"
+
+
+STAT_HEADER = ["run", "count", "smallest", "median", "99th", "99.9th", "largest"]
+
+
+def build_tables(entries, clock):
+    """[(title, header, rows)] from [(name, verdict, reason, Run or None, host)]."""
+    tables = []
+    rows = []
+    for name, verdict, reason, _, host in entries:
+        rows.append([name, host.get("started", "-"), verdict + (f": {reason}" if reason else ""),
+                     host.get("before Mem:", "-"), host.get("before Swap:", "-"),
+                     host.get("after Mem:", "-"), host.get("after Swap:", "-")])
+    tables.append(("Runs and the host's memory (`free -m`, MB: Mem total used free shared buff/cache "
+                   "available; Swap total used free)",
+                   ["run", "started (UTC)", "verdict", "Mem before", "Swap before", "Mem after", "Swap after"], rows))
+    valid = [(name, run) for name, verdict, _, run, _ in entries if verdict == "VALID"]
+
+    def label(name, run):
+        return name + (f" (Failed: {run.failed})" if run.failed else "")
+
+    for key, title in QUANTITIES:
+        if key in OPTIONAL and not any(run.values[key] for _, run in valid):
+            continue
+        rows = [[label(name, run)] + [fmt(x) for x in stats(run.values[key])] for name, run in valid]
+        rows.append([f"all {len(valid)} valid runs"] +
+                    [fmt(x) for x in stats([x for _, run in valid for x in run.values[key]])])
+        tables.append((f"{title}. {LABEL}, microseconds", STAT_HEADER, rows))
+    if valid:
+        keys = list(valid[0][1].facts)
+        rows = [[label(name, run)] + [fmt(run.facts[k]) for k in keys] for name, run in valid]
+        tables.append((f"Per run. {LABEL}; largest force age and largest tick spacing in microseconds",
+                       ["run"] + keys, rows))
+    if clock is not None:
+        rows, late = clock
+        tables.append((f"6 Clock, from clock_probe with no pipeline up. {LABEL}", ["item", "value"],
+                       [list(r) for r in rows]))
+        tables.append((f"6 Lateness of absolute 10 ms sleeps (clock_probe). {LABEL}, nanoseconds",
+                       STAT_HEADER[1:], [[fmt(x) for x in stats(late)]]))
+    return tables
+
+
+def default_tick_ms():
+    text = (Path(__file__).resolve().parent.parent / "common" / "params.toml").read_text()
+    return int(re.search(r'name = "tickMs"\s*\nvalue = (\d+)', text).group(1))
+
+
+def run_number(path):
+    m = re.fullmatch(r"run(\d+)", path.name)
+    return int(m.group(1)) if m else None
+
+
+def main(argv):
+    args = argv[1:]
+    tick_ms = None
+    if len(args) >= 2 and args[0] == "--tick-ms" and args[1].isdigit() and int(args[1]) > 0:
+        tick_ms = int(args[1])
+        args = args[2:]
+    want_verdict = bool(args) and args[0] == "--verdict"
+    if want_verdict:
+        args = args[1:]
+    if len(args) != 1 or not Path(args[0]).is_dir():
+        print("usage: measure_report.py [--tick-ms <n>] <series dir> | --verdict <run dir>", file=sys.stderr)
+        return 2
+    tick_us = (tick_ms if tick_ms is not None else default_tick_ms()) * 1000
+    if want_verdict:
+        verdict, reason, _, _ = verdict_of(args[0], tick_us)
+        print(verdict + (f": {reason}" if reason else ""))
+        return 0 if verdict == "VALID" else 1
+
+    series = Path(args[0])
+    dirs = sorted((d for d in series.iterdir() if d.is_dir() and run_number(d) is not None), key=run_number)
+    entries = []
+    for d in dirs:
+        verdict, reason, run, host = verdict_of(d, tick_us)
+        entries.append((d.name, verdict, reason, run, host))
+    clock_path = series / "clock_probe.txt"
+    clock = read_clock(clock_path) if clock_path.is_file() else None
+    header = (series / "series.txt").read_text().splitlines() if (series / "series.txt").is_file() else []
+    tables = build_tables(entries, clock)
+
+    valid = [e for e in entries if e[1] == "VALID"]
+    summary = [f"runs: {len(entries)} attempted, {len(valid)} VALID, "
+               f"{sum(1 for e in entries if e[1] == 'VOID')} VOID, "
+               f"{sum(1 for e in entries if e[1] == 'REFUSED')} REFUSED. {LABEL}; no limit is chosen here."]
+    for name, verdict, reason, run, _ in entries:
+        if verdict != "VALID":
+            summary.append(f"  {name}: {verdict}: {reason}")
+        else:
+            summary.append(f"  {name}: largest force age {fmt(run.facts['largest force age'])} us, largest tick "
+                           f"spacing {fmt(run.facts['largest tick spacing'])} us"
+                           + (f"; Failed: {run.failed}" if run.failed else ""))
+
+    print("\n".join(header + [""] if header else []) + "\n".join(table_text(*t) for t in tables))
+    print("\n".join(summary))
+    md = [f"Tick period {tick_us // 1000} ms. Every figure: {LABEL}.", ""]
+    md += [line.lstrip("# ") + "  " for line in header] + [""]
+    md += [table_md(*t) for t in tables] + summary
+    (series / "report.md").write_text("\n".join(md) + "\n")
+    return 0 if valid else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

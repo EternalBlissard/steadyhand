@@ -27,7 +27,7 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
 mkdir -p "$OUT"
 # Deleted: the previous run's outputs for this selection, so no stale file is checked.
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
-      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/transcript.txt
+      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/transcript.txt
 
 # The logs and the fixtures' records go to the guest's memory file system: a fixture writes its
 # record before every send, and a write to the guest's emulated disk was measured to take

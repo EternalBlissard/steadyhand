@@ -2,7 +2,8 @@
 // fixtures/force_fixture.cpp in the real pipeline and speaks the same Force / ForceReply
 // messages.
 //
-//   hand-sim [-p <period-ms>] [-o <contact-angle>|none] [-r <report-file>] [-t <ipv4>:<port>]
+//   hand-sim [-p <period-ms>] [-o <contact-angle>|none] [-r <report-file>] [-m <file>]
+//            [-t <ipv4>:<port>]
 //
 // Every period it advances the plant by one step (hand-sim/plant.h), sends the force
 // reading with a CLOCK_MONOTONIC timestamp and a strictly increasing sample number, and
@@ -23,6 +24,15 @@
 //            `A <sampleSeq> <outcome> <runId> <value>` after the reply, outcome refused,
 //            waiting, failed or run. Each line is flushed at once, because the process is
 //            ended with SIGKILL.
+//   -m f     measurement record (tests/measure_report.py): after each exchange one line
+//              M <sampleSeq> <timestampNs> <replyNs> <outcome> <runId> <generation>
+//            timestampNs is the sample's own timestamp. replyNs is CLOCK_MONOTONIC when the
+//            reply had been checked (for an accepted one: when hand-sim holds its snapshot).
+//            outcome: run, waiting or failed (what the reply says about the run), with
+//            `-unaccepted` appended when acceptReply() refused the reply; refused when the
+//            supervisor refused the send (then runId and generation are 0). The line is written and
+//            flushed after the reply, so it adds nothing to the sample's age. Without -m no
+//            line is written and the extra clock reading is not made.
 //   -t a:p   telemetry: a second thread connects to that address and sends one line per new
 //            snapshot of the plant (hand-sim/telemetry.h). It only sends; this option is the
 //            one thing it is told. Without -t there is no thread and no socket. The force
@@ -76,10 +86,11 @@ void sleepUntilNs(std::uint64_t t) {
 int main(int argc, char** argv) {
     long periodMs = 10;
     const char* reportPath = nullptr;
+    const char* measPath = nullptr;
     sim::Plant plant;
     sim::Target telemetryTo;
     bool wantTelemetry = false;
-    for (int opt; (opt = getopt(argc, argv, "p:o:r:t:")) != -1;) {
+    for (int opt; (opt = getopt(argc, argv, "p:o:r:m:t:")) != -1;) {
         if (opt == 'p') {
             periodMs = atol(optarg);
         } else if (opt == 'o') {
@@ -96,6 +107,8 @@ int main(int argc, char** argv) {
             }
         } else if (opt == 'r') {
             reportPath = optarg;
+        } else if (opt == 'm') {
+            measPath = optarg;
         } else if (opt == 't') {
             if (!sim::parseTarget(optarg, telemetryTo)) {
                 fprintf(stderr, "hand-sim: -t wants <ipv4>:<port>, as in 10.0.2.2:9200\n");
@@ -114,6 +127,11 @@ int main(int argc, char** argv) {
     FILE* report = nullptr;
     if (reportPath != nullptr && (report = fopen(reportPath, "w")) == nullptr) {
         fprintf(stderr, "hand-sim: %s: %s\n", reportPath, strerror(errno));
+        return 1;
+    }
+    FILE* meas = nullptr;
+    if (measPath != nullptr && (meas = fopen(measPath, "w")) == nullptr) {
+        fprintf(stderr, "hand-sim: %s: %s\n", measPath, strerror(errno));
         return 1;
     }
 
@@ -174,6 +192,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
             // Not the authorized force source (yet): nothing to apply.
+            if (meas != nullptr) {
+                fprintf(meas, "M %u %llu %llu refused 0 0\n", m.sampleSeq,
+                        static_cast<unsigned long long>(m.timestampNs), static_cast<unsigned long long>(nowNs()));
+                fflush(meas);
+            }
             if (report != nullptr) {
                 fprintf(report, "A %u refused 0 %u\n", m.sampleSeq, m.value);
                 fflush(report);
@@ -191,7 +214,17 @@ int main(int argc, char** argv) {
                 fprintf(report, "A %u %s %u %u\n", m.sampleSeq, outcome, r.runId, m.value);
                 fflush(report);
             }
-            if (sim::acceptReply(haveReply ? &applied : nullptr, buf, len)) {
+            const bool accepted = sim::acceptReply(haveReply ? &applied : nullptr, buf, len);
+            if (meas != nullptr) {
+                const std::uint64_t replyNs = nowNs();
+                const char* outcome = r.run == msg::Run::Running ? "run"
+                                      : r.run == msg::Run::Failed ? "failed" : "waiting";
+                fprintf(meas, "M %u %llu %llu %s%s %u %u\n", m.sampleSeq, static_cast<unsigned long long>(m.timestampNs),
+                        static_cast<unsigned long long>(replyNs), outcome, accepted ? "" : "-unaccepted", r.runId,
+                        r.generation);
+                fflush(meas);
+            }
+            if (accepted) {
                 applied = r;
                 haveReply = true;
                 sim::apply(plant, r);

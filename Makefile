@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -144,7 +144,7 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
            build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/faultctl \
-           build/qnx/scenario
+           build/qnx/scenario build/qnx/clock_probe
 QNX_DEPS = common/messages.h common/params.h common/sched.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
@@ -212,6 +212,12 @@ status:                                     ## branch, working tree, guest, last
 # The demo: guest, launcher and bridge from one command (qnx/run.sh). This machine only.
 run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address
 	@qnx/run.sh start
+
+# Timing distributions of the unloaded real pipeline (qnx/measure.sh, docs/qemu-timing.md):
+# restarts the guest, five valid runs of 120 s, report written anew under build/measure/baseline/.
+# Not part of `make check`. Chooses no limit. This machine only.
+measure: qnx                                ## baseline timing series in the guest; report in build/measure/baseline/
+	@qnx/measure.sh baseline
 
 # A recording of a run (host/sessions/, written by `make run`) on the page. Needs no QNX.
 replay:                                     ## make replay REC=<file>: a recorded run as TELEMETRY REPLAY

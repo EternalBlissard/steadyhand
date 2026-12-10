@@ -34,6 +34,10 @@
 //                           the format of lean/TraceGen.lean, so the host can replay it
 //   <prefix>.times          one line per trace line: microseconds since start, then the
 //                           force sample number on a force line and -1 on any other
+//   <prefix>.meas           for measurement (tests/measure_report.py): first line
+//                           `start <CLOCK_MONOTONIC ns the times count from>`, then one
+//                           line per force input: its sample number and the age in
+//                           microseconds the wrapper computed for it when it handled it
 // Records are kept in memory and written at exit, so logging never blocks the loop.
 // If the step log fills, control continues unchanged; both files end with a line
 // INCOMPLETE, the trace checker rejects the file, and the exit status is a failure.
@@ -90,6 +94,7 @@ struct Record {
     Output output;
     std::uint64_t timeUs;
     long sampleSeq;  // force input: the sender's sample number; otherwise -1. Log only.
+    std::uint32_t forceAgeUs;  // force input: the age onForce() computed; otherwise 0. Log only.
 };
 
 struct Supervisor {
@@ -152,7 +157,8 @@ void note(Supervisor& s, msg::EventKind kind, std::uint16_t code, std::uint32_t 
 }
 
 // The only place the state machine advances.
-Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSeq = -1) {
+Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSeq = -1,
+            std::uint32_t forceAgeUs = 0) {
     const Mode before = s.state.mode;
     const StepResult r = step(s.state, input);
     s.state = r.state;
@@ -161,7 +167,7 @@ Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSe
     ++s.generation;
 
     if (s.records.size() < s.capacity) {
-        s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s), sampleSeq});
+        s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s), sampleSeq, forceAgeUs});
     } else if (s.capacity != 0) {
         s.recordsFull = true;
     }
@@ -267,7 +273,7 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
                 s.lc.runId, m.value, ageUs);
         }
         if (ageUs > s.maxForceAgeUs) s.maxForceAgeUs = ageUs;
-        feed(s, *fx.input, fx.startRun, static_cast<long>(m.sampleSeq));
+        feed(s, *fx.input, fx.startRun, static_cast<long>(m.sampleSeq), ageUs);
     }
 
     msg::ForceReply reply{};
@@ -393,7 +399,9 @@ long optNum(bool has, std::uint32_t v) { return has ? static_cast<long>(v) : -1;
 bool writeLogs(const Supervisor& s, const std::string& prefix) {
     FILE* trace = fopen((prefix + ".trace").c_str(), "w");
     FILE* times = fopen((prefix + ".times").c_str(), "w");
-    if (trace == nullptr || times == nullptr) return false;
+    FILE* meas = fopen((prefix + ".meas").c_str(), "w");
+    if (trace == nullptr || times == nullptr || meas == nullptr) return false;
+    fprintf(meas, "start %" PRIu64 "\n", s.startNs);
     for (const Record& r : s.records) {
         if (r.reset) {
             fputs("R\n", trace);
@@ -420,13 +428,15 @@ bool writeLogs(const Supervisor& s, const std::string& prefix) {
                 o.joints.thumb, o.joints.index, o.joints.middle, o.joints.ring, o.joints.little,
                 o.forceLimit, static_cast<int>(o.reply), static_cast<int>(o.event));
         fprintf(times, "%" PRIu64 " %ld\n", r.timeUs, r.sampleSeq);
+        if (i.kind == InputKind::Force) fprintf(meas, "%ld %u\n", r.sampleSeq, r.forceAgeUs);
     }
     if (s.recordsFull) {
         // Later inputs are missing: say so in the files, which stay line-aligned.
         fputs("INCOMPLETE\n", trace);
         fputs("INCOMPLETE\n", times);
     }
-    return fclose(trace) == 0 && fclose(times) == 0;
+    const bool measOk = fclose(meas) == 0;
+    return fclose(trace) == 0 && fclose(times) == 0 && measOk;
 }
 
 [[noreturn]] void die(const char* what) {

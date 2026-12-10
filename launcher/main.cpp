@@ -12,7 +12,9 @@
 //
 // With -o: audit run. The supervisor writes its step log under <prefix>, hand-sim and each
 // classifier their own records (<prefix>.force.1.sent, <prefix>.producer.<n>.sent and
-// .windows), and the launcher's lines also go to <prefix>.launcher. Without -o: demo run, no
+// .windows), hand-sim also its measurement record (<prefix>.force.1.meas, hand-sim's -m; the
+// supervisor writes <prefix>.meas on its own), and the launcher's lines also go to
+// <prefix>.launcher. Without -o: demo run, no
 // file is written by anyone and no model-agreement claim can be made for the run.
 //
 // With -t: hand-sim is started with the same -t and sends its telemetry lines there
@@ -282,7 +284,9 @@ bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr
 }
 
 void doSpawn(Launcher& l, Role role, int number) {
-    const std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
+    std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
+    // Audit run: hand-sim also keeps its measurement record, next to its send record.
+    if (role == Role::HandSim && launch::auditRun(l.cfg)) args.insert(args.end(), {"-m", l.cfg.prefix + ".force.1.meas"});
     const std::string path = l.bin + "/" + launch::program(role);
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
