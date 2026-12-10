@@ -21,7 +21,8 @@ and after the run) and the records of one audit run of the launcher under one pr
                                launcher's standard output, which is read as well)
     <p>.flood                  a run under the load only: one answer of `faultctl flood` a line
     <p>.evflood                a run under the event-request flood only: the start and end lines
-                               of every fixtures/event_flood.cpp the series started
+                               of every fixtures/event_flood.cpp the series started (both forms:
+                               with no argument, and with ` asked <rate|max>` and `countBound`)
 
 Verdict of a run:
     VOID     a `free -m` reading before or after it shows swap used above the run's limit or
@@ -438,8 +439,39 @@ class Loads:
         return any(s <= b_ns and e >= a_ns for s, e in self.windows)
 
 
-FLOOD_START = re.compile(r"event-flood start pid (\d+) policy \S+ priority \d+ runmask 0x[0-9a-f]+ startNs (\d+)( TEST: no clock bound)?")
-FLOOD_END = re.compile(r"event-flood end pid (\d+) elapsedMs (\d+) sent (\d+) eperm (\d+) other (\d+) latePeriods (\d+) endNs (\d+)")
+# Both forms of the flooder's lines: without an argument, and with one (` asked <rate|max>` at
+# the end of the start line, ` asked <rate|max> countBound <0|1>` at the end of the end line).
+FLOOD_START = re.compile(r"event-flood start pid (\d+) policy \S+ priority \d+ runmask 0x[0-9a-f]+ startNs (\d+)"
+                         r"( TEST: no clock bound)?(?: asked (\d+|max))?")
+FLOOD_END = re.compile(r"event-flood end pid (\d+) elapsedMs (\d+) sent (\d+) eperm (\d+) other (\d+) latePeriods (\d+) endNs (\d+)"
+                       r"(?: asked (\d+|max) countBound ([01]))?")
+FLOOD_STOPPED = re.compile(r"event-flood stopped pid (\d+) ")
+MARKED = ("changes out of ACTIVE", "lost ranges", "entries in lost ranges", "lost ranges across a run change",
+          "growth of held", "event request FAILED", "status request FAILED")
+
+
+def flood_endings(run_dir):
+    """How every flooder of a run ended, from its .evflood lines alone and with no rule applied
+    (for a run that is REFUSED as well): [{pid, asked, how, sent, elapsed_ms}], `how` one of
+    "clock" (an end line, countBound 0 or none), "count" (countBound 1), "stopped" (an answer
+    other than EPERM) and "timer" (a start line and nothing after it: the flooder's own timer,
+    or whatever else ended it without a line)."""
+    out, open_at = [], {}
+    for path in sorted(Path(run_dir).glob("*.evflood")):
+        for line in path.read_text(errors="replace").splitlines():
+            start, end = FLOOD_START.fullmatch(line.strip()), FLOOD_END.fullmatch(line.strip())
+            stopped = FLOOD_STOPPED.match(line.strip())
+            if start:
+                out.append({"pid": start.group(1), "asked": start.group(4), "how": "timer", "sent": None,
+                            "elapsed_ms": None})
+                open_at[start.group(1)] = out[-1]
+            elif end and end.group(1) in open_at:
+                entry = open_at.pop(end.group(1))
+                entry.update(how="count" if end.group(9) == "1" else "clock", sent=int(end.group(3)),
+                             elapsed_ms=int(end.group(2)))
+            elif stopped and stopped.group(1) in open_at:
+                open_at.pop(stopped.group(1))["how"] = "stopped"
+    return out
 REFUSED_LINE = re.compile(r"REFUSED launcher request from pid (\d+):")
 
 
@@ -453,11 +485,14 @@ def read_floods(run_dir, host, log_text):
             if pending is not None and (end is None or end.group(1) != pending[0]):
                 raise Refused(f"the start line of flood pid {pending[0]} has no end line")
             if start:
-                pending = (start.group(1), int(start.group(2)))
+                pending = (start.group(1), int(start.group(2)), start.group(4))
             elif end and pending is not None:
-                pid, _, sent, eperm, other, late, end_ns = end.groups()
+                pid, elapsed, sent, eperm, other, late, end_ns, asked, count_bound = end.groups()
+                if asked != pending[2]:
+                    raise Refused(f"flood pid {pid}: the start line says asked {pending[2]}, the end line {asked}")
                 floods.append({"pid": pid, "start": pending[1], "end": int(end_ns), "sent": int(sent),
-                               "eperm": int(eperm), "other": int(other), "late": int(late)})
+                               "eperm": int(eperm), "other": int(other), "late": int(late),
+                               "asked": asked, "count_bound": count_bound == "1", "elapsed_ms": int(elapsed)})
                 pending = None
             elif end:
                 raise Refused(f"an end line of flood pid {end.group(1)} without its start line")
@@ -565,12 +600,18 @@ class Run:
         self.per_load = []   # one row of facts per load
         self.flood = None    # table F of a run under the event-request flood: {class: {count: n}}
         self.flood_run = {}  # table F, the per-run part
+        # For tests/flood_ladder.py, a run with windows only; nothing here is in any table of this tool.
+        self.stamped = {key: [] for key in CLASSIFIED}   # (ending stamp ns, value) of every classed sample
+        self.marks = []      # (ns, name of a table F count in MARKED, amount), in the order read
+        self.start_ns = None  # the supervisor's start on the target's clock
+        self.fail_ns = None   # the stamp of the supervisor's first `RUN <n> FAILED` line
 
     def add(self, key, end_ns, value):
         """One sample, with the stamp (ns, target clock) that ends its interval."""
         self.values[key].append(value)
         if self.loads is not None:
             self.by_class[key][self.loads.cls(end_ns)].append(value)
+            self.stamped[key].append((end_ns, value))
 
 
 def load_run(run_dir, tick_us, host=None):
@@ -581,6 +622,7 @@ def load_run(run_dir, tick_us, host=None):
     exchanges = read_exchanges(prefix)
     producers = read_producers(prefix)
     out = Run()
+    out.start_ns = start_ns
     log = Path(f"{prefix}.log")
     text = log.read_text(errors="replace") if log.is_file() else ""
     out.loads = read_loads(run_dir, read_host(run_dir) if host is None else host, prefix,
@@ -670,6 +712,9 @@ def load_run(run_dir, tick_us, host=None):
     reasons = re.findall(r"RUN (\d+) FAILED: ([^.]*)\.", text)
     if reasons:
         out.failed = "; ".join(f"run {n}: {why}" for n, why in reasons)
+        m_fail = re.search(r"^supervisor\s+(\d+)\.(\d+) ms  RUN \d+ FAILED: ", text, re.M)
+        if m_fail:
+            out.fail_ns = start_ns + (int(m_fail.group(1)) * 1000 + int(m_fail.group(2))) * 1000
     elif any(e[3].startswith("failed") for e in exchanges):
         out.failed = "reason not in the log"
     out.facts = {
@@ -747,6 +792,13 @@ def flood_table(out, run_dir, log, log_text, start_ns):
     def launcher_cls(ms):
         return out.loads.cls(launcher_start + ms * 1_000_000)
 
+    def count(ns, name, amount=1):
+        counts[out.loads.cls(ns)][name] += amount
+        out.marks.append((ns, name, amount))
+
+    def launcher_count(ms, name, amount=1):
+        count(launcher_start + ms * 1_000_000, name, amount)
+
     closing = None
     for line in log_text.splitlines():
         if line.startswith("supervisor "):
@@ -754,19 +806,19 @@ def flood_table(out, run_dir, log, log_text, start_ns):
             if not m:
                 continue
             what = m.group(3)
-            cls = out.loads.cls(start_ns + (int(m.group(1)) * 1000 + int(m.group(2))) * 1000)
+            ns = start_ns + (int(m.group(1)) * 1000 + int(m.group(2))) * 1000
             if what.startswith("REFUSED "):
-                counts[cls]["REFUSED lines in the log"] += 1
+                counts[out.loads.cls(ns)]["REFUSED lines in the log"] += 1
             elif what.startswith("ACTIVE ") and "->" in what and not what.split("->")[1].split()[0] == "ACTIVE":
-                counts[cls]["changes out of ACTIVE"] += 1
+                count(ns, "changes out of ACTIVE")
             elif what.startswith("exit: "):
                 closing = re.search(r"(\d+) timer overruns.*?(\d+) refused messages, (\d+) event requests throttled", what)
         elif line.startswith("launcher "):
             m = LAUNCHER_LINE.match(line)
             if m and "event request FAILED" in m.group(2):
-                counts[launcher_cls(int(m.group(1)))]["event request FAILED"] += 1
+                launcher_count(int(m.group(1)), "event request FAILED")
             elif m and "status request FAILED" in m.group(2):
-                counts[launcher_cls(int(m.group(1)))]["status request FAILED"] += 1
+                launcher_count(int(m.group(1)), "status request FAILED")
 
     status = Path(run_dir) / "status-lines.txt"
     held = last_held = None
@@ -785,7 +837,7 @@ def flood_table(out, run_dir, log, log_text, start_ns):
                         c["@status lines"] += 1
                         last_held = data["held"]
                         if held is not None and last_held > held:
-                            c["growth of held"] += last_held - held
+                            launcher_count(data["ms"], "growth of held", last_held - held)
                         held = last_held
                         continue
                     refused = sum(1 for e in data["e"] if e[3] == KIND_REFUSED)
@@ -794,11 +846,11 @@ def flood_table(out, run_dir, log, log_text, start_ns):
                     c["entries Refused"] += refused
                     c["entries of other kinds"] += len(data["e"]) - refused
                     if lost is not None:
-                        c["lost ranges"] += 1
+                        launcher_count(data["ms"], "lost ranges")
                         if lost[0] == lost[2]:
-                            c["entries in lost ranges"] += lost[3] - lost[1] + 1
+                            launcher_count(data["ms"], "entries in lost ranges", lost[3] - lost[1] + 1)
                         else:
-                            c["lost ranges across a run change"] += 1
+                            launcher_count(data["ms"], "lost ranges across a run change")
                 except (ValueError, KeyError, TypeError, IndexError):
                     unread += 1
     out.flood = counts

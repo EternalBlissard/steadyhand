@@ -21,7 +21,10 @@
 # LOAD_FIRST_S (seconds from the launcher's start to the first request, default 12) and
 # LOAD_EVERY_S (seconds between requests, default 10). For `events`: FLOODS (floods per run,
 # default 10) with the same LOAD_FIRST_S and LOAD_EVERY_S (here: from the launcher's start to
-# the first flood's start, and from one flood's start to the next one's).
+# the first flood's start, and from one flood's start to the next one's); FLOOD_RATE (unset:
+# the flooder runs with no argument, 2000 a second, and everything is as described below.
+# Set: `event_flood <FLOOD_RATE>`, requests a second, a multiple of 100 from 100 to 16000, or
+# `max`; see "With FLOOD_RATE" below).
 #
 # The series:
 #   1. The guest is stopped and started (a fresh guest), the programs are copied to
@@ -90,6 +93,17 @@
 #     the launcher writes many more `@status` and `@events` lines: about 8 MB a run on the host;
 #   - the prefix in the guest is /dev/shmem/evf<N>, the output build/measure/events/.
 #
+# With FLOOD_RATE=<v> (`events` only; qnx/flood-ladder.sh runs one such series per rate):
+#   - the loop runs `./event_flood <v>`; series.txt and every host.txt get `flood_rate <v>`;
+#     the output is build/measure/events-<v>/;
+#   - the supervisor's log grows with the rate (about 95 bytes a refused request), so before
+#     each run the guest's free memory goes into host.txt as `shmem_free_kb` (/dev/shmem is
+#     the guest's memory; `df -k /dev/shmem` reports 0 blocks in this guest, so the figure is
+#     FreeMem of `pidin info`), and a run starts only if that is at least four times the
+#     bound of the run's log: rate * 2 * FLOODS * 100 bytes, for `max` 100000 * FLOODS * 100
+#     bytes (the flooder's own count bound). Otherwise no run is started and the series ends
+#     with exit status 3.
+#
 # Every path written in the guest during a run is under /dev/shmem, the guest's memory file
 # system: the records of the supervisor, hand-sim and classifier, the launcher's log and its
 # pid file, under `load` the answers to faultctl, under `events` the flooders' lines. The guest's disk is written before the series only (the programs).
@@ -121,13 +135,17 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
+FLOOD_RATE="${FLOOD_RATE:-}"
+FLOOD_MAX_RATE=16000        # fixtures/event_flood.cpp: kFloodMaxRate
+FLOOD_MAX_REQUESTS=100000   # fixtures/event_flood.cpp: kFloodMaxRequests
+
 [ $# -eq 1 ] || { echo "usage: measure.sh baseline|load|events" >&2; exit 2; }
 case "$1" in
     baseline) MODE=baseline; NAME=base; WHAT="baseline (unloaded pipeline)"; EXTRA=() ;;
     load)     MODE=load; NAME=load; EXTRA=(build/qnx/faultctl build/qnx/cpu-load)
               WHAT="starvation load ($LOADS times \`faultctl flood\` per run, the first $LOAD_FIRST_S s after the launcher's start, then $LOAD_EVERY_S s apart)" ;;
     events)   MODE=events; NAME=evf; EXTRA=(build/qnx/event_flood)
-              WHAT="event-request flood ($FLOODS times \`event_flood\` per run, refused requests, the first $LOAD_FIRST_S s after the launcher's start, then $LOAD_EVERY_S s apart)" ;;
+              WHAT="event-request flood ($FLOODS times \`event_flood${FLOOD_RATE:+ $FLOOD_RATE}\` per run, refused requests, the first $LOAD_FIRST_S s after the launcher's start, then $LOAD_EVERY_S s apart)" ;;
     *) echo "usage: measure.sh baseline|load|events" >&2; exit 2 ;;
 esac
 case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "measure.sh: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
@@ -152,9 +170,21 @@ if [ "$MODE" = events ]; then
         exit 2
     fi
 fi
+FLOOD_BOUND_KB=0
+if [ -n "$FLOOD_RATE" ]; then
+    [ "$MODE" = events ] || { echo "measure.sh: FLOOD_RATE is for \`events\` only" >&2; exit 2; }
+    case "$FLOOD_RATE" in
+        max) FLOOD_BOUND_KB=$((FLOOD_MAX_REQUESTS * FLOODS * 100 / 1024)) ;;
+        ''|*[!0-9]*|0*|??????*) echo "measure.sh: FLOOD_RATE must be a multiple of 100 from 100 to $FLOOD_MAX_RATE, or max" >&2; exit 2 ;;
+        *)  if [ "$FLOOD_RATE" -lt 100 ] || [ "$FLOOD_RATE" -gt "$FLOOD_MAX_RATE" ] || [ $((FLOOD_RATE % 100)) -ne 0 ]; then
+                echo "measure.sh: FLOOD_RATE must be a multiple of 100 from 100 to $FLOOD_MAX_RATE, or max" >&2; exit 2
+            fi
+            FLOOD_BOUND_KB=$((FLOOD_RATE * 2 * FLOODS * 100 / 1024)) ;;
+    esac
+fi
 cd "$ROOT"
 
-OUT="$ROOT/build/measure/$MODE"
+OUT="$ROOT/build/measure/$MODE${FLOOD_RATE:+-$FLOOD_RATE}"
 if [ -e "$OUT" ]; then
     mv "$OUT" "$OUT-$(date -u -r "$OUT" +%Y%m%dT%H%M%SZ)" || exit 1
 fi
@@ -180,6 +210,7 @@ guest "mkdir -p $GUEST_DIR" || exit 1
     echo "# host:      $(uname -sr)"
     echo "# duration:  $DURATION s per run"
     echo "# void rule: host swap used above $SWAP_LIMIT_MB MB or less than 1500 MB available, at either reading"
+    [ -n "$FLOOD_RATE" ] && echo "# flood_rate $FLOOD_RATE (requests a second asked of event_flood; log bound per run $FLOOD_BOUND_KB KB, four times that wanted free in the guest)"
     echo "# All times are QEMU guest times on a laptop, not hardware measurements."
 } > "$OUT/series.txt"
 
@@ -189,7 +220,19 @@ echo "measure    clock_probe done"
 
 valid=0
 n=0
+short=0
 while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
+    if [ -n "$FLOOD_RATE" ]; then
+        # The log rule: the guest's free memory, MB as `pidin info` prints it, in KB.
+        free_mb="$(guest "pidin info" | sed -n 's/.*FreeMem:\([0-9]*\)MB.*/\1/p' | head -1)"
+        case "$free_mb" in ''|*[!0-9]*) free_kb=-1 ;; *) free_kb=$((free_mb * 1024)) ;; esac
+        if [ "$free_kb" -lt $((FLOOD_BOUND_KB * 4)) ]; then
+            echo "measure    LOG RULE: $free_kb KB free in the guest before run $((n + 1)) (-1: not read), $((FLOOD_BOUND_KB * 4)) KB wanted (four times the run's log bound); no run started" >&2
+            echo "# log_rule shmem_free_kb $free_kb wanted_kb $((FLOOD_BOUND_KB * 4)) before run $((n + 1))" >> "$OUT/series.txt"
+            short=1
+            break
+        fi
+    fi
     n=$((n + 1))
     RUN="$OUT/run$n"
     mkdir -p "$RUN"
@@ -200,6 +243,7 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
         echo "swap_limit_mb $SWAP_LIMIT_MB"
         [ "$MODE" = load ] && echo "loads $LOADS"
         [ "$MODE" = events ] && echo "floods $FLOODS"
+        [ -n "$FLOOD_RATE" ] && echo "flood_rate $FLOOD_RATE" && echo "shmem_free_kb $free_kb"
         free -m | sed -n 's/^\(Mem:\|Swap:\)/before \1/p'
     } > "$RUN/host.txt"
 
@@ -223,7 +267,7 @@ while [ "$valid" -lt "$RUNS" ] && [ "$n" -lt "$ATTEMPTS" ]; do
     if [ "$MODE" = events ]; then
         # The one thing started in the guest during the measured time: the loop that runs the floods.
         ( sleep "$LOAD_FIRST_S"
-          guest "cd $GUEST_DIR && i=0; while [ \$i -lt $FLOODS ]; do ./event_flood >> /dev/shmem/$NAME$n.evflood 2>&1 & i=\$((i + 1)); [ \$i -lt $FLOODS ] && sleep $LOAD_EVERY_S; done; wait; true" \
+          guest "cd $GUEST_DIR && i=0; while [ \$i -lt $FLOODS ]; do ./event_flood${FLOOD_RATE:+ $FLOOD_RATE} >> /dev/shmem/$NAME$n.evflood 2>&1 & i=\$((i + 1)); [ \$i -lt $FLOODS ] && sleep $LOAD_EVERY_S; done; wait; true" \
               > "$RUN/loop.txt" 2>&1 < /dev/null ) &
         LOOP=$!
     fi
@@ -270,6 +314,7 @@ python3 tests/host_gaps.py "$OUT" > /dev/null
 gaps=$?
 sed -n '/^host-gaps: /,$p' "$OUT/host-gaps.txt" | sed 's/^/measure    /'
 echo "measure    arrival on the host: $OUT/host-gaps.txt and $OUT/host-gaps.md (exit $gaps)"
+[ "$short" -eq 1 ] && exit 3
 if [ "$valid" -lt "$RUNS" ]; then
     echo "measure    INCOMPLETE SERIES: $valid valid run(s) of $RUNS after $n attempts. Free memory on the host and run it again." >&2
     exit 1

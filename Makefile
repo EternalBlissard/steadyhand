@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load measure-events starve-emg starve-trace
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load measure-events measure-ladder starve-emg starve-trace
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -244,6 +244,13 @@ measure-load: qnx                           ## timing series under the starvatio
 # Chooses no limit. This machine only.
 measure-events: qnx                         ## timing series under refused event requests; report in build/measure/events/
 	@qnx/measure.sh events
+
+# The event-request flood at rising rates (qnx/flood-ladder.sh, docs/qemu-timing.md): per rate
+# one series of `qnx/measure.sh events` with FLOOD_RATE on a fresh guest, 2 valid runs of 120 s
+# with 10 floods each; summary by tests/flood_ladder.py under build/measure/ladder/. Not part of
+# `make check`. Chooses no limit. This machine only. About 50 minutes.
+measure-ladder: qnx                         ## event-request flood at rising rates; summary in build/measure/ladder/
+	@qnx/flood-ladder.sh
 
 # The EMG stream under classifier starvation (qnx/run-scenarios.sh starve-emg, docs/scheduling.md):
 # restarts the guest, three arms of 20 valid runs, report written anew under
