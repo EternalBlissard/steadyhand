@@ -67,6 +67,43 @@ def test_bad_line_is_counted_and_gives_no_frame(text):
     assert (feed.bad, feed.version, feed.frame()) == (1, 0, None)
 
 
+@pytest.mark.parametrize("run", [[], ["Running"], {}, {"Running": 1}, [["Running"]]])
+def test_a_run_that_is_a_list_or_object_is_a_bad_line_and_the_next_good_line_is_taken(run):
+    assert bridge.parse_line(line(1, run=run), None) is None
+    feed = bridge.Feed("RecordedEmg")
+    assert feed.take(line(1)) is True
+    assert feed.take(line(2, run=run)) is False
+    assert (feed.bad, feed.version, feed.frame()["sim"]["seq"]) == (1, 1, 1)
+    assert feed.take(line(3, run="Failed")) is True
+    assert (feed.bad, feed.frame()["sim"]["seq"], feed.frame()["sim"]["run"]) == (1, 3, "Failed")
+
+
+STATUS_LINE = {"v": 1, "ms": 5, "tickMs": 10, "source": "Fixture", "runId": 1, "run": "Running",
+               "failReason": "None", "mode": "ACTIVE", "target": 0, "refused": 0, "held": 0}
+EVENTS_LINE = {"v": 1, "ms": 5, "runId": 1, "run": "Running", "more": False, "lost": None, "next": [1, 1],
+               "e": [[1, 1, 5, 1, 0, 0, 1]]}
+ODD_VALUES = ([], ["Running"], {}, {"Running": 1}, [[1]], "x", 1.5, None, True, -1, 2 ** 70)
+
+
+def test_no_value_of_any_field_makes_a_line_check_raise():
+    """Every field of the three line kinds, with values of every JSON type: accepted or dropped
+    with a reason, never an exception (which would end the thread that reads the input)."""
+    good_line = json.loads(line(1))
+    for check, good in ((lambda text: bridge.check_line(text, None), good_line),
+                        (bridge.check_status, STATUS_LINE), (bridge.check_events, EVENTS_LINE)):
+        assert check(json.dumps(good))[1] is None
+        for key in good:
+            for value in ODD_VALUES:
+                parsed, reason = check(json.dumps({**good, key: value}))
+                assert (parsed is None) == isinstance(reason, str)
+    for position in range(7):
+        for value in ODD_VALUES:
+            row = list(EVENTS_LINE["e"][0])
+            row[position] = value
+            parsed, reason = bridge.check_events(json.dumps({**EVENTS_LINE, "e": [row]}))
+            assert (parsed is None) == isinstance(reason, str)
+
+
 def test_repeated_or_lower_seq_is_dropped():
     feed = bridge.Feed("RecordedEmg")
     assert feed.take(line(5, force=1))
@@ -398,6 +435,10 @@ def without(text, key):
     (line(1, force=-1), '"force" is not a count: -1'),
     (line(1, tNs=1.5), '"tNs" is not a count: 1.5'),
     (line(1, run="Stopped"), '"run" is not one of Waiting, Running, Failed: "Stopped"'),
+    (line(1, run=["Running"]), '"run" is not one of Waiting, Running, Failed: ["Running"]'),
+    (line(1, run=[]), '"run" is not one of Waiting, Running, Failed: []'),
+    (line(1, run={"Running": 1}), '"run" is not one of Waiting, Running, Failed: {"Running":1}'),
+    (line(1, run={}), '"run" is not one of Waiting, Running, Failed: {}'),
     (line(1, joints=[0, 0, 0, 0]), '"joints" is not five counts: [0,0,0,0]'),
     (line(1, targets="x"), '"targets" is not five counts: "x"'),
     (line(1, driven=1), '"driven" is not true or false: 1'),
@@ -913,6 +954,23 @@ def test_dropped_lines_of_both_inputs_are_reported_on_the_bridges_stderr(running
         "bridge: dropped unfinished telemetry line (bad 3): 4097 bytes without a line end, limit 4096: "
         + ascii("x" * 200) + " (cut, 4097 bytes)",
         "bridge: dropped telemetry line (bad 4): not JSON: ''",
+    ]
+
+
+@lines_only
+def test_a_run_that_is_a_list_or_object_does_not_end_the_telemetry_reader(running):
+    page = running.page()
+    sender = running.sender()
+    time.sleep(0.1)
+    send(sender, line(1), line(2, run=["Running"]), line(3, run={"Running": 1}), line(4))
+    assert page.wait_for(lambda: any(f.get("sim", {}).get("seq") == 4 for f in page.frames()))
+    assert page.frames()[-1]["bad"] == 2
+    running.proc.kill()
+    assert running.proc.stderr.read().splitlines() == [
+        "bridge: dropped telemetry line (bad 1): \"run\" is not one of Waiting, Running, Failed: [\"Running\"]: "
+        + ascii(line(2, run=["Running"])),
+        "bridge: dropped telemetry line (bad 2): \"run\" is not one of Waiting, Running, Failed: {\"Running\":1}: "
+        + ascii(line(3, run={"Running": 1})),
     ]
 
 

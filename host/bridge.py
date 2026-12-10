@@ -274,7 +274,9 @@ def check_line(text, last_seq):
     for key in COUNTERS:
         if not is_count(line[key]):
             return None, f'"{key}" is not a count: {shown(line[key])}'
-    if line["run"] not in RUN_NAMES:
+    # RUN_NAMES is a dict: a list or object here cannot be looked up in it (TypeError), so the
+    # type is checked first.
+    if not isinstance(line["run"], str) or line["run"] not in RUN_NAMES:
         return None, f'"run" is not one of {", ".join(RUN_NAMES)}: {shown(line["run"])}'
     for key in ("joints", "targets"):
         value = line[key]
