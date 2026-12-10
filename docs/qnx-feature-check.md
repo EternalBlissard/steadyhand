@@ -21,6 +21,7 @@ under the developer's own SDP install and login.
 | Trace reading on the host | Yes | host `traceprinter -f t.kev` printed the header and 1,359 lines |
 | Security policy compiler | Yes | host `secpolcompile` compiled a two-line policy to a 240-byte binary |
 | Security policy use in the guest | Not enforced (probed Dec 10, read-only) | Image built with `--policy=none` and `--secpol=no`: no `/proc/boot/secpol.bin`, no `secpolpush` in the guest, so nothing is pushed to the kernel. `pidin -f an_` shows type `-` for all 22 processes (type id 0 from `DCMD_PROC_INFO`); `on -T classifier_t /proc/boot/echo hello` fails with `on: Unable to open policy file /proc/boot/secpol.bin: No such file or directory`; `secpol_open(NULL, 0)` gives `ENOENT`; `secpolmonitor -apu` reported nothing in 3 s on the idle guest. Present in the guest: `libsecpol.so.1`, `secpolmonitor`, `on` (has `-T`). Present only in the SDP on the host: `secpolpush`, `secpol`, `secpolgenerate`, `secpollaunch`, `pam_secpol.so`. Enforcement needs a policy file and `secpolpush` in the image and a push at boot: an image rebuild, not done (owner's decision) |
+| Security policy pushed into the running guest | Pushes; new ssh logins then fail (Dec 10, T5h step 1c) | Toy policy `qnx/image/secpol/toy.secpol` (three types, none in use by any process), compiled on the host with `secpolcompile -m`, copied with the SDP's `secpolpush` to the guest's `/tmp`; `./secpolpush /tmp/toy.bin` returned 0 and that ssh session ended normally. Every new ssh login after it failed: TCP connects, the guest closes before the SSH banner (`kex_exchange_identification: Connection closed by remote host`), twice. Guest restarted (QEMU guest; `/tmp` survives a restart, the policy does not): login works, all 22 processes untyped, probes back to the no-policy result. Cause not examined. Points (a), (b), (d) of the probe and the `make check` under the policy: not reached. Details under Observations |
 
 ## Observations
 
@@ -32,6 +33,44 @@ under the developer's own SDP install and login.
 - The stock image has no `nc`; `net_probe` exists for that reason.
 - The guest takes around 10 s after "Startup complete" before DHCP has finished and SSH
   answers.
+
+- Toy policy pushed into the running guest (Dec 10, T5h step 1c; QEMU guest, all root over
+  ssh). Probe programs `fixtures/secpol_target.cpp` (name_attach, counts SIGUSR1, replies
+  with the count) and `fixtures/secpol_actor.cpp` (name_open plus MsgSend, `kill SIGUSR1`,
+  MsgSend again, name_attach, posix_spawn of `/proc/boot/echo`), built by `make qnx`.
+  Baseline before the push, both untyped, no policy:
+  ```
+  self pid 32862230 uid 0 type 0
+  name_open -> 0
+  MsgSend before kill -> 0 target SIGUSR1 count 0
+  kill SIGUSR1 -> 0
+  MsgSend after kill -> 0 target SIGUSR1 count 1
+  name_attach -> 0
+  posix_spawn -> 0
+  ```
+  The push, in one ssh session: `cd /tmp; ./secpolpush /tmp/toy.bin` printed nothing, exit
+  status 0, and the session returned normally. The next login (`qnx/run-guest.sh ssh ...`)
+  exited 255; `ssh -v` twice, 3 s apart: `Connection established`, then
+  `kex_exchange_identification: Connection closed by remote host`. The serial console showed
+  nothing after `Startup complete`. No other way into the guest exists (the console is a file,
+  no input), so no typed process was started and nothing under the policy was observed: not
+  whether a typed `kill` between two root processes is denied, not how untyped processes and
+  typed ones reach each other, not the scenarios under the policy. The only fact gained: with
+  this image, pushing any policy (this one names three types used by no process and grants
+  nothing to type 0) stops sshd from accepting new connections; the session that pushed kept
+  running. Which part of the policy sshd's per-connection child runs into is not known. One
+  lead, not checked: the SDP guide numbers types from 0 in declaration order and also reserves
+  the name `default` for id 0, the id untyped processes show; the toy declares `toy_unused_t`
+  first and no `default`, so whether untyped processes then count as a type with no rules
+  (no abilities, no channel connects) is open.
+  `make guest-down`, `make guest-up` at 22:46 UTC: login works, `pidin -f an_` shows no
+  typed process, the baseline probe gives the same lines as above. Then the probe files were
+  removed from the guest's `/tmp`, which survives a restart.
+  Consequence for the routes in T5h's brief: a push after sshd is up (route B, the push in
+  `post_start.custom`) would lock ssh out as this push did, unless a rule for sshd's untyped
+  children is found first; a push with ssh as the only way in cannot be explored from a
+  session. A way that keeps a channel open (the push and the probes in the same ssh command,
+  with a guest restart at the end) was not tried: the brief says stop when ssh is lost.
 
 ## Not established
 

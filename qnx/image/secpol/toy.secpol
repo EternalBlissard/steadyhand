@@ -1,0 +1,26 @@
+# Toy security policy for the T5h probe (step 1c), not the project's policy.
+#
+# Pushed by hand into the running guest (copied to /tmp, `secpolpush /tmp/toy.bin`); gone at
+# the next boot. Compiled on the host into build/secpol/toy.bin; the binary is never committed.
+# Findings: docs/qnx-feature-check.md, row "Security policy pushed into the running guest".
+#
+# | type          | program        | may do                                        | why                        |
+# |---------------|----------------|-----------------------------------------------|----------------------------|
+# | toy_unused_t  | none           | nothing                                       | first type gets id 0, the  |
+# |               |                |                                               | id untyped processes show  |
+# | toy_target_t  | secpol_target  | name_attach /dev/name/local/toy_target        | the passive side: a name,  |
+# |               |                | (pathspace, public_channel, allow_attach)     | a channel, a pid to signal |
+# | toy_actor_t   | secpol_actor   | connect to toy_target_t's channel             | the control: one permitted |
+# |               |                | nothing else (no signal, spawn, pathspace)    | call next to the denials   |
+
+type toy_unused_t;
+type toy_target_t;
+type toy_actor_t;
+
+allow toy_target_t self:ability {
+    pathspace
+    public_channel
+};
+allow_attach toy_target_t /dev/name/local/toy_target;
+
+allow toy_actor_t toy_target_t:channel connect;
