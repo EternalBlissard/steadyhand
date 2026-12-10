@@ -32,14 +32,19 @@
 // starve-emg-trace is arm b with a kernel-trace capture (`make starve-trace`), by name only too.
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
-// receipts is the one scenario of this program's own supervisors that requires source
-// receipts (every other one it starts itself gets -u; the supervisors the launcher starts in
-// the launch-* scenarios require them, with emg-resmgr as the source): the scripted producer
+// receipts and source-failures are the two scenarios of this program's own supervisors that
+// require source receipts (every other one it starts itself gets -u; the supervisors the launcher
+// starts in the launch-* scenarios require them, with emg-resmgr as the source). In receipts the scripted producer
 // registers windows and cites them (producer -R),
 // named by this program as producer and as source at once. It shows the answers of the
 // registration rule and of the admission rule to such a sender. It does not show that a
 // source and a producer are independent processes, and a receipt never shows more than that
 // a fresh window was available.
+// source-failures is emg-resmgr -R with a supervisor that is absent, refuses, has no run, does
+// not answer (SIGSTOP) or has ended: readers (emg_reader -i, ids in <name>.reader.<n>.hops.ids)
+// keep getting hops with receipt id 0; a silent supervisor holds eight of nine readers, as built.
+// launch-freeze-recover and launch-starve require that the command a classifier sends from the
+// window it held through the freeze or the load is answered Expired and changes nothing.
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -94,6 +99,9 @@ std::vector<pid_t> gChildren;
 std::string gPendingReport;     // report file of the fixture about to be started, for .pids
 std::FILE* gRequests = nullptr; // <out>/<scenario>.requests
 long gRequestNo = 0;
+// Not -1 (source-failures): spawn() gives every child the write end as its stdout and stderr;
+// a thread of this program passes what arrives on to stdout and keeps a copy (gCaptured).
+int gCaptureFds[2] = {-1, -1};
 
 std::uint64_t nowMs() {
     timespec ts;
@@ -119,7 +127,17 @@ pid_t spawn(const std::vector<std::string>& args) {
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
     pid_t pid = -1;
-    const int rc = posix_spawn(&pid, path.c_str(), nullptr, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (gCaptureFds[1] != -1) {
+        posix_spawn_file_actions_adddup2(&fa, gCaptureFds[1], STDOUT_FILENO);
+        posix_spawn_file_actions_adddup2(&fa, gCaptureFds[1], STDERR_FILENO);
+        posix_spawn_file_actions_addclose(&fa, gCaptureFds[0]);
+        posix_spawn_file_actions_addclose(&fa, gCaptureFds[1]);
+        fflush(stdout);
+    }
+    const int rc = posix_spawn(&pid, path.c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
     if (rc != 0) {
         fprintf(stderr, "scenario: cannot start %s: %s\n", path.c_str(), strerror(rc));
         exit(2);
@@ -2835,6 +2853,14 @@ void launchOrphanCleanup() {
     check(spawns == 4, "four spawns in the second launcher's log", num(spawns) + " spawn line(s)");
 }
 
+// What expiredAfterGap() (further down, with the records it reads) found.
+struct ExpiredSeen {
+    bool shown = false;               // one old window, answered Expired, one rejected line in the step log
+    long seq = -1, ageUs = -1;        // the command and its window's age at the send
+    unsigned long long rejectedNs = 0;   // the stamp of the step log's rejected line, CLOCK_MONOTONIC
+};
+ExpiredSeen expiredAfterGap(const std::string& name, int classifiers, long gapMs, const char* gap);
+
 // The real pipeline under the launcher: classifier 1 is frozen on request (stopped by the
 // launcher, continued by the launcher 1000 ms later). The supervisor leaves ACTIVE by its
 // deadline while run 1 goes on, and is ACTIVE again with the same classifier process: no end,
@@ -2992,6 +3018,10 @@ void launchFreezeRecover() {
     check(runs == 1 && replacements == 2 && phase == 3,
           "step log: one run; with classifier 1's session it was ACTIVE, not ACTIVE and ACTIVE again; two session replacements in all",
           num(runs) + " run(s), " + num(replacements) + " session replacement(s), phase " + num(phase) + " of 3");
+
+    // The window classifier 1 held through its first freeze: the command it sent from it after
+    // the continue. (The second freeze ended with the kill, the third with the stop.)
+    expiredAfterGap(name, 2, kFreezeMs, "the freeze");
 }
 
 // Sensor faults through the launcher on the real pipeline. Flatline: the classifier calls the
@@ -4029,12 +4059,14 @@ void launchStarve() {
            controlRow.priority, controlRow.cpu, sched::kClassifier.priority);
     sleepMs(200);
     const long controlFrom = static_cast<long>(readLines(log).size());
-    const WinCounts w0 = countWindows(readWindows(windowsFile));
+    const std::vector<WinLine> wins0 = readWindows(windowsFile);
+    const WinCounts w0 = countWindows(wins0);
     Started control = spawnAt({"cpu-load"}, controlRow, true);
     sleepMs(100);
     checkSched("control load", control.pid, controlRow, 1, cpus, "kernel: the control load, one thread: FIFO 9, CPU 1");
     const int controlRc = waitExit(control.pid, 4000);
-    const WinCounts w1 = countWindows(readWindows(windowsFile));
+    const std::vector<WinLine> wins1 = readWindows(windowsFile);
+    const WinCounts w1 = countWindows(wins1);
     const long controlTo = static_cast<long>(readLines(log).size());
     const LoadSaid controlSaid = loadSaid(readAll(control.outFd), control.pid);
     printf("scenario   info  %s\nscenario   info  %s\n", controlSaid.startLine.c_str(), controlSaid.endLine.c_str());
@@ -4181,6 +4213,35 @@ void launchStarve() {
     printf("scenario   info  launch-starve: largest force age: %ld us under the load at 15, %ld us under the control load at 9,"
            " %ld us in the rest of this run; baseline of docs/qemu-timing.md: 1538 us largest in 5 runs of 120 s (QEMU guest times)\n",
            f.maxAgeUs, c.maxAgeUs, restAgeUs);
+
+    // The window the classifier held through the load: the command it sent from it afterwards.
+    const ExpiredSeen e = expiredAfterGap(name, 1, kLoad, "the load");
+    const long limitUs = static_cast<long>(p::receiptMaxAgeMs) * 1000;
+    if (e.rejectedNs != 0) {
+        const long afterEndUs = e.rejectedNs > said.endNs ? static_cast<long>((e.rejectedNs - said.endNs) / 1000ull)
+                                                           : -static_cast<long>((said.endNs - e.rejectedNs) / 1000ull);
+        check(e.rejectedNs > said.endNs, "step log: the rejected command's stamp is after the load's own end",
+              num(afterEndUs) + " us after the end stamp of the load's own end line");
+        printf("scenario   info  launch-starve: the expired command (seq %ld, window age %ld us at the send) was taken %ld us after the"
+               " load's own end (step log stamp against the load's end line; QEMU guest times)\n",
+               e.seq, e.ageUs, afterEndUs);
+    } else {
+        check(false, "step log: the rejected command's stamp is after the load's own end", "no single rejected line in the step log");
+    }
+    long controlOld = 0, controlRejected = 0, controlWindows = 0;
+    {
+        const std::vector<WinLine> all = readWindows(windowsFile);
+        for (std::size_t i = wins0.size(); i < wins1.size() && i < all.size(); ++i) {
+            if (all[i].kind != 'W' || all[i].flat) continue;
+            ++controlWindows;
+            if (static_cast<long>(all[i].ageUs) > limitUs) ++controlOld;
+        }
+        for (const LogLine& one : runLog.lines)
+            if (one.kind == 2 && one.ns >= controlSaid.startNs && one.ns <= controlSaid.endNs) ++controlRejected;
+    }
+    check(controlOld == 0 && controlRejected == 0 && controlWindows >= 30,
+          "control load: no window older than receiptMaxAgeMs at its send and no rejected command in the step log",
+          num(controlOld) + " old window(s) of " + num(controlWindows) + " sent, " + num(controlRejected) + " rejected line(s)");
 }
 
 // ---- the EMG stream under starvation: measurement arms, not part of `all` -----------------
@@ -4559,6 +4620,125 @@ std::string registrationText(const SentRecord& rec, std::size_t from, std::size_
     return out.empty() ? "no such registration in the record" : out;
 }
 
+// The command a classifier sends from the window it held through a gap in its own running (a
+// freeze by the launcher, or the CPU load above it): by then the window is older than
+// receiptMaxAgeMs, so its receipt is refused as Expired and the command is the input
+// `rejected` (kind 2), which changes nothing (Lean: rejected_gives_nothing). Read from
+// classifier 1's records (the one that sat through the gap), every classifier's answers and
+// the supervisor's step log, all complete: call after the launcher has ended.
+//
+// "After the fallback" in the step log is read from the rejected line backwards: the lines
+// before it whose mode is not ACTIVE, back to the last ACTIVE one, are the fallback the gap
+// caused; no command line, taken or rejected, may lie among them. (The first line of the whole
+// log that is not ACTIVE is the power-on state, and the replay's joins leave ACTIVE too.)
+//
+// A second old window or a second rejected line fails the check. Whether that was a guest
+// stall is read from the ticks: the largest spacing of the run's tick lines is printed.
+ExpiredSeen expiredAfterGap(const std::string& name, int classifiers, long gapMs, const char* gap) {
+    ExpiredSeen e;
+    const long limitUs = static_cast<long>(p::receiptMaxAgeMs) * 1000;
+    const std::string base = gOut + "/" + name + ".producer.";
+    const std::string after = std::string(" after ") + gap;
+
+    long old = 0;
+    std::string olds;
+    for (const WinLine& w : readWindows(base + "1.windows")) {
+        if (w.kind != 'W' || w.flat || static_cast<long>(w.ageUs) <= limitUs) continue;
+        if (++old == 1) {
+            e.seq = w.seq;
+            e.ageUs = static_cast<long>(w.ageUs);
+        }
+        olds += (olds.empty() ? "" : "; ") + ("seq " + num(w.seq) + ", hops " + num(static_cast<long>(w.a)) + ".." +
+                                               num(static_cast<long>(w.lastHop)) + ", age " + num(static_cast<long>(w.ageUs)) + " us");
+    }
+    const bool oneOld = old == 1 && e.ageUs >= (gapMs - 100) * 1000;
+    check(oneOld,
+          ("classifier 1 sent exactly one window older than receiptMaxAgeMs (" + num(static_cast<long>(p::receiptMaxAgeMs)) +
+           " ms), and it is at least " + num(gapMs - 100) + " ms old: the one it held through " + gap)
+              .c_str(),
+          old == 0 ? "not shown: no such window in its record" : num(old) + " such window(s): " + olds);
+
+    bool expired = false;
+    long others = 0, otherNotAdmitted = 0;
+    std::string answer = "no answer for that seq in its record", firstOther;
+    for (int n = 1; n <= classifiers; ++n) {
+        const SentRecord rec = readSent(base + num(n) + ".sent");
+        for (const SentAnswer& a : rec.answers) {
+            const std::string text = "A " + num(a.seq) + " " + a.outcome + " " + num(a.run) + " " + num(a.reply) + " " + num(a.admission);
+            if (n == 1 && old >= 1 && a.seq == e.seq) {
+                expired = a.outcome == "run" && a.run == 1 && a.reply == 3 && a.admission == static_cast<long>(msg::Admission::Expired);
+                answer = text;
+                continue;
+            }
+            if (a.outcome != "run") continue;
+            ++others;
+            if (a.admission != static_cast<long>(msg::Admission::Admitted) && otherNotAdmitted++ == 0)
+                firstOther = "classifier " + num(n) + ": " + text;
+        }
+    }
+    check(old >= 1 && expired, ("the command from that window is answered `run 1 3 5`: reply Rejected, admission Expired" + after).c_str(), answer);
+    check(others > 0 && otherNotAdmitted == 0, "every other in-run answer of this scenario's classifiers has admission 1 (Admitted)",
+          num(others) + " other answer(s), " + num(otherNotAdmitted) + " not admitted" + (firstOther.empty() ? "" : ", first: " + firstOther));
+
+    const RunLog log = readRunLog(gOut + "/" + name);
+    if (!log.ok) {
+        check(false, "step log: exactly one rejected command, after the fallback, and it changes nothing", log.why);
+        return e;
+    }
+    long rejected = 0, maxTickUs = 0;
+    std::size_t at = 0;
+    unsigned long long lastTick = 0;
+    for (std::size_t i = 0; i < log.lines.size(); ++i) {
+        const LogLine& l = log.lines[i];
+        if (l.kind == -1) lastTick = 0;
+        if (l.kind == 2 && ++rejected == 1) at = i;
+        if (l.kind != 0) continue;
+        if (lastTick != 0 && static_cast<long>((l.ns - lastTick) / 1000ull) > maxTickUs) maxTickUs = static_cast<long>((l.ns - lastTick) / 1000ull);
+        lastTick = l.ns;
+    }
+    printf("scenario   info  %s: largest spacing of the step log's tick lines %ld us (tickMs %ld; a guest stall shows here)\n", name.c_str(),
+           maxTickUs, static_cast<long>(p::tickMs));
+    if (rejected != 1) {
+        check(false, "step log: exactly one rejected command, after the fallback, and it changes nothing",
+              num(rejected) + " rejected line(s) in the step log");
+        return e;
+    }
+    e.rejectedNs = log.lines[at].ns;
+    // Backwards: the lines of the fallback, then the last ACTIVE line.
+    long fallbackLines = 0, commandsBetween = 0;
+    std::size_t k = at;
+    while (k > 0 && log.lines[k - 1].kind != -1 && log.lines[k - 1].mode != kActive) {
+        --k;
+        ++fallbackLines;
+        if (log.lines[k].kind == 1 || log.lines[k].kind == 2) ++commandsBetween;
+    }
+    const bool wasActive = k > 0 && log.lines[k - 1].kind != -1 && log.lines[k - 1].mode == kActive;
+    const long fallbackUs = fallbackLines > 0 ? static_cast<long>((log.lines[at].ns - log.lines[k].ns) / 1000ull) : -1;
+    const int modeAfter = log.lines[at].mode;
+    // Forwards: command lines until the mode is ACTIVE again.
+    long commandsUntilActive = 0;
+    bool activeAgain = false;
+    for (std::size_t i = at + 1; i < log.lines.size() && log.lines[i].kind != -1; ++i) {
+        if (log.lines[i].kind == 1) ++commandsUntilActive;
+        if (log.lines[i].mode == kActive) {
+            activeAgain = true;
+            break;
+        }
+    }
+    const bool nothing = wasActive && fallbackLines > 0 && commandsBetween == 0 && modeAfter != kActive && modeAfter != kRecovering &&
+                         activeAgain && commandsUntilActive > 0;
+    check(nothing,
+          "step log: exactly one rejected command; it follows the fallback with no command line between, the mode after it is neither ACTIVE nor RECOVERING, and ACTIVE returns only after later command lines",
+          std::string(wasActive ? "ACTIVE, then " : "no ACTIVE line before, ") + num(fallbackLines) + " line(s) not ACTIVE (" + num(fallbackUs) +
+              " us) with " + num(commandsBetween) + " command line(s), then the rejected line: mode " +
+              (modeAfter >= 0 && modeAfter < 4 ? kModeNames[modeAfter] : "?") + "; " + num(commandsUntilActive) + " command line(s) until " +
+              (activeAgain ? "ACTIVE again" : "the end of the run, never ACTIVE again"));
+    e.shown = oneOld && expired && nothing;
+    printf("scenario   info  %s: the command%s: seq %ld, window age at the send %ld us, answered %s; receiptMaxAgeMs %ld (QEMU guest times)\n",
+           name.c_str(), after.c_str(), e.seq, e.ageUs, answer.c_str(), static_cast<long>(p::receiptMaxAgeMs));
+    return e;
+}
+
 // A scripted producer that registers windows (producer -R). `bothRoles`: this program names
 // its pid as the producer and as the source, the one arrangement in which the supervisor
 // stores what a single process registers. Without it the producer is named in no role.
@@ -4764,6 +4944,366 @@ void receipts() {
     finish(sup);
 }
 
+// ---- emg-resmgr as the source when a registration fails ------------------------------------
+
+std::vector<std::pair<unsigned long long, unsigned long long>> readIds(const std::string& hopsFile) {
+    std::vector<std::pair<unsigned long long, unsigned long long>> ids;
+    for (const std::string& line : readLines(hopsFile + ".ids")) {
+        unsigned long long hop = 0, id = 0;
+        if (sscanf(line.c_str(), "%llu %llu", &hop, &id) == 2) ids.push_back({hop, id});
+    }
+    return ids;
+}
+
+// Hops [from, to) of a reader's two records (.hops and .hops.ids, same order).
+struct HopSpan {
+    long n = 0, nonzero = 0, gaps = 0;
+    bool overrun = false, rising = true, readable = false;
+    long meanUs = -1;   // mean distance of the hops' completedNs
+    std::string text;
+};
+
+HopSpan hopSpan(const std::string& file, std::size_t from, std::size_t to) {
+    HopSpan sp;
+    const Hops h = readHops(file);
+    const auto ids = readIds(file);
+    if (to > ids.size() || to > h.hops.size() || from >= to) {
+        sp.text = "hops " + num(static_cast<long>(from)) + " to " + num(static_cast<long>(to)) + " are not in the record (" +
+                  num(static_cast<long>(ids.size())) + " id line(s))";
+        return sp;
+    }
+    sp.readable = true;
+    unsigned long long lastId = 0;
+    for (std::size_t i = from; i < to; ++i) {
+        ++sp.n;
+        if (ids[i].first != h.hops[i].hop) sp.readable = false;
+        if (ids[i].second != 0) {
+            ++sp.nonzero;
+            if (ids[i].second <= lastId) sp.rising = false;
+            lastId = ids[i].second;
+        }
+        if (i > from && h.hops[i].hop != h.hops[i - 1].hop + 1) ++sp.gaps;
+        if (h.hops[i].overruns != h.hops[from].overruns) sp.overrun = true;
+    }
+    if (sp.n > 1) sp.meanUs = static_cast<long>((h.hops[to - 1].completedNs - h.hops[from].completedNs) / 1000ull) / (sp.n - 1);
+    sp.text = num(sp.n) + " hop(s) " + num(static_cast<long>(h.hops[from].hop)) + ".." + num(static_cast<long>(h.hops[to - 1].hop)) + ", " +
+              num(sp.gaps) + " gap(s), " + (sp.overrun ? "overrun count changed" : "no overrun") + ", " + num(sp.nonzero) +
+              " nonzero receipt id(s), mean distance " + num(sp.meanUs) + " us";
+    return sp;
+}
+
+// The claim of every phase for a reader that is not held: about one hop per 50 ms for `ms`,
+// consecutive, no overrun, every receipt id 0.
+bool servedWithoutReceipts(const HopSpan& sp, long ms) {
+    return sp.readable && sp.n >= ms / 50 - 2 && sp.n <= ms / 50 + 2 && sp.gaps == 0 && !sp.overrun && sp.nonzero == 0 &&
+           sp.meanUs > 49000 && sp.meanUs < 51000;
+}
+
+// emg-resmgr's record (-r): G lines, and the H results from `from` on as counts by result.
+struct SourceRecord {
+    long g = 0;
+    std::vector<SentRegistration> h;
+};
+
+SourceRecord readSource(const std::string& path) {
+    SourceRecord r;
+    for (const std::string& line : readLines(path))
+        if (line.compare(0, 2, "G ") == 0) ++r.g;
+    r.h = readSent(path).registrations;
+    return r;
+}
+
+long resultCount(const SourceRecord& r, std::size_t from, const std::string& result) {
+    long n = 0;
+    for (std::size_t i = from; i < r.h.size(); ++i)
+        if (r.h[i].result == result) ++n;
+    return n;
+}
+
+std::string resultCounts(const SourceRecord& r, std::size_t from) {
+    std::vector<std::pair<std::string, long>> counts;
+    for (std::size_t i = from; i < r.h.size(); ++i) {
+        bool found = false;
+        for (auto& c : counts)
+            if (c.first == r.h[i].result) {
+                ++c.second;
+                found = true;
+            }
+        if (!found) counts.push_back({r.h[i].result, 1});
+    }
+    std::string out;
+    for (const auto& c : counts) out += (out.empty() ? "H results: " : ", ") + ("`" + c.first + "` x" + num(c.second));
+    return out.empty() ? "no H line" : out;
+}
+
+long countText(const std::string& text, const std::string& what) {
+    long n = 0;
+    for (std::size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + what.size())) ++n;
+    return n;
+}
+
+void killReader(pid_t pid, const std::string& file) {
+    stopChild(pid);
+    if (FILE* f = fopen(file.c_str(), "a")) {  // so the checker knows why there is no info line
+        fputs("K\n", f);
+        fclose(f);
+    }
+}
+
+// emg-resmgr with -R, as the launcher starts it, against a supervisor that gives it no receipt:
+// absent, refusing, without a run, silent, ended. In every phase the readers that are not held
+// get consecutive hops with no overrun, one per 50 ms, with receipt id 0.
+//
+// As built, and shown here, not changed: no time limit is set on a registration. While the
+// supervisor is silent (phase 4: SIGSTOP for 600 ms) the worker and every reader whose hop
+// completes a window are held for as long as the supervisor is silent: eight reads fill the
+// worker's list (kPendingMax), the ninth reader goes on with id 0. A place freed by a reader
+// that ends is taken by the next read whose hop completes a window, so the reader that went on
+// may be held too from then on (printed, not required). After a failed send emg-resmgr does not
+// open the supervisor's name again (phase 6): in the launcher's pipeline the supervisor's end
+// ends the pipeline.
+//
+// Not shown: which of the eight held reads the worker was sending for; an unblock without a
+// close (the reader fixture ends when it is killed); msg::Registered results 2 to 6 through
+// emg-resmgr (the scenario `receipts` shows them with the producer fixture).
+void sourceFailures() {
+    const std::string name = "source-failures";
+    const long kHopMs = 50;
+    gScenario = name;
+    pthread_mutex_lock(&gCapturedLock);
+    gCaptured.clear();
+    pthread_mutex_unlock(&gCapturedLock);
+    if (pipe(gCaptureFds) != 0) {
+        fprintf(stderr, "scenario: pipe: %s\n", strerror(errno));
+        exit(2);
+    }
+    static int captureFd;
+    captureFd = gCaptureFds[0];
+    pthread_t capture;
+    pthread_create(&capture, nullptr, captureOutput, &captureFd);
+    const std::string record = gOut + "/" + name + ".source.1.sent";
+
+    // ---- 1: no supervisor ----
+    printf("scenario   -- 1: emg-resmgr -R with no supervisor; reader 1 reads for 500 ms\n");
+    const pid_t resmgr = startResmgr(name, {"-R", "-r", record});
+    std::vector<pid_t> readers(9, -1);
+    std::vector<std::string> files(9);
+    readers[0] = startReader({"-i"}, &files[0]);
+    sleepMs(500 + kHopMs);   // the first hop after an open is up to one hop away
+    std::size_t at = readIds(files[0]).size();
+    HopSpan sp = hopSpan(files[0], 0, at);
+    SourceRecord src = readSource(record);
+    check(servedWithoutReceipts(sp, 500), "1: reader 1 gets one hop per 50 ms, consecutive, no overrun, every receipt id 0", sp.text);
+    check(src.g == 0 && src.h.empty() && countText(capturedSoFar(), "emg-resmgr: no supervisor name") == 1,
+          "1: emg-resmgr says `no supervisor name` once, and its record has no registration",
+          num(src.g) + " G line(s), " + num(static_cast<long>(src.h.size())) + " H line(s), " +
+              num(countText(capturedSoFar(), "emg-resmgr: no supervisor name")) + " such line(s)");
+
+    // ---- 2: a supervisor that has not been told who the source is ----
+    printf("scenario   -- 2: a supervisor that requires receipts; emg-resmgr is not named as the source; 300 ms\n");
+    const pid_t sup = startSupervisor(name, {}, true);
+    std::size_t from = readIds(files[0]).size();
+    std::size_t hFrom = src.h.size();
+    sleepMs(300);
+    const long refusedBefore = resultCount(readSource(record), hFrom, "refused");
+    msg::StatusReply s = status();
+    src = readSource(record);
+    at = readIds(files[0]).size();
+    sp = hopSpan(files[0], from, at);
+    const long refused = resultCount(src, hFrom, "refused");
+    check(s.receipts == 1 && refused >= 3 && refused == static_cast<long>(src.h.size() - hFrom) && refusedBefore <= static_cast<long>(s.unauthorized) &&
+              static_cast<long>(s.unauthorized) <= refused + 1,
+          "2: every registration is refused (`H <n> refused 0`), and the supervisor counted them as refused messages",
+          resultCounts(src, hFrom) + "; StatusReply.unauthorized " + num(s.unauthorized) + ", receipts " + num(s.receipts));
+    check(servedWithoutReceipts(sp, 300), "2: reader 1 goes on: one hop per 50 ms, consecutive, no overrun, every receipt id 0", sp.text);
+
+    // ---- 3: named as the source, no run ----
+    printf("scenario   -- 3: emg-resmgr named as the source; no run; 300 ms\n");
+    authorize(msg::Role::Source, resmgr);
+    sleepMs(kHopMs + 10);   // a registration that was on its way at the authorization
+    from = readIds(files[0]).size();
+    hFrom = readSource(record).h.size();
+    sleepMs(300);
+    s = status();
+    src = readSource(record);
+    at = readIds(files[0]).size();
+    sp = hopSpan(files[0], from, at);
+    const long noRun = resultCount(src, hFrom, "1");
+    check(s.run == msg::Run::WaitingForForce && s.runId == 0 && noRun >= 3 && noRun == static_cast<long>(src.h.size() - hFrom) &&
+              src.h.back().id == 0,
+          "3: without a run every registration is answered NoRun (`H <n> 1 0`)",
+          resultCounts(src, hFrom) + "; run " + kRunNames[static_cast<int>(s.run)]);
+    check(servedWithoutReceipts(sp, 300), "3: reader 1 goes on: one hop per 50 ms, consecutive, no overrun, every receipt id 0", sp.text);
+
+    // ---- 4: a supervisor that does not answer ----
+    printf("scenario   -- 4: eight more readers; then SIGSTOP to the supervisor for 600 ms (no run; no status request meanwhile)\n");
+    for (std::size_t i = 1; i < 9; ++i) readers[i] = startReader({"-i"}, &files[i]);
+    sleepMs(400);   // every open has four hops in a row and more
+    // The stop is placed 5 to 11 hops after a segment start of the synthetic file (25 hops a
+    // segment): the next hop of every reader completes a window, and no join falls into the stop.
+    for (int i = 0; i < 300; ++i) {
+        const auto ids = readIds(files[0]);
+        if (!ids.empty() && (ids.back().first - 1) % 25 >= 5 && (ids.back().first - 1) % 25 <= 11) break;
+        sleepMs(5);
+    }
+    std::vector<std::size_t> c0(9), c1(9), c2(9), c3(9);
+    for (std::size_t i = 0; i < 9; ++i) c0[i] = readIds(files[i]).size();
+    hFrom = readSource(record).h.size();
+    kill(sup, SIGSTOP);
+    const std::uint64_t stopAt = nowMs();
+    sleepMs(250);   // five hops: all eight are held by now
+    for (std::size_t i = 0; i < 9; ++i) c1[i] = readIds(files[i]).size();
+    const std::uint64_t watchFrom = nowMs();
+    sleepMs(200);
+    for (std::size_t i = 0; i < 9; ++i) c2[i] = readIds(files[i]).size();
+    const long watched = static_cast<long>(nowMs() - watchFrom);
+    std::vector<std::size_t> held;
+    long wentOn = -1, others = 0;
+    std::string counts;
+    for (std::size_t i = 0; i < 9; ++i) {
+        const long got = static_cast<long>(c2[i] - c1[i]);
+        counts += (counts.empty() ? "" : " ") + num(got);
+        if (got == 0) held.push_back(i);
+        else if (got >= watched / kHopMs - 1 && got <= watched / kHopMs + 1 && wentOn == -1) wentOn = static_cast<long>(i);
+        else ++others;
+    }
+    check(c0[8] >= 4 && held.size() == 8 && wentOn != -1 && others == 0,
+          "4: with the supervisor stopped, eight readers get no hop (the worker's list of 8 is full) and exactly one goes on",
+          "hops per reader 1..9 in " + num(watched) + " ms, from 250 ms after the stop: " + counts);
+    if (wentOn != -1) {
+        sp = hopSpan(files[static_cast<std::size_t>(wentOn)], c0[static_cast<std::size_t>(wentOn)], c2[static_cast<std::size_t>(wentOn)]);
+        check(sp.readable && sp.gaps == 0 && !sp.overrun && sp.nonzero == 0 && sp.meanUs > 49000 && sp.meanUs < 51000,
+              "4: the reader that goes on gets one hop per 50 ms, consecutive, no overrun, every receipt id 0",
+              "reader " + num(wentOn + 1) + ": " + sp.text);
+    }
+    // Two held readers end; never reader 1, which the later phases use.
+    std::vector<std::size_t> killed;
+    for (std::size_t i : held)
+        if (i != 0 && killed.size() < 2) killed.push_back(i);
+    for (std::size_t i : killed) {
+        killReader(readers[i], files[i]);
+        readers[i] = -1;
+    }
+    sleepMs(30);
+    const std::string saidAtKill = capturedSoFar();
+    const long unblocked = countText(saidAtKill, "emg-resmgr: a read that waited for its window's registration was unblocked");
+    const long dropped = countText(saidAtKill, "emg-resmgr: an open closed with a read waiting for its window's registration; dropped");
+    check(killed.size() == 2 && unblocked + dropped >= 2 && waitpid(resmgr, nullptr, WNOHANG) == 0 && emgPathExists(),
+          "4: SIGKILL to two held readers: emg-resmgr answers their reads (unblocked or dropped) and stays up",
+          num(static_cast<long>(killed.size())) + " killed, " + num(unblocked) + " `unblocked` line(s), " + num(dropped) + " `dropped` line(s), path " +
+              (emgPathExists() ? "present" : "gone"));
+    sleepUntil(stopAt + 600);
+    for (std::size_t i = 0; i < 9; ++i) c3[i] = readIds(files[i]).size();
+    const long stoppedFor = static_cast<long>(nowMs() - stopAt);
+    kill(sup, SIGCONT);
+    if (wentOn != -1)
+        printf("scenario   info  source-failures: after the two kills the reader that went on (reader %ld) read %ld more hop(s) until the"
+               " continue, %ld ms after the stop: a freed place is taken by the next read whose hop completes a window (not required)\n",
+               wentOn + 1, static_cast<long>(c3[static_cast<std::size_t>(wentOn)] - c2[static_cast<std::size_t>(wentOn)]), stoppedFor);
+    sleepMs(600);
+    long resumed = 0, heldLeft = 0;
+    std::string resumedText;
+    for (std::size_t i : held) {
+        if (readers[i] == -1) continue;
+        ++heldLeft;
+        const Hops h = readHops(files[i]);
+        const std::size_t k = c1[i];   // the hop that waited at the worker, then the first one after it
+        bool ok = k >= 1 && h.hops.size() >= k + 8 && h.hops[k].hop == h.hops[k - 1].hop + 1 && h.hops[k].overruns == h.hops[k - 1].overruns;
+        long lost = -1;
+        if (ok) {
+            lost = static_cast<long>(h.hops[k + 1].overruns - h.hops[k].overruns);
+            ok = lost >= 1 && h.hops[k + 1].hop == h.hops[k].hop + 1 + static_cast<unsigned long long>(lost);
+            for (std::size_t j = k + 2; ok && j < h.hops.size(); ++j)
+                ok = h.hops[j].hop == h.hops[j - 1].hop + 1 && h.hops[j].overruns == h.hops[k + 1].overruns;
+        }
+        if (ok) ++resumed;
+        resumedText += (resumedText.empty() ? "" : "; ") + ("reader " + num(static_cast<long>(i) + 1) + ": lost " + num(lost) + ", " +
+                                                           num(static_cast<long>(h.hops.size() - k)) + " hop(s) since");
+    }
+    check(heldLeft == 6 && resumed == 6,
+          "4: after the continue the six held readers read again: the hop that waited, then a hop with the count of the hops lost meanwhile, then consecutive hops",
+          resumedText);
+    src = readSource(record);
+    s = status();
+    check(src.g - static_cast<long>(src.h.size()) >= 0 && src.g - static_cast<long>(src.h.size()) <= 1 && waitpid(resmgr, nullptr, WNOHANG) == 0 &&
+              s.run == msg::Run::WaitingForForce,
+          "4: emg-resmgr's record has an answer for every registration it sent (at most one on its way), and it runs on; still no run",
+          num(src.g) + " G line(s), " + num(static_cast<long>(src.h.size())) + " H line(s); since the stop: " + resultCounts(src, hFrom));
+    printf("scenario   info  source-failures: the supervisor was stopped for %ld ms (the scenario's count; QEMU guest times)\n", stoppedFor);
+
+    // ---- 5: the control: a run, and reader 1 as the producer ----
+    printf("scenario   -- 5: the other readers end; force fixture, run 1, reader 1 named as the producer; 600 ms\n");
+    for (std::size_t i = 1; i < 9; ++i) {
+        if (readers[i] == -1) continue;
+        killReader(readers[i], files[i]);
+        readers[i] = -1;
+    }
+    startFixture();
+    expectRun("5: run starts on the first fresh force reading", msg::Run::Running, 500);
+    authorize(msg::Role::Producer, readers[0]);
+    sleepMs(kHopMs + 10);
+    from = readIds(files[0]).size();
+    hFrom = readSource(record).h.size();
+    sleepMs(600);
+    at = readIds(files[0]).size();
+    src = readSource(record);
+    sp = hopSpan(files[0], from, at);
+    long known = 0;
+    {
+        const auto ids = readIds(files[0]);
+        for (std::size_t i = from; i < at && i < ids.size(); ++i) {
+            if (ids[i].second == 0) continue;
+            for (std::size_t j = 0; j < src.h.size(); ++j)   // the whole record: an id is given once
+                if (src.h[j].result == "0" && src.h[j].id == ids[i].second) {
+                    ++known;
+                    break;
+                }
+        }
+    }
+    check(sp.readable && sp.gaps == 0 && !sp.overrun && sp.nonzero >= 5 && sp.rising && known == sp.nonzero,
+          "5: registration works again: reader 1's hops carry rising nonzero receipt ids, each one stored (`H <n> 0 <id>`) in emg-resmgr's record",
+          sp.text + "; " + num(known) + " of them in the record; " + resultCounts(src, hFrom));
+
+    // ---- 6: the supervisor ends ----
+    printf("scenario   -- 6: the supervisor is ended; emg-resmgr and reader 1 run on for 500 ms\n");
+    for (pid_t& c : gChildren)
+        if (c == resmgr || c == readers[0]) c = -1;   // finish() stops every other child
+    finish(sup);
+    gChildren.push_back(resmgr);
+    gChildren.push_back(readers[0]);
+    sleepMs(kHopMs + 10);
+    from = readIds(files[0]).size();
+    hFrom = readSource(record).h.size();
+    sleepMs(500);
+    at = readIds(files[0]).size();
+    src = readSource(record);
+    sp = hopSpan(files[0], from, at);
+    const long failed = resultCount(src, hFrom, "failed");
+    check(failed >= 3 && failed == static_cast<long>(src.h.size() - hFrom) && waitpid(resmgr, nullptr, WNOHANG) == 0,
+          "6: every registration fails (`H <n> failed 0`); emg-resmgr runs on", resultCounts(src, hFrom));
+    check(servedWithoutReceipts(sp, 500), "6: reader 1 goes on: one hop per 50 ms, consecutive, no overrun, every receipt id 0", sp.text);
+    const HopSpan whole = hopSpan(files[0], 0, at);
+    printf("scenario   info  source-failures: reader 1 over all six phases: %s\n", whole.text.c_str());
+
+    killReader(readers[0], files[0]);
+    finishEmg();
+    close(gCaptureFds[1]);
+    gCaptureFds[1] = -1;
+    pthread_join(capture, nullptr);
+    gCaptureFds[0] = -1;
+    const std::string said = capturedSoFar();
+    const long refusedLines = countText(said, "REFUSED window registration from pid " + num(resmgr) + ": not the authorized sender");
+    const long refusedInAll = resultCount(readSource(record), 0, "refused");
+    check(refusedLines == refusedInAll && refusedInAll >= refused,
+          "2: the supervisor printed one `REFUSED window registration` line per refused registration of the whole record",
+          num(refusedLines) + " line(s), " + num(refusedInAll) + " refused in the record");
+    check(countText(said, "emg-resmgr: window registration refused") == 1 && countText(said, "emg-resmgr: window registration failed") == 1 &&
+              countText(said, "emg-resmgr: no supervisor name") == 1,
+          "emg-resmgr printed one line for each kind of failure: no supervisor name, refused, failed",
+          num(countText(said, "emg-resmgr: no supervisor name")) + ", " + num(countText(said, "emg-resmgr: window registration refused")) + ", " +
+              num(countText(said, "emg-resmgr: window registration failed")));
+}
+
 // Scenarios that measure and are run one at a time by name (`make starve-emg`); `all` and
 // `list` do not include them.
 const struct {
@@ -4829,6 +5369,7 @@ const Entry kScenarios[] = {
     {"launch-starve", launchStarve},
     {"launch-wrist-respawn", launchWristRespawn},
     {"receipts", receipts},
+    {"source-failures", sourceFailures},
 };
 
 }  // namespace

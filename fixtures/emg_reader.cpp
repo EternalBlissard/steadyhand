@@ -1,7 +1,7 @@
 // Test reader for /dev/emg: reads hops and writes what each one said, one line per hop, for
 // tests/check_emg_hops.py.
 //
-//   emg_reader -r <file>.hops [-c <hops>] [-s <after>:<ms>] [-w <after>] [-F <after>:<mode>]...
+//   emg_reader -r <file>.hops [-c <hops>] [-s <after>:<ms>] [-w <after>] [-F <after>:<mode>]... [-i]
 //
 //   -c  hops to read (0, the default: until killed)
 //   -s  sleep <ms> once after <after> hops, without reading: forces an overrun
@@ -11,6 +11,8 @@
 //       <file>.hops.fault, one line each (the .hops file keeps its form for the checker):
 //         F after mode set firstHop lastHop
 //         F after mode refused errno
+//   -i  write the receipt id of every hop's header (emg-resmgr -R; 0: none) to <file>.hops.ids,
+//       one line `hop receiptId` per hop, flushed (the .hops file keeps its form here too)
 //
 // Lines, each flushed as it is written (the reader may be killed):
 //   O openHead openNs                    the open: head sample then, CLOCK_MONOTONIC after open()
@@ -70,8 +72,10 @@ int main(int argc, char** argv) {
     std::string report;
     long count = 0, sleepAfter = -1, sleepForMs = 0, rewindAfter = -1;
     std::vector<FaultPlan> faults;
-    for (int opt; (opt = getopt(argc, argv, "r:c:s:w:F:")) != -1;) {
+    bool ids = false;
+    for (int opt; (opt = getopt(argc, argv, "r:c:s:w:F:i")) != -1;) {
         if (opt == 'r') report = optarg;
+        else if (opt == 'i') ids = true;
         else if (opt == 'c') count = std::strtol(optarg, nullptr, 10);
         else if (opt == 's') {
             if (sscanf(optarg, "%ld:%ld", &sleepAfter, &sleepForMs) != 2) return 2;
@@ -83,7 +87,7 @@ int main(int argc, char** argv) {
         } else return 2;
     }
     if (report.empty()) {
-        fprintf(stderr, "usage: emg_reader -r <file>.hops [-c <hops>] [-s <after>:<ms>] [-w <after>] [-F <after>:<mode>]...\n");
+        fprintf(stderr, "usage: emg_reader -r <file>.hops [-c <hops>] [-s <after>:<ms>] [-w <after>] [-F <after>:<mode>]... [-i]\n");
         return 2;
     }
     FILE* out = fopen(report.c_str(), "w");
@@ -95,6 +99,11 @@ int main(int argc, char** argv) {
     FILE* faultOut = nullptr;
     if (!faults.empty() && (faultOut = fopen((report + ".fault").c_str(), "w")) == nullptr) {
         fprintf(stderr, "emg_reader: %s.fault: %s\n", report.c_str(), strerror(errno));
+        return 2;
+    }
+    FILE* idsOut = nullptr;
+    if (ids && (idsOut = fopen((report + ".ids").c_str(), "w")) == nullptr) {
+        fprintf(stderr, "emg_reader: %s.ids: %s\n", report.c_str(), strerror(errno));
         return 2;
     }
     // Flatline faults this reader set: the first hop, and its sourceIndex once that hop was read.
@@ -167,6 +176,10 @@ int main(int argc, char** argv) {
                 h.nSamples, static_cast<ull>(h.sourceIndex), h.flags, h.overruns, static_cast<ull>(h.completedNs),
                 dataOk);
         fflush(out);
+        if (idsOut != nullptr) {
+            fprintf(idsOut, "%llu %llu\n", static_cast<ull>(h.hop), static_cast<ull>(h.receiptId));
+            fflush(idsOut);
+        }
         ++done;
         if (done == sleepAfter) sleepMs(sleepForMs);
         if (done == rewindAfter) {

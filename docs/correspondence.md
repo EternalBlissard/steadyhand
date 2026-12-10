@@ -182,10 +182,41 @@ Outside the replay and the proofs:
     line of the step log, and compares the supervisor's three closing counts with the
     records. Not checked there one by one: which registration belongs to which command
     (the `W` line of the classifier's record carries no receipt id).
-  - Not shown yet (the next task's scenarios): that the first command of a classifier that
-    was frozen or starved with a window in hand is refused as expired; that a failed
-    registration leaves the replay serviceable; the behaviour with a supervisor that does
-    not answer a registration.
+  - The window held through a gap, required by two scenarios: in `launch-freeze-recover`
+    (the launcher's freeze, 1000 ms) and `launch-starve` (the CPU load above the classifier,
+    2000 ms) classifier 1's record must hold exactly one sent window older than
+    `receiptMaxAgeMs`, at least the gap minus 100 ms old; its command must be answered
+    Rejected with admission Expired; every other in-run answer must be Admitted; and the step
+    log must hold exactly one `rejected` line, after the fallback with no command line
+    between, with a mode after it that is neither ACTIVE nor RECOVERING, ACTIVE returning
+    only after later command lines. In `launch-starve` that line's stamp must lie after the
+    load's own end stamp, and the control load must show no old window and no `rejected`
+    line. A run in which the classifier was stopped in the middle of a send has no such
+    window and fails as not shown. Seen in seven runs (QEMU guest times): window ages of
+    0.97 to 1.00 s after the freeze and 1.97 to 1.98 s after the load, the rejected line
+    0.9 to 1.4 ms after the load's end.
+  - A registration that fails, shown by the scenario `source-failures` (emg-resmgr `-R`,
+    readers `emg_reader -i`, a supervisor that requires receipts): with no supervisor name,
+    with a supervisor that refuses the registration (emg-resmgr not named as the source),
+    with no run, and after the supervisor has ended (the send fails), a reader gets its
+    hops on time, consecutive, with receipt id 0; with a run and the reader named as the
+    producer the ids are nonzero and rising again.
+  - A supervisor that does not answer, shown as built by the same scenario (SIGSTOP for
+    600 ms, no run): no time limit is set on a registration, so the worker and every reader
+    whose hop completes a window are held for as long as the supervisor is silent. With
+    nine readers eight are held (the worker's list of `kPendingMax`) and one goes on with
+    id 0; a place freed by a held reader that is killed is taken by the next read whose hop
+    completes a window, so the reader that went on is then held too (seen, printed, not
+    required). emg-resmgr answers the killed readers' reads and stays up. After the
+    continue the held readers get the hop that waited, then a hop that counts the hops the
+    ring lost meanwhile, then consecutive hops. The timer and the head go on throughout.
+  - After a failed send emg-resmgr does not open the supervisor's name again: in the
+    launcher's pipeline the end of the supervisor ends the pipeline, so it never meets a
+    second supervisor. A limit, not exercised beyond the hops going on.
+  - Not shown on the target: which of the eight held reads the worker was sending for; an
+    unblock without a close (the reader fixture ends when it is killed); `Registered`
+    results 2 to 6 through emg-resmgr (the scenario `receipts` shows them with the producer
+    fixture); the measure series under a load with the expired command counted (T5if).
   - The other target runs start the supervisor with `-u` (receipts not required; its ready
     line and status reply say so): the scenario harness passes `-u` for the fixture
     scenarios for good, and in the `clf-*` scenarios emg-resmgr runs without `-R`, so the
