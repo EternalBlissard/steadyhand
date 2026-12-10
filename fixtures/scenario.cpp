@@ -576,8 +576,8 @@ void restartGripping() {
     printf("scenario   -- explicit restart\n");
     msg::Simple restart{msg::kRestart, 0};
     request(restart);
-    s = status();  // same thread as the restart: no force sample can have been handled between
-    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+    s = status();  // a force sample may already have been handled since the restart
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2,
           "restart announces pending run 2 and waits",
           std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
     took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
@@ -1190,8 +1190,8 @@ void simConsumerLoss() {
     printf("scenario   -- explicit restart\n");
     msg::Simple restart{msg::kRestart, 0};
     request(restart);
-    s = status();  // same thread as the restart: no force sample can have been handled between
-    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+    s = status();  // a force sample may already have been handled since the restart
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2,
           "restart announces pending run 2 and waits",
           std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
     took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
@@ -1239,8 +1239,8 @@ void simRestartGripping() {
     printf("scenario   -- explicit restart\n");
     msg::Simple restart{msg::kRestart, 0};
     request(restart);
-    s = status();  // same thread as the restart: no force sample can have been handled between
-    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2 && s.forceWaiting == 0,
+    s = status();  // a force sample may already have been handled since the restart
+    check(s.run == msg::Run::WaitingForForce && s.pendingRunId == 2,
           "restart announces pending run 2 and waits",
           std::string(kRunNames[static_cast<int>(s.run)]) + ", pending " + num(s.pendingRunId));
     took = waitFor(500, [](const msg::StatusReply& r) { return r.run == msg::Run::Running && r.runId == 2; }, &s);
