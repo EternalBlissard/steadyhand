@@ -2,6 +2,7 @@
 
 Needs build/coverage/trace_replay and build/trace.txt (written by `make coverage`).
 """
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CHECK = ROOT / "tests" / "check_step_coverage.py"
 BINARY = ROOT / "build" / "coverage" / "trace_replay"
 TRACE = ROOT / "build" / "trace.txt"
+DIRECTED = ROOT / "build" / "trace-directed.txt"   # the directed traces only, also by `make coverage`
 ALLOWED = ROOT / "tests" / "step_coverage_allowed.txt"
 
 
@@ -35,6 +37,52 @@ def test_full_trace_file_has_no_gap(tmp_path):
     assert "gap:" not in r.stdout and "allowed list:" not in r.stdout
     # The host line of `make check` takes the last "N steps" line of the log: none from here.
     assert " steps in " not in r.stdout
+
+
+def directed_traces():
+    if not DIRECTED.exists():
+        pytest.skip("build/trace-directed.txt is absent: run `make coverage` first")
+    return ["R\n" + body for body in DIRECTED.read_text().split("R\n")[1:]]
+
+
+def test_directed_file_is_the_start_of_the_full_trace_file():
+    if not TRACE.exists():
+        pytest.skip("build/trace.txt is absent: run `make coverage` first")
+    directed = directed_traces()
+    assert len(directed) == 42
+    assert traces()[:len(directed)] == directed
+    assert len(traces()) == len(directed) + 40
+
+
+def test_directed_traces_alone_have_no_gap(tmp_path):
+    directed_traces()
+    r = check(tmp_path, trace=DIRECTED)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines()[-1].endswith(" allowed, 0 gaps")
+    assert "gap:" not in r.stdout and "allowed list:" not in r.stdout
+
+
+def test_directed_traces_without_the_last_seven_leave_the_gaps_those_were_written_for(tmp_path):
+    # Poses 3 and 4 as a target, a recovery from RELAX_SAFE that misses the deadline, and
+    # three input-and-mode pairs: before these traces only the random ones reached them.
+    cut = tmp_path / "cut.txt"
+    cut.write_text("".join(directed_traces()[:-7]))
+    r = check(tmp_path, trace=cut)
+    assert r.returncode == 1
+    gaps = [" ".join(line.split()) for line in r.stdout.splitlines() if line.startswith("gap:")]
+    # Without the line numbers, which move when step.cpp is edited.
+    assert [re.split(r"step\.cpp:\d+ ", gap)[1] for gap in gaps if "step.cpp:" in gap] == [
+        "pose: switch (gesture) {",
+        "pose: switch (gesture) {",
+        "pose: case 3: return {700, 700, 100, 100, 100};",
+        "pose: case 4: return {800, 100, 900, 900, 900};",
+        "tickModes: if (p::deadlineTicks < s.ticksSinceValid) {",
+        "tickModes: return {backToOrigin(s), Reply::None, Event::RecoveryFailed};",
+    ]
+    assert [gap.split("unexpected: ")[1] for gap in gaps if "step.cpp:" not in gap] == [
+        "input rejected in HOLD_SAFE 0", "input rejected in RELAX_SAFE 0",
+        "input replaceSession in HOLD_SAFE 0"]
+    assert r.stdout.splitlines()[-1].endswith(" 9 gaps")
 
 
 def test_first_trace_alone_fails_and_names_lines_of_step_cpp(tmp_path):

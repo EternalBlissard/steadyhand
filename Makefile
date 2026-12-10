@@ -125,8 +125,17 @@ build/coverage/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervis
 	mkdir -p build/coverage
 	$(CXX) -std=c++20 -O0 --coverage -Wall -Wextra -Werror -o $@ tests/trace_replay.cpp supervisor/step.cpp
 
-coverage: build/trace.txt build/coverage/trace_replay   ## every line and branch of step.cpp is run by the traces
+# The directed traces by themselves (the start of build/trace.txt, without the random ones).
+build/trace-directed.txt: lean/TraceGen.lean lean/Steadyhand/Step.lean lean/Steadyhand/Params.lean
+	mkdir -p build
+	cd lean && lake exe tracegen directed > ../build/trace-directed.txt
+
+# Twice: on the whole trace file, then on the directed traces alone, so that no line or
+# branch of step.cpp is left to the random traces only.
+coverage: build/trace.txt build/trace-directed.txt build/coverage/trace_replay   ## every line and branch of step.cpp is run by the traces, and by the directed ones alone
 	python3 tests/check_step_coverage.py
+	@echo "the directed traces alone:"
+	python3 tests/check_step_coverage.py --trace build/trace-directed.txt
 
 build/qnx/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h common/params.h
 	mkdir -p build/qnx

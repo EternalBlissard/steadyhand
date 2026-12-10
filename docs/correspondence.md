@@ -10,12 +10,14 @@ This file says how much of `step.cpp` that replay runs, how that is checked, and
 outside both the replay and the proofs. Every guest run mentioned here is a run in a QEMU
 guest (QNX 8.0) on a laptop, never on hardware.
 
-## The traces (8 December 2026)
+## The traces (10 December 2026)
 
-- 35 directed traces and 40 random ones (fixed seeds), 75 in all, 294247 steps.
+- 42 directed traces and 40 random ones (fixed seeds), 82 in all, 294575 steps. The directed
+  traces by themselves: 68545 steps.
 - `make trace`: host `g++`, `-O2`. 0 mismatches.
 - `make trace-qnx`: the same file through the QNX build (`q++`, `-O2`) in the guest. The
-  guest's report must equal the host's line for line. Not part of `make check`.
+  guest's report must equal the host's line for line. Not part of `make check`. Directed
+  traces 36 to 42 were added on 10 December and have not yet been replayed in the guest.
 
 ## What is checked about coverage
 
@@ -34,10 +36,13 @@ guest (QNX 8.0) on a laptop, never on hardware.
 3. Branches: every branch outcome `gcov -b` reports for `step.cpp` was taken at least once.
    104 outcomes.
 4. Gaps under 2 and 3 are accepted only from `tests/step_coverage_allowed.txt` (below).
+5. All of 1 to 4 a second time for the directed traces alone (`lake exe tracegen directed`,
+   `build/trace-directed.txt`: the start of the whole file, without the random traces), so
+   that nothing is left to the random traces only.
 
 The checker is `tests/check_step_coverage.py`; its own tests are
-`tests/test_check_step_coverage.py`. Result of the day:
-`coverage: 193 lines, 104 branches, 14 allowed, 0 gaps`.
+`tests/test_check_step_coverage.py`. Result of the day, the same line for the whole file
+and for the directed traces alone: `coverage: 193 lines, 104 branches, 14 allowed, 0 gaps`.
 
 ### What the coverage report says about itself
 
@@ -63,11 +68,18 @@ The checker is `tests/check_step_coverage.py`; its own tests are
 3. `approach` calls `std::min` and `std::max`. Their two outcomes each (step reaches the
    goal, or does not) are branches of the library header, not of `step.cpp`, and the checker
    does not look at them. In the report of the day all four were taken.
-4. No single trace other than the saturation trace is needed for coverage: with any other
-   one of the 75 removed, the check still passes, because the random traces run the same
-   code. The directed traces alone leave six gaps (poses 3 and 4 as a target, and a
-   recovery from `relaxSafe` that misses the command deadline); the random traces close
-   them. Random traces alone leave only the saturation count at 0.
+4. What depends on a single trace. For the whole file only the saturation trace (directed
+   trace 30) is needed: with any other one of the 82 removed that check still passes,
+   because the random traces run the same code. The random traces alone leave only the
+   saturation count at 0. The directed traces alone leave no gap. Until 10 December they
+   left nine, which only the random traces closed: six in the `gcov` report (poses 3 and 4
+   as a target, 4 records; a recovery from `relaxSafe` that misses the command deadline, 2
+   records) and three counts of the replay (`rejected` in `HOLD_SAFE` and in `RELAX_SAFE`,
+   `replaceSession` in `HOLD_SAFE`). Directed traces 36 to 42 close them. In the check of
+   the directed traces alone 12 of the 42 are each needed (4, 11, 16, 18, 19, 21, 30, 34,
+   35, 40, 41, 42: removing one leaves a gap); each of the other 30 runs code that another
+   directed trace runs as well. Measured on 10 December by removing one trace at a time,
+   not by a test.
 
 ### The allowed gaps
 
@@ -159,8 +171,8 @@ for the simulator's own rules. That a real hand behaves like the simulator: not 
 
 ### 4. Compiler
 
-Outside: agreement between model and code is tested on 75 traces per binary (host `g++`,
-QNX `q++`), not proved for all inputs. No claim is made about the compilers, the C++
+Outside: agreement between model and code is tested on 82 traces per binary (host `g++`,
+QNX `q++`; for the QNX binary see the note on `make trace-qnx` under "The traces"), not proved for all inputs. No claim is made about the compilers, the C++
 library or the Lean toolchain. Coverage is measured on the host `-O0` build only.
 
 Why: testing shows agreement on the inputs that were run.
