@@ -30,7 +30,8 @@ under that load: the section "Under the starvation load: all quantities". Arriva
 telemetry and status lines on the host, unloaded and under that load: the section "Arrival on
 the host: telemetry and status lines". The kernel trace under the load is in `docs/trace.md`
 and `docs/scheduling.md`. The same distributions under a flood of refused event requests: the
-section "Under an event-request flood: refused requests". An event-request flood that the
+section "Under an event-request flood: refused requests"; that flood at rising rates, up to
+back to back: the section "Event-request flood at rising rates". An event-request flood that the
 supervisor answers (requests from its parent) was measured only as scenario `events-flood`;
 any deadline measurement has not been made yet. Which limits were chosen from these sections,
 and with what margin: the last section, "Limits chosen".
@@ -1314,6 +1315,208 @@ over the three classes: 809.0, 404.6, 287.6, 255.1, 244.5 ms.
   much swap in use does to the figures was not examined.
 - The limits of the baseline section hold here too.
 - No limit is chosen from this section (T5ie, T5if).
+
+## Event-request flood at rising rates (2026-12-10)
+
+**Status: full ladder. Eight steps (500, 1000, 1500, 2000, 4000, 8000, 16000 requests a second
+and `max`, back to back), each 2 valid runs in 2 attempts, none VOID, none REFUSED, 160 floods,
+2739521 requests sent and every one refused. No run Failed at any rate; no flooder was ended by
+its timer or its count. Swap limit of the void rule 1000 MB for this day instead of the
+standing 500 MB.**
+
+Every figure in this section is a QEMU guest time on a laptop, taken from the guest's
+`CLOCK_MONOTONIC`, or (H1, H2, H4, H5) an arrival time on that laptop of lines from the guest.
+None is a hardware figure, none is a worst case, and no limit is chosen here. Nothing in the
+supervisor, the launcher or any other program of the pipeline was changed for this ladder.
+
+### How it was measured
+
+`make measure-ladder` (`qnx/flood-ladder.sh`, summary by `tests/flood_ladder.py`): per rate one
+series of `qnx/measure.sh events` with `FLOOD_RATE`, that is the series of "Under an
+event-request flood" with these differences:
+
+- `event_flood <rate>` sends `rate / 100` requests back to back at the start of every 10 ms
+  period for 2000 ms by its own clock (a late period is counted and not made up);
+  `event_flood max` sends back to back with no period and reads the clock before every request.
+  Its bounds are its own at every rate: the 2000 ms, its timer at 2500 ms, and a count of
+  100000 requests. It ran at what the ssh shell gave it (`policy RR priority 10 runmask 0x3`,
+  not pinned), as before.
+- Every step started on a freshly started guest (eight guest starts) and every run on a fresh
+  pipeline. Per step 2 valid runs of 120 s with 10 floods 10 s apart: 20 floods a step, where
+  the section above has 50 at the one rate.
+- Before each run the guest's free memory was read (`FreeMem` of `pidin info`; 871 to 881 MB
+  in all 16 runs) and compared with four times the step's largest possible log; no run was
+  held back. After each step the guest was asked for a leftover supervisor, launcher or
+  flooder: none after any step.
+- A flood's window is the flood and the 1000 ms after its end. The thresholds below were fixed
+  before the first run and are constants of `tests/flood_ladder.py`. A step has an **effect**
+  in a quantity when the threshold is met in at least 2 of its 20 floods; met in one flood it
+  is listed as "once". A Failed run would count at once.
+
+| quantity | threshold, in a flood's window |
+|---|---|
+| ring loss | any entry in a `lost` range of an `@events` line |
+| events lateness (H4) | more than 1% of the window's events lines above 500 ms |
+| tick spacing | a spacing above 20 ms, or a timer overrun |
+| force age | an age above 5 ms, or fewer than 190 force samples in the flood |
+| command-to-application delay (4a) | a delay above 15 ms, or fewer than 38 commands in the flood |
+| mode | a change out of ACTIVE not within 10 ms of the replay's 5 s grid |
+| run Failed | any |
+| flooder | sent below 98% of `rate * 2`, ended by its timer, or an answer other than `EPERM` (`max`: no threshold on the count) |
+| launcher and host | `held` grown, `event request FAILED`, `status request FAILED`, launcher exit or stop not clean, an H1 gap above 250 ms, an H2 gap above 1000 ms |
+
+Before the ladder, same day: hand runs of the flooder beside a pipeline (no argument: 4000
+requests, lines as before; `500`: 1000; `16000`: 32000 in 1994 ms; `max`: 79062 in 2000 ms,
+ended by its clock; `17000`, `150`, `x`, two arguments: usage, exit 2, nothing sent), and a
+trial of two steps (`2000` and `max`, one flood in 30 s each, both VALID).
+
+### Environment of the day
+
+Host, QEMU, guest image and pipeline as in "Under an event-request flood"; code at `ce35728`;
+ladder started 2026-12-10 16:39:34 UTC, ended 17:14:52 UTC; no other session was working in
+the repository; no restart of the laptop that day. Void rule: swap used above 1000 MB (this
+day's limit; standing limit 500 MB) or less than 1500 MB available, at either reading.
+
+Host memory per run, from the `Mem:` and `Swap:` lines of `free -m` (MB): swap used / available
+before the run, then after it.
+
+| step | run1 started (UTC) | run1 before | run1 after | run2 started (UTC) | run2 before | run2 after |
+|---|---|---:|---:|---|---:|---:|
+| 500 | 16:39:57 | 890 / 3135 | 890 / 3033 | 16:41:53 | 890 / 3042 | 890 / 3036 |
+| 1000 | 16:44:15 | 890 / 3116 | 890 / 3015 | 16:46:13 | 890 / 3016 | 890 / 3011 |
+| 1500 | 16:48:35 | 890 / 3085 | 890 / 3018 | 16:50:32 | 890 / 3027 | 890 / 3025 |
+| 2000 | 16:52:53 | 890 / 3091 | 890 / 3020 | 16:54:49 | 890 / 3023 | 890 / 3033 |
+| 4000 | 16:57:14 | 890 / 3105 | 890 / 3029 | 16:59:11 | 890 / 3046 | 890 / 3025 |
+| 8000 | 17:01:37 | 890 / 3095 | 890 / 2939 | 17:03:37 | 890 / 2999 | 890 / 2966 |
+| 16000 | 17:06:03 | 890 / 3055 | 890 / 3010 | 17:08:03 | 890 / 3027 | 890 / 2997 |
+| max | 17:10:31 | 890 / 3118 | 890 / 2986 | 17:12:33 | 948 / 3019 | 948 / 3047 |
+
+Whole ladder, `free -m` before: `Mem: 7614 4250 604 13 3064 3363`, `Swap: 2048 890 1157`;
+after: `Mem: 7614 4568 344 13 3010 3045`, `Swap: 2048 948 1099`. Swap in use rose from 890 to
+948 MB between the two runs of the last step.
+
+### Figures
+
+The per-step reports are in `build/measure/events-<rate>/` and the summary in
+`build/measure/ladder/` (not kept in the repository).
+
+**Per step. QEMU guest times on a laptop. Figures are of the floods' windows (a flood and the 1000 ms after it); 20 floods a step**
+
+| asked a second | achieved a second, smallest / median flood | valid runs / attempts | ended by clock / count / timer | late periods | ring entries lost | % of requests sent | largest tick spacing ms | largest force age us | largest command delay ms | largest events lateness ms | changes out of ACTIVE off the grid | runs Failed | largest H1 / H2 ms | verdict |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 500 | 502 / 503 | 2 / 2 | 20 / 0 / 0 | 0 | 0 | 0.00 | 12.93 | 152 | 5.92 | 327.8 | 0 | 0 | 23.7 / 259.1 | none |
+| 1000 | 1005 / 1005 | 2 / 2 | 20 / 0 / 0 | 0 | 0 | 0.00 | 12.72 | 239 | 6.49 | 96.1 | 0 | 0 | 24.4 / 259.8 | none; once: launcher and host |
+| 1500 | 1507 / 1507 | 2 / 2 | 20 / 0 / 0 | 0 | 0 | 0.00 | 11.75 | 330 | 8.49 | 433.9 | 0 | 0 | 25.1 / 271.5 | none; once: launcher and host |
+| 2000 | 2008 / 2009 | 2 / 2 | 20 / 0 / 0 | 0 | 1640 | 2.05 | 12.10 | 217 | 8.94 | 861.6 | 0 | 0 | 24.7 / 263.3 | ring loss (20 floods), events lateness (20) |
+| 4000 | 4010 / 4018 | 2 / 2 | 20 / 0 / 0 | 0 | 81630 | 51.02 | 11.62 | 403 | 9.79 | 837.9 | 0 | 0 | 64.8 / 260.7 | ring loss (20), events lateness (11) |
+| 8000 | 8016 / 8028 | 2 / 2 | 20 / 0 / 0 | 0 | 241807 | 75.56 | 15.28 | 481 | 11.06 | 134.5 | 0 | 0 | 33.8 / 260.1 | ring loss (20) |
+| 16000 | 15311 / 16040 | 2 / 2 | 20 / 0 / 0 | 9 | 560174 | 87.72 | 14.18 | 481 | 6.21 | 1836.0 | 0 | 0 | 48.9 / 277.8 | ring loss (20), events lateness (20); once: flooder |
+| max | 31131 / 36052 | 2 / 2 | 20 / 0 / 0 | 0 | 1342535 | 94.48 | 42.66 | 799 | 10.65 | 467.3 | 0 | 0 | 66.8 / 262.5 | ring loss (20), tick spacing (2) |
+
+Baseline, unloaded (another boot, "Baseline" section): largest tick spacing 16.47 ms, force
+age 1538 microseconds, command delay 6.35 ms. Per flood, at every step, the supervisor handled
+199 or 200 force samples and ticks and 39 or 40 commands, except two floods of `max` (below).
+No timer overrun was counted in any run, and every launcher exit was 0.
+
+**First rate with an effect, by the fixed thresholds**
+
+| quantity | first step with an effect |
+|---|---|
+| ring loss | 2000 (and every higher step) |
+| events lateness (H4) | 2000; also 4000 and 16000; not at 8000 and not at `max` |
+| tick spacing | `max` |
+| force age | no step |
+| command-to-application delay | no step |
+| mode | no step |
+| run Failed | no step |
+| flooder | no step (once at 16000) |
+| launcher and host | no step (once each at 1000 and 1500) |
+| overall, any quantity | 2000 |
+
+**Table F totals per step, whole runs of the 2 valid runs. QEMU guest times on a laptop; counts and bytes**
+
+| asked a second | requests sent | requests refused | `REFUSED` lines in the log | entries Refused delivered | entries in `lost` ranges | `lost` ranges | `@status` lines | `@events` lines | growth of `held` | `event request FAILED` | `status request FAILED` | timer overruns | bytes of the log | bytes of `status-lines.txt` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 500 | 20000 | 20000 | 20000 | 20000 | 0 | 0 | 4502 | 3818 | 0 | 0 | 0 | 0 | 1921088 | 1734797 |
+| 1000 | 40000 | 40000 | 40000 | 40000 | 0 | 0 | 4510 | 3819 | 2 | 0 | 0 | 0 | 3814089 | 2395428 |
+| 1500 | 60000 | 60000 | 60000 | 60000 | 0 | 0 | 4502 | 3945 | 3 | 0 | 0 | 0 | 5707090 | 3059767 |
+| 2000 | 80000 | 80000 | 80000 | 78360 | 1640 | 278 | 4514 | 5082 | 0 | 0 | 0 | 0 | 7600088 | 3781020 |
+| 4000 | 160000 | 160000 | 160000 | 78370 | 81630 | 2923 | 4519 | 5084 | 0 | 0 | 0 | 0 | 15172489 | 3827589 |
+| 8000 | 320000 | 320000 | 320000 | 78193 | 241807 | 3356 | 4547 | 5046 | 0 | 0 | 0 | 0 | 30318175 | 3872054 |
+| 16000 | 638560 | 638560 | 638560 | 78386 | 560174 | 3516 | 4479 | 5083 | 0 | 0 | 0 | 0 | 60467290 | 3905188 |
+| max | 1420961 | 1420961 | 1420961 | 78426 | 1342535 | 3590 | 4546 | 5090 | 0 | 0 | 0 | 0 | 134519164 | 3937942 |
+
+No `lost` range lay across a run change.
+
+### What the figures say, as facts
+
+- No run Failed, at any rate up to back to back. Every request was refused, logged and
+  counted; the three counts agree in all 16 runs.
+- Back to back, this one flooder at RR 10 sent 62262 to 74738 requests in a flood of 2000 ms
+  (31131 to 37369 a second, median flood 36052); every flood ended by its clock, none by the
+  count of 100000 or the timer. That is this flooder's most, not the supervisor's.
+- Ring loss begins at the 2000 step and is in every flood from there on: 80 to 96 entries a
+  flood at 2000 (2.05%; the section above: 2.0%), about half at 4000, three quarters at 8000,
+  94.5% back to back. From 2000 upward the launcher delivered the same number of `Refused`
+  entries whatever the rate: 78193 to 78426 in two runs, about 3920 a flood. Below it (500,
+  1000, 1500) nothing was lost.
+- Tick spacing above 20 ms inside a flood's window was seen only back to back: `max` run1,
+  flood 9 (one spacing of 42.66 ms, 1940 ms after that flood's start) and flood 10 (34.38 ms
+  at 1329 ms and 26.65 ms at 1956 ms). hand-sim's samples have the same gaps at the same
+  moments (42.8, 34.4 and 26.7 ms), and these two floods have 197 and 196 force samples and
+  ticks. The other 18 floods of that step have 200 each and no spacing above 20 ms in their
+  windows; force age in the two floods stayed at or below 72 microseconds.
+- Spacings of that size also occur outside the floods' windows, at lower steps: 29.28 ms in
+  2000 run2 (3.8 s after a flood's end), up to 34.84 ms in the first second of 8000 run2 (12 s
+  before its first flood), 22.49 ms in 8000 run1 (11 s after its last flood), 23.71 ms in `max`
+  run2 (0.97 s before its ninth flood's start). The baseline and the section above have single
+  spacings of this kind too. Whether the two floods of `max` run1 are the flood's doing or of
+  this kind was not examined; by the fixed rule the step's verdict has it.
+- Force age: no flood's window above 0.8 ms at any step. Command-to-application delay: no
+  window above 11.06 ms. Outside the windows the largest were 7.23 ms of force age (`max` run2,
+  2.6 s after its last flood) and 63.80 ms of command delay (8000 run1, 11 s after its last
+  flood, where hand-sim's samples came up to 96.6 ms apart for about 1.5 s); none Failed a run.
+- No change of mode out of ACTIVE off the replay's grid in any window.
+- Events lateness (H4) carries the movement of the host's arrival clock against the guest's
+  (H5), and H5 moved far more at the high steps than before: largest per run 379 and 164 ms at
+  500, 84 and 92 at 1000, 372 and 51 at 1500, 185 and 65 at 2000, 150 and 3874 at 4000, 6442
+  and 6395 at 8000, 3204 and 3510 at 16000, 3832 and 3536 at `max`. The verdicts of this
+  quantity are uneven with it: every flood at 2000 and 16000, the ten of run1 and one of run2
+  at 4000, none at 8000 or `max`. Not examined; the H4 column says little about the launcher
+  on its own.
+- Flooder: at 16000 one flood (run2, the first) came late to 9 periods and sent 30560 of
+  32000; the other 19 sent 32000. Nothing else was unusual in that flood's window.
+- Launcher: `held` grew by 1 inside a window once at 1000 (run2, flood 10) and once at 1500
+  (run1, flood 8), and three more times outside windows at those two steps; never at 2000 or
+  above. No `event request FAILED`, no `status request FAILED`, no H1 gap above 250 ms (largest
+  in a window 66.8 ms) and no H2 gap above 1000 ms.
+- The 2000 step beside the 50 floods of the section above: ring loss 2.05% against 2.0%;
+  largest tick spacing in a window 12.10 ms against 12.27; force age 217 microseconds against
+  1536 (689 without that section's disturbed flood); command delay 8.94 ms against 21.70 (in
+  that disturbed flood); 199 or 200 force samples a flood against 196 to 200; events lateness up to
+  862 ms against 1018.
+- No flood of the ladder has a disturbance that begins in the 1000 ms before its start with
+  the flood then running through it, as run1's fifth flood of the section above did. The
+  nearest is the single 23.71 ms spacing 0.97 s before `max` run2's ninth flood (that flood
+  sent 62262, the fewest of the step).
+- Volume: the launcher's `-l` files of the two `max` runs were 134.5 MB together (about
+  6.7 MB a flood); the ladder left about 350 MB under `build/measure/`.
+
+### Limits
+
+- 20 floods a step. Something that happens in one flood of 50 is seen in 20 floods about one
+  time in three; a step with none in 20 does not rule out one flood in seven. A "largest" is
+  of about 4000 ticks in floods and 6000 in windows.
+- Refused requests only, one sender at RR 10 and not pinned, 2 s floods, no CPU load at the
+  same time. `max` is what this sender reached, about 36000 a second; a sender at a higher
+  priority or several senders were not run.
+- The thresholds are this task's own, fixed before the data; "effect" means a threshold was
+  met in 2 floods, not that the flood was shown to be the cause.
+- No kernel trace was taken; what stood in the way in `max` run1's last two floods is not known.
+- One day, one boot of the guest per step, host swap 890 to 948 MB in use (above the standing
+  500 MB limit, inside the 1000 MB limit given for this day), available memory 2.9 to 3.1 GB.
+- The limits of "Under an event-request flood" and of the baseline section hold here too.
+- No limit is chosen from this section and nothing was tuned.
 
 ## Limits chosen (2026-12-10)
 

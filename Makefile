@@ -248,7 +248,7 @@ measure-events: qnx                         ## timing series under refused event
 # The event-request flood at rising rates (qnx/flood-ladder.sh, docs/qemu-timing.md): per rate
 # one series of `qnx/measure.sh events` with FLOOD_RATE on a fresh guest, 2 valid runs of 120 s
 # with 10 floods each; summary by tests/flood_ladder.py under build/measure/ladder/. Not part of
-# `make check`. Chooses no limit. This machine only. About 50 minutes.
+# `make check`. Chooses no limit. This machine only. About 40 minutes.
 measure-ladder: qnx                         ## event-request flood at rising rates; summary in build/measure/ladder/
 	@qnx/flood-ladder.sh
 
