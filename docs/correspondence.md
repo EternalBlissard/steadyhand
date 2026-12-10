@@ -153,19 +153,47 @@ Outside the replay and the proofs:
     admitted to a `rejected` line of the step log, in order, and compares the supervisor's
     three closing counts with the records.
   - What `receipts` does not show: the producer there is one process named as producer and
-    as source at once, so it registers the windows it then cites. That source and producer
-    are independent processes is not shown until emg-resmgr registers the windows. Admission
+    as source at once, so it registers the windows it then cites. Source and producer as two
+    processes is the real pipeline, below. Admission
     Future and registration Exhausted cannot be provoked from outside and stay host-only.
     A registration has no line in the step log: registrations are compared as totals, not
     one by one. The reason a command was not admitted for is in the producer's record and
     the supervisor's first-occurrence lines, not in the step log.
-  - Every other target run starts the supervisor with `-u` (receipts not required; its
-    ready line and status reply say so). The scenario harness passes `-u` for the other
-    fixture scenarios for good; the launcher passes it until emg-resmgr registers its
-    windows, so no run of the real pipeline checks a receipt yet.
+  - The real pipeline. The launcher names emg-resmgr as the source right after its spawn
+    and starts the supervisor without `-u`: every run it starts (`launch-*`, `make run`,
+    the measure series) requires receipts, and its ready line says so. emg-resmgr (`-R`)
+    registers a hop that completes a window for the open that reads it, before it hands that
+    hop out, and puts the id into the hop's header (`emg::HopHeader::receiptId`, 0 for every
+    other hop); the classifier cites the id of its window's newest hop as it is. Which hop
+    completes a window is decided per open in `emg-resmgr/replay.cpp`
+    (`emg::completesWindow`: four consecutive hops handed to that open, no overrun skip
+    between them, none of the last three a segment start) and checked on the host by
+    `make emg-replay`, against the rule written out on the list of hops handed out (warmup,
+    sliding, join, wrap, rewind, overrun, two opens). The window is stamped with the hop's
+    `completedNs`, set when the replay produced its last sample, not when it is registered.
+    The reader's pid is the one the kernel gives for the read. The registration is sent by a
+    worker thread of emg-resmgr, never by the thread that runs the replay's timer and
+    answers reads; at most 8 reads wait for one (a resource bound, `kPendingMax` in
+    `emg-resmgr/main.cpp`); with the list full, or on any answer but stored, the hop goes
+    out with id 0. No time limit on a registration exists: none is decided.
+  - Checked on the target in every `launch-*` scenario: `tests/check_senders.py` reads
+    emg-resmgr's own record of its registrations (role `source`, written by the worker) and
+    the classifiers' records, matches every command that was not admitted to a `rejected`
+    line of the step log, and compares the supervisor's three closing counts with the
+    records. Not checked there one by one: which registration belongs to which command
+    (the `W` line of the classifier's record carries no receipt id).
+  - Not shown yet (the next task's scenarios): that the first command of a classifier that
+    was frozen or starved with a window in hand is refused as expired; that a failed
+    registration leaves the replay serviceable; the behaviour with a supervisor that does
+    not answer a registration.
+  - The other target runs start the supervisor with `-u` (receipts not required; its ready
+    line and status reply say so): the scenario harness passes `-u` for the fixture
+    scenarios for good, and in the `clf-*` scenarios emg-resmgr runs without `-R`, so the
+    classifier cites id 0 there and admission is not exercised.
   - `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are stand-ins, not measured.
   - A receipt shows that a fresh window was available to the producer. It does not show
-    that the classifier computed its command from that window.
+    that the classifier computed its command from that window: the classifier is handed the
+    id with the hop and may cite it for any command.
 - Sequence numbers run out, as the header of `lean/Steadyhand/Bounds.lean` states: after a
   command with number 2^32 - 1 no later command of that session is valid, the supervisor
   falls back at the deadline, and only a session replacement restarts the numbers. No

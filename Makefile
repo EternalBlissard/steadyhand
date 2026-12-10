@@ -173,7 +173,7 @@ build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h hand-s
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ hand-sim/main.cpp hand-sim/plant.cpp hand-sim/telemetry.cpp -lsocket
 
-build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h
+build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h common/messages.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp
 

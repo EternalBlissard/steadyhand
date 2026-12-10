@@ -212,8 +212,7 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
     std::vector<std::string> args = {program(role)};
     switch (role) {
         case Role::Supervisor:
-            // -u: receipts not required, until emg-resmgr registers its windows (T5gc).
-            args.push_back("-u");
+            // No -u: source receipts are required, the supervisor's default.
             if (auditRun(c)) args.insert(args.end(), {"-o", c.prefix});
             break;
         case Role::HandSim:
@@ -226,6 +225,10 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
         case Role::Resmgr:
             args.insert(args.end(), {"-f", c.emgFile});
             if (!c.joins.empty()) args.insert(args.end(), {"-j", c.joins});
+            // -R: register each window with the supervisor (the launcher names this child as
+            // the source). Audit run: its record of the registrations.
+            args.push_back("-R");
+            if (auditRun(c)) args.insert(args.end(), {"-r", c.prefix + ".source.1.sent"});
             break;
         case Role::Classifier:
             if (auditRun(c)) {
@@ -290,7 +293,10 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
                 lc.phase = Phase::AwaitRunning;
                 lc.stepDeadlineMs = ev.nowMs + cfg.startTimeoutMs;
             } else if (lc.phase == Phase::AwaitRunning) {
+                // Named as the source before /dev/emg is awaited: no read can complete a
+                // window before the path exists.
                 out.push_back(spawn(Role::Resmgr));
+                out.push_back(authorize(Role::Resmgr));
                 out.push_back(wait(Await::EmgPath));
                 lc.phase = Phase::AwaitEmg;
                 lc.stepDeadlineMs = ev.nowMs + cfg.startTimeoutMs;

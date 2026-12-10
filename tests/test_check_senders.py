@@ -498,7 +498,7 @@ def test_registration_answer_without_its_send(tmp_path):
 
 
 def test_old_record_without_the_admission_field_reads_as_before(tmp_path):
-    # Five fields (the classifier's record, and a producer without -R) next to a zero count line.
+    # Five fields (a record written before the admission field, and a producer without -R) next to a zero count line.
     agreeing(tmp_path)
     receipts_transcript(tmp_path, registered=0, not_stored=0, not_admitted=0,
                         exit_line="exit: 8 inputs logged, 0 timer overruns, max force age 90 us, 0 refused messages")
@@ -512,3 +512,100 @@ def test_old_record_without_the_admission_field_reads_as_before(tmp_path):
     code, out = run(tmp_path)
     assert code == 1
     assert "supervisor says 1 registered, the reports have 0" in out
+
+
+# ---- the real pipeline: the source (emg-resmgr) registers, the classifier cites ----
+
+def launcher_run(directory, source=None, producer=None):
+    """Windows ending at hops 4 to 8. Hop 4 is registered before the run (not stored, no
+    command in the run); 5 and 6 are admitted; 7 is cited too late (expired); 8 admitted."""
+    log = Log().start(1).command(1).command(2)._add(rejected_line()).force(2).command(4).tick()
+    log.write(directory)
+    report(directory, "force", 1, answered(1, "run", 1, 0) + answered(2, "run", 1, 0))
+    report(directory, "source", 1, source if source is not None else
+           registration(1, 4, 1) + registration(2, 5, 0, 1) + registration(3, 6, 0, 2) +
+           registration(4, 7, 0, 3) + registration(5, 8, 0, 4))
+    report(directory, "producer", 1, producer if producer is not None else
+           cited(1, 1, ACCEPTED, 1) + cited(2, 1, ACCEPTED, 1) + cited(3, 1, REJECTED, 5) + cited(4, 1, ACCEPTED, 1))
+    return log
+
+
+LAUNCHER_EXIT = "exit: 7 inputs logged, 0 timer overruns, max force age 90 us, 0 refused messages"
+
+
+def test_source_record_and_classifier_record_agree(tmp_path):
+    launcher_run(tmp_path)
+    receipts_transcript(tmp_path, registered=4, not_stored=1, not_admitted=1, exit_line=LAUNCHER_EXIT)
+    code, out = run(tmp_path)
+    assert code == 0, out
+    assert "producer x1 sent 4, in-run 4" in out
+    assert "registrations 5 (stored 4, not stored 1, refused 0), commands not admitted 1" in out
+    assert "log run 1: 3 commands, 2 force, 1 rejected" in out
+    assert "supervisor receipts: 4 registered, 1 not stored, 1 not admitted" in out
+
+
+def test_source_registered_count_differs(tmp_path):
+    launcher_run(tmp_path)
+    receipts_transcript(tmp_path, registered=5, not_stored=1, not_admitted=1, exit_line=LAUNCHER_EXIT)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "supervisor says 5 registered, the reports have 4" in out
+
+
+def test_source_record_holds_no_commands(tmp_path):
+    launcher_run(tmp_path, source=registration(1, 4, 0, 1) + answered(1, "run", 1, 1))
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "source.1 line 3: cannot read 'S 1'" in out
+    assert "source.1 line 4: cannot read 'A 1 run 1 1'" in out
+
+
+def test_force_record_holds_no_registrations(tmp_path):
+    launcher_run(tmp_path)
+    report(tmp_path, "force", 1, registration(1, 4, 0, 1) + answered(1, "run", 1, 0) + answered(2, "run", 1, 0))
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "force.1 line 1: cannot read 'G 1 4'" in out
+
+
+def test_source_refused_registration_counts_as_a_refused_message(tmp_path):
+    launcher_run(tmp_path, source=registration(1, 4, "refused") + registration(2, 5, 0, 1) + registration(3, 6, 0, 2) +
+                 registration(4, 7, 0, 3) + registration(5, 8, 0, 4))
+    receipts_transcript(tmp_path, registered=4, not_stored=0, not_admitted=1,
+                        exit_line=LAUNCHER_EXIT.replace("0 refused", "1 refused"))
+    code, out = run(tmp_path)
+    assert code == 0, out
+    assert "registrations 5 (stored 4, not stored 0, refused 1)" in out
+    receipts_transcript(tmp_path, registered=4, not_stored=0, not_admitted=1, exit_line=LAUNCHER_EXIT)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "supervisor says 0 refused messages, the reports have 1" in out
+
+
+def test_source_failed_registration_is_like_one_without_an_answer(tmp_path):
+    # The send failed: the supervisor may or may not have counted it, in either count.
+    launcher_run(tmp_path, source=registration(1, 4, 1) + registration(2, 5, 0, 1) + registration(3, 6, 0, 2) +
+                 registration(4, 7, 0, 3) + registration(5, 8, 0, 4) + registration(6, 9, "failed"))
+    for said, code_wanted in ((4, 0), (5, 0), (6, 1)):
+        receipts_transcript(tmp_path, registered=said, not_stored=1, not_admitted=1, exit_line=LAUNCHER_EXIT)
+        code, out = run(tmp_path)
+        assert code == code_wanted, out
+        assert code == 1 or "registrations 6 (stored 4, not stored 1, refused 0, failed 1)" in out
+    assert "supervisor says 6 registered, the reports have 4" in out
+
+
+def test_failed_is_not_a_result_in_a_producer_record(tmp_path):
+    with_receipts(tmp_path, registration(1, 1, "failed") + cited(1, 1, ACCEPTED, 1))
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "producer.1 line 2: cannot read 'H 1 failed 0'" in out
+
+
+def test_source_unanswered_registration_at_the_kill(tmp_path):
+    launcher_run(tmp_path)
+    with (tmp_path / "s.source.1.sent").open("a") as fh:
+        fh.write("G 6 9\n")
+    for said, code_wanted in ((4, 0), (5, 0), (6, 1)):
+        receipts_transcript(tmp_path, registered=said, not_stored=1, not_admitted=1, exit_line=LAUNCHER_EXIT)
+        code, out = run(tmp_path)
+        assert code == code_wanted, out

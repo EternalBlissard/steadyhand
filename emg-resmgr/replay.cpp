@@ -168,9 +168,13 @@ const HopMeta* nextHop(Replay& r, Cursor& c) {
         c.overruns += static_cast<std::uint32_t>(skipped);
         r.overrunsTotal += skipped;
         c.next = oldest;
+        c.contiguous = 0;   // nothing handed out before the skip belongs to a window after it
     }
     if (c.next > r.hopsDone) return nullptr;
-    return &r.ring[c.next++ % r.ring.size()];
+    const HopMeta* m = &r.ring[c.next++ % r.ring.size()];
+    if ((m->flags & kSegmentStart) != 0) c.contiguous = 1;
+    else if (c.contiguous < kHopsPerWindow) ++c.contiguous;
+    return m;
 }
 
 void rewind(Replay& r) {
@@ -217,7 +221,7 @@ bool applyFault(const Replay& r, const HopMeta& m, const std::int16_t* fileSampl
     return true;
 }
 
-HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c) {
+HopHeader makeHeader(const Replay& r, const HopMeta& m, std::uint32_t overruns, std::uint64_t receiptId) {
     HopHeader h{};
     h.magic = kHopMagic;
     h.flags = m.flags;
@@ -227,7 +231,8 @@ HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c) {
     h.completedNs = m.completedNs;
     h.nSamples = m.nSamples;
     h.nChannels = r.file.nChannels;
-    h.overruns = c.overruns;
+    h.overruns = overruns;
+    h.receiptId = receiptId;
     return h;
 }
 

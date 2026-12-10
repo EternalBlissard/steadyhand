@@ -201,6 +201,27 @@ std::vector<std::int16_t> constant(std::size_t frames, const std::vector<std::in
     return v;
 }
 
+// The receipt id travels in the hop header: the window's id is the one in its newest hop.
+void receiptIds() {
+    Assembler a(kChannels, emg::maxHopSamples(kRate));
+    const auto feed = [&](std::uint64_t hop, std::uint64_t id, std::uint32_t flags = 0) {
+        emg::HopHeader h = header(hop, flags);
+        h.receiptId = id;
+        const std::vector<std::int16_t> data(static_cast<std::size_t>(h.nSamples) * kChannels, 1);
+        return a.push(h, data.data());
+    };
+    bool ok = feed(1, 0) == Push::None && feed(2, 0) == Push::None && feed(3, 0) == Push::None;
+    ok = ok && feed(4, 71) == Push::Window && a.last().hop == 4 && a.last().receiptId == 71 && a.first().receiptId == 0;
+    ok = ok && feed(5, 72) == Push::Window && a.last().receiptId == 72;
+    ok = ok && feed(6, 0) == Push::Window && a.last().receiptId == 0;
+    expect(ok, "receipt id: a window's id is the one its newest hop carries, 0 when that hop carries none");
+    // After a segment start the three hops that complete no window carry no id from the source;
+    // an id on an older hop of the window is never the window's.
+    ok = feed(7, 0, emg::kSegmentStart) == Push::Segment && feed(8, 0) == Push::None && feed(9, 0) == Push::None &&
+         feed(10, 73) == Push::Window && a.last().receiptId == 73 && a.first().hop == 7;
+    expect(ok, "receipt id: the first window after a segment start cites the id of its own newest hop");
+}
+
 void flat() {
     using classifier::isFlat;
     const std::vector<std::int16_t> zeros(kChannels, 0);
@@ -304,6 +325,7 @@ void hold() {
 
 int main() {
     windows();
+    receiptIds();
     flat();
     q15();
     hold();

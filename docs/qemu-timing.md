@@ -219,6 +219,12 @@ The command figures were measured with emg-resmgr as `docs/scheduling.md` descri
 serves the classifier's reads at the classifier's priority 10, and its timer pulse arrives at
 30. Whether that matters under load is open (T5ic).
 
+Since emg-resmgr registers each window with the supervisor (source receipts, `-R` from the
+launcher), the delivery of a hop that completes a window includes one message round trip to
+the supervisor before the classifier's read is answered; every series in this document was
+measured before that and none was rerun with it, so 3a to 3c and the command delays are
+figures of the pipeline without the registration.
+
 **4a Command-to-application delay, every command. QEMU guest times on a laptop, microseconds**
 
 | run | count | smallest | median | 99th | 99.9th | largest |

@@ -164,7 +164,8 @@ void startOrder() {
     expect(react(lc, c, at(EventKind::Tick, 10)).empty(), "nothing more while the name is awaited");
     expect(react(lc, c, at(EventKind::StepDone, 30)) == "spawn hand-sim; authorize hand-sim; wait running",
            "hand-sim is authorized right after its spawn, then the run is awaited");
-    expect(react(lc, c, at(EventKind::StepDone, 60)) == "spawn emg-resmgr; wait emg", "then emg-resmgr and /dev/emg");
+    expect(react(lc, c, at(EventKind::StepDone, 60)) == "spawn emg-resmgr; authorize emg-resmgr; wait emg",
+           "then emg-resmgr, named as the source right after its spawn and before /dev/emg is awaited");
     expect(react(lc, c, at(EventKind::StepDone, 100)) == "spawn classifier 1; authorize classifier",
            "classifier 1 is authorized right after its spawn");
     expect(lc.phase == Phase::Up && lc.classifiers == 1, "the start is complete");
@@ -576,10 +577,11 @@ void stopRequests() {
 
 void argumentLists() {
     const Config a = audit();
-    expect(join(childArgs(a, Role::Supervisor, 0)) == "supervisor -u -o logs/run", "audit: supervisor gets -u and -o");
+    expect(join(childArgs(a, Role::Supervisor, 0)) == "supervisor -o logs/run", "audit: supervisor gets -o and no -u: receipts are required");
     expect(join(childArgs(a, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent -m logs/run.force.1.meas",
            "audit: hand-sim send record and measurement record");
-    expect(join(childArgs(a, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins", "audit: emg-resmgr file and joins");
+    expect(join(childArgs(a, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins -R -r logs/run.source.1.sent",
+           "audit: emg-resmgr file, joins, -R and its registration record");
     expect(join(childArgs(a, Role::Classifier, 1)) == "classifier -r logs/run.producer.1.sent -w logs/run.producer.1.windows",
            "audit: classifier 1 records");
     expect(join(childArgs(a, Role::Classifier, 12)) == "classifier -r logs/run.producer.12.sent -w logs/run.producer.12.windows",
@@ -588,20 +590,20 @@ void argumentLists() {
     Config d = audit();
     d.prefix.clear();
     expect(!auditRun(d) && auditRun(a), "no prefix is a demo run");
-    expect(join(childArgs(d, Role::Supervisor, 0)) == "supervisor -u", "demo: supervisor gets -u and no -o");
+    expect(join(childArgs(d, Role::Supervisor, 0)) == "supervisor", "demo: supervisor gets no option: receipts are required");
     expect(join(childArgs(d, Role::HandSim, 0)) == "hand-sim", "demo: hand-sim gets no record");
     expect(join(childArgs(d, Role::Classifier, 3)) == "classifier", "demo: classifier gets no record");
-    expect(join(childArgs(d, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins", "demo: emg-resmgr unchanged");
+    expect(join(childArgs(d, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins -R", "demo: emg-resmgr registers, no record");
     d.joins.clear();
-    expect(join(childArgs(d, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg", "no joins file: no -j");
+    expect(join(childArgs(d, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -R", "no joins file: no -j");
 
     // -t goes to hand-sim only, unchanged, after the record options; demo runs too.
     Config t = audit();
     t.telemetry = "10.0.2.2:9200";
     expect(join(childArgs(t, Role::HandSim, 0)) == "hand-sim -r logs/run.force.1.sent -m logs/run.force.1.meas -t 10.0.2.2:9200",
            "audit with -t: hand-sim gets it after its records");
-    expect(join(childArgs(t, Role::Supervisor, 0)) == "supervisor -u -o logs/run" &&
-               join(childArgs(t, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins" &&
+    expect(join(childArgs(t, Role::Supervisor, 0)) == "supervisor -o logs/run" &&
+               join(childArgs(t, Role::Resmgr, 0)) == "emg-resmgr -f replay.emg -j replay.joins -R -r logs/run.source.1.sent" &&
                join(childArgs(t, Role::Classifier, 1)) == join(childArgs(a, Role::Classifier, 1)),
            "-t changes no other child's arguments");
     t.prefix.clear();

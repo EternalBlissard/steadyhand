@@ -32,8 +32,10 @@
 // starve-emg-trace is arm b with a kernel-trace capture (`make starve-trace`), by name only too.
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
-// receipts is the one scenario whose supervisor requires source receipts (every other one
-// starts it with -u): the scripted producer registers windows and cites them (producer -R),
+// receipts is the one scenario of this program's own supervisors that requires source
+// receipts (every other one it starts itself gets -u; the supervisors the launcher starts in
+// the launch-* scenarios require them, with emg-resmgr as the source): the scripted producer
+// registers windows and cites them (producer -R),
 // named by this program as producer and as source at once. It shows the answers of the
 // registration rule and of the admission rule to such a sender. It does not show that a
 // source and a producer are independent processes, and a receipt never shows more than that

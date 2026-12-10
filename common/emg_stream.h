@@ -65,8 +65,13 @@ struct HopHeader {
     std::uint16_t reserved;      // 0
     std::uint32_t overruns;      // hops dropped for this open so far
     std::uint32_t pad;           // 0
+    std::uint64_t receiptId;     // the supervisor's id for the window this hop completes for this
+                                 // reader (hops hop-3 .. hop), registered by emg-resmgr before the
+                                 // hop went out; 0: this hop completes no registered window for
+                                 // this reader. It shows that the window was available at
+                                 // completedNs, never that a reader used it.
 };
-static_assert(sizeof(HopHeader) == 56, "HopHeader layout");
+static_assert(sizeof(HopHeader) == 64, "HopHeader layout");
 
 constexpr std::size_t maxRecordBytes(std::uint32_t rateHz, std::uint32_t nChannels) {
     return sizeof(HopHeader) + static_cast<std::size_t>(maxHopSamples(rateHz)) * nChannels * sizeof(std::int16_t);

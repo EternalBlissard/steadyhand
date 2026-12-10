@@ -24,8 +24,11 @@
 // confidence is the score of the model's class for this window as Q15, truncated, also when
 // the gesture sent is a held one; predictions below the supervisor's floor are sent all the
 // same. seq starts at 1 and rises by 1 per send.
-// receiptId is 0. A refused send (EPERM) or a reply without a run is counted and the loop goes
-// on; any other MsgSend error ends the process.
+// receiptId is the one the window's newest hop carries (HopHeader.receiptId, put there by
+// emg-resmgr, 0 when the source registered nothing for it); the classifier cites it as it is
+// and never asks for one. Citing it does not show that this window was used. A refused send
+// (EPERM) or a reply without a run is counted and the loop goes on; any other MsgSend error
+// ends the process.
 //
 // A stream with another channel count than the model's, or another rate than 2048 Hz: message
 // on stderr, exit 1, nothing sent.
@@ -33,7 +36,9 @@
 // Records, each line flushed as it is written (the process is ended with SIGKILL):
 //   -r  the producer's format (fixtures/producer.cpp), for tests/check_senders.py:
 //         S <seq>                             before the send
-//         A <seq> <outcome> <runId> [<reply>] after the reply; outcome refused, norun or run
+//         A <seq> <outcome> <runId> [<reply> <admission>]
+//                                             after the reply; outcome refused, norun or run;
+//                                             run adds the step reply and the msg::Admission number
 //   -w  for tests/check_classifier.py:
 //         O openHead openNs       every open: head sample then, CLOCK_MONOTONIC after open()
 //         G hop reason            a window was dropped at this hop; reason overrun or segment
@@ -226,7 +231,7 @@ int main(int argc, char** argv) {
                 const std::uint32_t best = classifier::bestClass(scores);
                 m.gesture = hold.gesture(best);
                 m.confidence = classifier::toQ15(scores[best]);
-                m.receiptId = 0;
+                m.receiptId = last.receiptId;
                 msg::CommandReply r{};
                 const ull ageUs = (nowNs() - last.completedNs) / 1000;
                 if (windows != nullptr) {
@@ -249,7 +254,7 @@ int main(int argc, char** argv) {
                         fflush(sent);
                     }
                 } else if (sent != nullptr) {
-                    if (r.run == msg::Run::Running) fprintf(sent, "A %u run %u %u\n", m.seq, r.runId, r.reply);
+                    if (r.run == msg::Run::Running) fprintf(sent, "A %u run %u %u %u\n", m.seq, r.runId, r.reply, static_cast<unsigned>(r.admission));
                     else fprintf(sent, "A %u norun %u\n", m.seq, r.runId);
                     fflush(sent);
                 }

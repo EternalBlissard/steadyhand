@@ -18,8 +18,14 @@ A producer that registers windows (`producer -R`, source receipts) also writes
     G <n> <lastHop>                          before its n-th registration
     H <n> <result> <receiptId>               after: refused, or the msg::Registered number
 
-A `run` answer with admission 0 (not checked) or 1 (admitted), or without the field (the
-classifier's record), is a command line of the log (trace kind 1). One with admission 2
+The real pipeline's source, emg-resmgr (`-R -r`), writes a record of role `source` with G
+and H lines only, by its worker thread; there result may also be `failed` (the send failed
+with another error than EPERM: whether the supervisor counted it is not known, so it is
+treated like a send without an answer). The classifier's `run` answers carry the admission
+field as the producer fixture's do.
+
+A `run` answer with admission 0 (not checked) or 1 (admitted), or without the field (an
+older record), is a command line of the log (trace kind 1). One with admission 2
 to 7 is a command that was not admitted: the supervisor hands step() the input `rejected`
 (trace kind 2), whose log line carries no sequence number, and answers reply 3.
 
@@ -47,7 +53,9 @@ fails the scenario. If the section has the line `receipts at exit:`, its three c
 compared with the records: registered with the `H` lines of result 0, registrations not
 stored with the `H` lines of result 1 to 6, commands not admitted with the answers of
 admission 2 to 7. A fixture's one unanswered final send may be a registration; then the
-count it would have added to may be one higher, as for a refused message.
+count it would have added to may be one higher, as for a refused message. The records of
+all roles are added up: in a launcher run the registrations are in the source's record,
+the commands not admitted in the classifiers'.
 
 Exit 1 and one line per mismatch, else one line `senders agree` with the counts.
 
@@ -74,6 +82,8 @@ FIELDS = 28
 REPLY_FIELD = 26
 OUTCOMES = ("refused", "norun", "waiting", "failed", "run")
 KIND_OF_ROLE = {"producer": COMMAND, "force": FORCE}
+ROLES = ("producer", "force", "source")
+REGISTERS = ("producer", "source")   # roles whose record may hold G and H lines
 KIND_NAMES = {COMMAND: "command", FORCE: "force sample"}
 MAX_SHOWN = 12
 
@@ -87,6 +97,7 @@ class Report:
         self.registrations = 0      # G lines
         self.registered = []        # H lines: "refused" or the msg::Registered number
         self.pending_reg = None     # n of a final registration without an answer
+        self.reg_failed = 0         # H lines with result `failed`
 
     def count(self, *outcomes):
         return sum(1 for a in self.answers if a[1] in outcomes)
@@ -110,7 +121,7 @@ class Report:
 def read_report(path, scenario, errors):
     role, _, index = path.name[len(scenario) + 1:-len(".sent")].rpartition(".")
     rep = Report(f"{role}.{index}", role, int(index) if index.isdigit() else 0)
-    if role not in KIND_OF_ROLE or not index.isdigit():
+    if role not in ROLES or not index.isdigit():
         errors.append(f"{path.name}: not a <role>.<n> report name")
         return rep
     # The fixture is killed, not stopped: a last line without its newline was cut short.
@@ -124,15 +135,17 @@ def read_report(path, scenario, errors):
                                   f"({'seq ' + str(rep.pending) if rep.pending is not None else 'registration ' + str(rep.pending_reg)})")
                     rep.pending = rep.pending_reg = None
                 if f[0] == "S":
+                    if role not in KIND_OF_ROLE:
+                        raise ValueError
                     rep.pending = int(f[1])
                     rep.sent += 1
                 else:
-                    if role != "producer":
+                    if role not in REGISTERS:
                         raise ValueError
                     rep.pending_reg = int(f[1])
                     int(f[2])
                     rep.registrations += 1
-            elif f[0] == "A" and len(f) in (4, 5) and f[2] in OUTCOMES:
+            elif f[0] == "A" and len(f) in (4, 5) and f[2] in OUTCOMES and role in KIND_OF_ROLE:
                 seq = int(f[1])
                 if rep.pending != seq:
                     errors.append(f"{rep.name} line {n}: answer for seq {seq} without its send")
@@ -149,12 +162,15 @@ def read_report(path, scenario, errors):
                     errors.append(f"{rep.name} line {n}: seq {seq} not admitted (admission {admission}) "
                                   f"but answered reply {reply}, not {REPLY_REJECTED}")
                 rep.answers.append((seq, "run", int(f[3]), reply, admission))
-            elif f[0] == "H" and len(f) == 4 and role == "producer":
+            elif f[0] == "H" and len(f) == 4 and role in REGISTERS:
                 reg = int(f[1])
                 if rep.pending_reg != reg:
                     errors.append(f"{rep.name} line {n}: answer for registration {reg} without its send")
                 rep.pending_reg = None
                 int(f[3])
+                if f[2] == "failed" and role == "source":
+                    rep.reg_failed += 1
+                    continue
                 result = "refused" if f[2] == "refused" else int(f[2])
                 if result != "refused" and result not in range(0, 7):
                     raise ValueError
@@ -328,11 +344,13 @@ def main() -> int:
     not_stored = sum(r.not_stored() for r in reports)
     reg_refused = sum(r.reg_refused() for r in reports)
     not_admitted = sum(r.not_admitted() for r in reports)
-    unanswered_regs = sum(r.pending_reg is not None for r in reports)
+    reg_failed = sum(r.reg_failed for r in reports)
+    unanswered_regs = sum(r.pending_reg is not None for r in reports) + reg_failed
     unanswered += unanswered_regs
     if registrations or not_admitted:
         parts.append(f"registrations {registrations} (stored {stored}, not stored {not_stored}, "
-                     f"refused {reg_refused}), commands not admitted {not_admitted}")
+                     f"refused {reg_refused}{f', failed {reg_failed}' if reg_failed else ''}), "
+                     f"commands not admitted {not_admitted}")
     for run in range(1, runs + 1):
         rejected = sum(1 for e in log[COMMAND] if e[0] == run and e[1] is None)
         parts.append(f"log run {run}: {sum(1 for e in log[COMMAND] if e[0] == run and e[1] is not None)} commands, "

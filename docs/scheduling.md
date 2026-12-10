@@ -81,7 +81,8 @@ As read on 2026-12-10 in the QEMU guest (2 virtual CPUs):
 | launcher | 1 (loop) | FIFO | 8 | CPU 0, 1 | CPU 0, 1 |
 | launcher | 2 (writer) | FIFO | 8 | CPU 0, 1 | CPU 0, 1 |
 | supervisor | 1 | FIFO | 40 | CPU 0 | CPU 0 |
-| emg-resmgr | 1 | FIFO | 30 in 33 of 40 reads, 10 in 7 | CPU 1 | CPU 1 |
+| emg-resmgr | 1 (dispatch) | FIFO | 30 in 33 of 40 reads, 10 in 7 | CPU 1 | CPU 1 |
+| emg-resmgr | 2 (registration worker, since it is started with `-R`) | FIFO | 30 in 40 of 40 reads | CPU 1 | CPU 1 |
 | hand-sim | 1 | FIFO | 20 | CPU 0 | CPU 0 |
 | hand-sim | 2 (telemetry) | FIFO | 5 | CPU 0 | CPU 0 |
 | classifier 1 | 1 | FIFO | 10 | CPU 1 | CPU 1 |
@@ -99,7 +100,15 @@ A QNX thread that receives a message on an ordinary channel runs from then on at
 priority, and the kernel reports that number as the thread's priority until the thread receives
 the next message or pulse. Two rows of the table are affected:
 
-- **emg-resmgr** serves the classifier's reads at the classifier's 10 and the launcher's fault
+- **emg-resmgr** has two threads when it registers windows (`-R`, as the launcher starts
+  it): the dispatch thread (thread 1: timer, reads, devctls) and the worker that sends each
+  window's registration to the supervisor (thread 2). The worker is created by `main()` with
+  default attributes and so starts with the process's row, 30 on CPU 1; it serves no channel,
+  so its priority does not follow a client's. Its send reaches the supervisor at 30, below
+  the supervisor's own 40. When the worker has an answer it sends the dispatch thread a pulse
+  at its own priority (30), so the read that waited for the registration is answered at 30;
+  a read whose hop completes no window is answered as before. No new priority and no new row.
+  The dispatch thread serves the classifier's reads at the classifier's 10 and the launcher's fault
   request at the launcher's 8. Its timer pulse arrives at 30, so the replay's own step runs at
   30. That is why the read-back shows 30 in most reads and 10 in the rest. The table's 30 is
   the priority of the cadence, not of the work done for a client. What that does to the stream
@@ -178,7 +187,8 @@ after the load's start and ACTIVE 421 to 440 ms after its end.
 
 ### Does a starved classifier starve the EMG stream? (`make starve-emg`)
 
-emg-resmgr has one thread and an ordinary channel. Its 10 ms timer pulse arrives at 30; a read
+emg-resmgr has one thread here (the series starts it without `-R`, so there is no worker and
+nothing is registered) and an ordinary channel. Its 10 ms timer pulse arrives at 30; a read
 is received at the reader's priority (above). A reader below the load therefore has its read
 served below the load, on the load's CPU. The series measures what that does. It is outside
 `make check`: `make starve-emg` (`qnx/run-scenarios.sh starve-emg`) restarts the guest and

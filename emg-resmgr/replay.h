@@ -51,7 +51,21 @@ struct Cursor {
     std::uint64_t next = 0;      // the hop number the next read returns
     std::uint64_t openHead = 0;  // samples produced when the open was made
     std::uint32_t overruns = 0;  // hops this open lost
+    // Hops handed to this open, the newest included, that are consecutive hop numbers with no
+    // overrun skip between them and none but the oldest carrying kSegmentStart; counted up to
+    // kHopsPerWindow. 0 before the first hop.
+    std::uint32_t contiguous = 0;
 };
+
+// True when the hop nextHop() returned last for this cursor completes a window for this open:
+// it and the three hops handed out before it are consecutive, without an overrun skip, and
+// none of the last three carries kSegmentStart. The same rule as classifier::Assembler
+// (classifier/window.cpp) applies to what it reads, with one difference that a reader cannot
+// see: after an overrun skip the first hop handed out counts as the first of the next four
+// here, while the classifier drops it and opens again. Only such a hop may be registered with
+// the supervisor (a source receipt); nextHop() hands each hop to an open once, so there is at
+// most one registration per hop and open.
+inline bool completesWindow(const Cursor& c) { return c.contiguous >= kHopsPerWindow; }
 
 // ---- Sensor faults (DCMD_EMG_FAULT, common/emg_stream.h) ---------------------------------
 
@@ -115,6 +129,7 @@ Cursor openCursor(const Replay& r);
 
 // The hop the cursor is due, or nullptr if it is not complete yet. A cursor older than the
 // ring moves to the oldest hop held and its overrun count grows by the hops skipped.
+// Keeps c.contiguous (see completesWindow()).
 const HopMeta* nextHop(Replay& r, Cursor& c);
 
 // Source position 0 from the first hop boundary at or after the call whose global sample index
@@ -140,7 +155,9 @@ std::uint32_t faultOf(const Replay& r, std::uint64_t hop);
 // nothing in `r`: the same hop gives the same samples for every reader and every call.
 bool applyFault(const Replay& r, const HopMeta& m, const std::int16_t* fileSamples, std::int16_t* out);
 
-HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c);
+// `overruns`: the open's count when the hop was handed out. `receiptId`: 0, or the id the
+// supervisor gave for the window this hop completes for this open.
+HopHeader makeHeader(const Replay& r, const HopMeta& m, std::uint32_t overruns, std::uint64_t receiptId);
 Info makeInfo(const Replay& r, const Cursor& c);
 
 }  // namespace steadyhand::emg

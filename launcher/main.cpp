@@ -6,13 +6,16 @@
 //
 // It starts the supervisor (and so is the parent the supervisor takes its launcher requests
 // from), then hand-sim, emg-resmgr and the classifier, and authorizes hand-sim as the force
-// source and the classifier as the producer. When the classifier ends it starts the next one
+// source, emg-resmgr as the source (of the windows it registers: source receipts, which the
+// supervisor requires in every run this launcher starts) and the classifier as the producer.
+// emg-resmgr is named right after its spawn, before /dev/emg is awaited, so before any read
+// can complete a window. When the classifier ends it starts the next one
 // after -c ms (default 300) and makes it the producer session. hand-sim, emg-resmgr and the
 // supervisor are never started again, and no restart is sent without a request.
 //
 // With -o: audit run. The supervisor writes its step log under <prefix>, hand-sim and each
 // classifier their own records (<prefix>.force.1.sent, <prefix>.producer.<n>.sent and
-// .windows), hand-sim also its measurement record (<prefix>.force.1.meas, hand-sim's -m; the
+// .windows), emg-resmgr its record of window registrations (<prefix>.source.1.sent), hand-sim also its measurement record (<prefix>.force.1.meas, hand-sim's -m; the
 // supervisor writes <prefix>.meas on its own), and the launcher's lines also go to
 // <prefix>.launcher. Without -o: demo run, no
 // file is written by anyone and no model-agreement claim can be made for the run.
@@ -389,14 +392,14 @@ void doSpawnLoad(Launcher& l) {
 
 void doAuthorize(Launcher& l, Role role) {
     const Child& c = child(l, role);
-    const bool producer = role == Role::Classifier;
-    const char* as = producer ? "producer" : "force source";
+    const msg::Role sender = role == Role::Classifier ? msg::Role::Producer
+                             : role == Role::Resmgr ? msg::Role::Source : msg::Role::ForceSource;
+    const char* as = role == Role::Classifier ? "producer" : role == Role::Resmgr ? "source" : "force source";
     if (c.pid == -1) {
         say(l, "authorize %s: %s is not running, nothing sent", as, label(role, c).c_str());
         return;
     }
-    const msg::Authorize m{msg::kAuthorize, producer ? msg::Role::Producer : msg::Role::ForceSource,
-                           static_cast<std::int32_t>(c.pid)};
+    const msg::Authorize m{msg::kAuthorize, sender, static_cast<std::int32_t>(c.pid)};
     if (request(l, &m, sizeof m)) say(l, "authorize %s: %s pid %d: ok", as, label(role, c).c_str(), static_cast<int>(c.pid));
     else say(l, "authorize %s: %s pid %d: FAILED: %s", as, label(role, c).c_str(), static_cast<int>(c.pid), strerror(errno));
 }

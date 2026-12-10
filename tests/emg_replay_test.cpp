@@ -71,7 +71,8 @@ void schedule() {
     expect(noDrift, "schedule: no drift, and b(k + 5) = b(k) + 512 for every k");
     expect(emg::maxHopSamples(kRate) == 103 && emg::maxHopSamples(1000) == 50 && emg::alignSamples(1000) == 50,
            "schedule: longest hop 103 at 2048 Hz; 50 at 1000 Hz, where every hop is aligned");
-    expect(emg::maxRecordBytes(kRate, 8) == 56 + 103 * 8 * 2, "record: largest record at 8 channels");
+    expect(sizeof(emg::HopHeader) == 64 && emg::maxRecordBytes(kRate, 8) == 64 + 103 * 8 * 2,
+           "record: header of 64 bytes, largest record at 8 channels");
 }
 
 void hops() {
@@ -99,11 +100,14 @@ void hops() {
 
     const emg::HopMeta m = r.ring[5 % r.ring.size()];
     c.overruns = 3;
-    const emg::HopHeader h = emg::makeHeader(r, m, c);
+    const emg::HopHeader h = emg::makeHeader(r, m, c.overruns, 0);
     expect(h.magic == emg::kHopMagic && h.hop == 5 && h.firstSample == 409 && h.sourceIndex == 409 &&
                h.nSamples == 103 && h.nChannels == 8 && h.overruns == 3 && h.completedNs == 4000 && h.reserved == 0 &&
-               h.pad == 0,
-           "header: carries the hop and the cursor's overrun count");
+               h.pad == 0 && h.receiptId == 0,
+           "header: carries the hop and the cursor's overrun count; no receipt id unless one is given");
+    const emg::HopHeader cited = emg::makeHeader(r, m, 0, 0x123456789abcull);
+    expect(cited.receiptId == 0x123456789abcull && cited.overruns == 0 && cited.hop == 5 && cited.completedNs == 4000,
+           "header: carries the receipt id it is given, nothing else changes");
     const emg::Info i = emg::makeInfo(r, c);
     expect(i.headSample == 512 && i.rate == kRate && i.nChannels == 8 && i.scaleMv == 5e-4 && i.loops == 0,
            "info: head, rate, channels, scale");
@@ -177,6 +181,154 @@ void overrun() {
     emg::advance(one, boundary(3, kRate), 1);
     m = emg::nextHop(one, c);
     expect(m != nullptr && m->hop == 3 && c.overruns == 2, "ring of 1: only the newest hop is held");
+}
+
+// ---- Which hops complete a window for an open (completesWindow) ----------------------------
+
+// What one open was handed, in order, and what the cursor said about each hop.
+struct Handed {
+    std::uint64_t hop;
+    std::uint32_t flags;
+    std::uint32_t overruns;  // the cursor's count when the hop went out
+    bool completes;
+};
+
+void hand(emg::Replay& r, emg::Cursor& c, std::vector<Handed>& out) {
+    while (const emg::HopMeta* m = emg::nextHop(r, c)) out.push_back({m->hop, m->flags, c.overruns, emg::completesWindow(c)});
+}
+
+// The rule written out on the list itself: the hop and the three handed out before it are
+// consecutive numbers, no overrun was counted between them, none of the last three starts a
+// segment.
+bool completesByList(const std::vector<Handed>& h, std::size_t i) {
+    if (i < 3) return false;
+    for (std::size_t j = i - 2; j <= i; ++j) {
+        if (h[j].hop != h[j - 1].hop + 1 || h[j].overruns != h[j - 1].overruns) return false;
+        if ((h[j].flags & emg::kSegmentStart) != 0) return false;
+    }
+    return true;
+}
+
+std::string completing(const std::vector<Handed>& h) {
+    std::string s;
+    for (const Handed& x : h)
+        if (x.completes) s += (s.empty() ? "" : " ") + n(x.hop);
+    return s;
+}
+
+bool agrees(const std::vector<Handed>& h) {
+    for (std::size_t i = 0; i < h.size(); ++i)
+        if (h[i].completes != completesByList(h, i)) return false;
+    return true;
+}
+
+void windowHops() {
+    {   // warmup, then one window per hop
+        emg::Replay r = replay(7680);
+        emg::Cursor c = emg::openCursor(r);
+        expect(!emg::completesWindow(c), "window: a new open completes nothing");
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 9; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        expect(completing(got) == "4 5 6 7 8 9" && agrees(got),
+               "window: the first three hops of an open complete none, then every hop does (" + completing(got) + ")");
+        expect(emg::nextHop(r, c) == nullptr && emg::completesWindow(c) && c.contiguous == emg::kHopsPerWindow,
+               "window: a read that finds no hop changes nothing, the count stops at four");
+    }
+    {   // an open mid-stream warms up on its own hops; a second open has its own count
+        emg::Replay r = replay(7680);
+        emg::Cursor first = emg::openCursor(r);
+        std::vector<Handed> a, b;
+        for (std::uint64_t k = 1; k <= 6; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, first, a);
+        }
+        emg::Cursor second = emg::openCursor(r);   // on the boundary after hop 6: due hop 7
+        for (std::uint64_t k = 7; k <= 12; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, first, a);
+            hand(r, second, b);
+        }
+        expect(completing(a) == "4 5 6 7 8 9 10 11 12" && completing(b) == "10 11 12" && agrees(a) && agrees(b),
+               "window: two opens count separately; one opened before hop 7 completes its first window at hop 10 (" +
+                   completing(b) + ")");
+    }
+    {   // join at 2560 = b(25): hop 26 starts a segment
+        emg::Replay r = replay(7680, {2560});
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 31; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        bool ok = agrees(got);
+        for (const Handed& x : got)
+            if (x.completes != (x.hop >= 4 && (x.hop <= 25 || x.hop >= 29))) ok = false;
+        expect(ok, "window: no window holds hops from both sides of a segment start: 26, 27 and 28 complete none, 29 does");
+    }
+    {   // wrap: 2560 samples are 25 hops, hop 26 starts the file again
+        emg::Replay r = replay(2560);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 30; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        expect(agrees(got) && completing(got).find("25 29 30") != std::string::npos && r.loops == 1,
+               "window: a wrap of the file is a segment start like a join");
+    }
+    {   // rewind asked inside hop 8: takes effect at b(10), hop 11 starts a segment
+        emg::Replay r = replay(7680);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 15; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+            if (k == 7) {
+                emg::advance(r, boundary(7, kRate) + 10, 7);
+                emg::rewind(r);
+            }
+        }
+        expect(agrees(got) && completing(got) == "4 5 6 7 8 9 10 14 15",
+               "window: after a rewind the first three hops complete none (" + completing(got) + ")");
+    }
+    {   // overrun: ring of 8, the reader stops after hop 6 and comes back 20 hops later
+        emg::Replay r = replay(7680, {}, 8);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 6; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        emg::advance(r, boundary(24, kRate), 24);   // held: 17..24; due: 7
+        hand(r, c, got);
+        expect(c.overruns == 10 && agrees(got) && completing(got) == "4 5 6 20 21 22 23 24",
+               "window: after an overrun skip the hops before it count for nothing: 17, 18 and 19 complete none (" +
+                   completing(got) + ")");
+        // A backlog without a skip is still four consecutive hops: each completes a window.
+        emg::Replay s = replay(7680, {}, 8);
+        emg::Cursor d = emg::openCursor(s);
+        std::vector<Handed> late;
+        emg::advance(s, boundary(8, kRate), 8);
+        hand(s, d, late);
+        expect(d.overruns == 0 && agrees(late) && completing(late) == "4 5 6 7 8",
+               "window: a backlog inside the ring loses nothing and completes a window per hop from the fourth");
+    }
+    {   // a segment start right after an overrun skip, and a skip that lands on a segment start
+        emg::Replay r = replay(7680, {2560}, 8);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 5; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        emg::advance(r, boundary(32, kRate), 32);   // held: 25..32, hop 26 starts a segment
+        hand(r, c, got);
+        expect(agrees(got) && completing(got) == "4 5 29 30 31 32",
+               "window: skip to hop 25, segment start at 26: the first window after both ends at hop 29 (" + completing(got) + ")");
+    }
 }
 
 void sources() {
@@ -687,6 +839,7 @@ int main(int argc, char** argv) {
     hops();
     opening();
     overrun();
+    windowHops();
     sources();
     refusals();
     faults();

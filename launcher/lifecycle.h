@@ -125,8 +125,9 @@ struct Event {
 
 enum class ActionKind : std::uint8_t {
     Spawn,           // role, number (classifier only)
-    Authorize,       // role: HandSim as force source, Classifier as producer; the pid is
-                     // the one the launcher's own Spawn of that role returned
+    Authorize,       // role: HandSim as force source, Resmgr as source (of the windows it
+                     // registers, source receipts), Classifier as producer; the pid is the
+                     // one the launcher's own Spawn of that role returned
     Wait,            // await: report StepDone when it holds
     SendRestart,
     Stop,            // role: end that child if it runs
@@ -160,7 +161,7 @@ enum class Phase : std::uint8_t {
     Idle,
     AwaitName,     // supervisor spawned
     AwaitRunning,  // hand-sim spawned and authorized
-    AwaitEmg,      // emg-resmgr spawned
+    AwaitEmg,      // emg-resmgr spawned and authorized
     Up,            // first classifier spawned and authorized
     Stopped,       // stop request or a fatal end: nothing more is started
 };
