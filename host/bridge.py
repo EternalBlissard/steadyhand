@@ -321,7 +321,7 @@ def check_object(text, keys):
     (None, why not)."""
     try:
         line = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):   # RecursionError: nesting about 1000 levels deep or more
         return None, "not JSON"
     if not isinstance(line, dict):
         return None, "not a JSON object"
@@ -636,7 +636,7 @@ def check_record(text):
     message, a mark's text, None for the end line."""
     try:
         record = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, "not JSON"
     if not isinstance(record, dict):
         return None, "not a JSON object"
@@ -680,7 +680,7 @@ def load_recording(path):
         lines.pop()
     try:
         first = json.loads(lines[0]) if lines else None
-    except ValueError:
+    except (ValueError, RecursionError):
         first = None
     if not (isinstance(first, dict) and first.get("rec") == 1 and first.get("kind") == "start"
             and not isinstance(first["rec"], bool)):
@@ -887,7 +887,10 @@ class Feed:
         """One complete line. True when it was accepted."""
         now = clock()
         with self.changed:
-            line, reason = check_line(text, self.last_seq)
+            if len(text) > LINE_LIMIT:
+                line, reason = None, f"{len(text)} chars in a complete line, limit {LINE_LIMIT}"
+            else:
+                line, reason = check_line(text, self.last_seq)
             if line is not None:
                 self.last_seq = line["seq"]
                 self.line = line

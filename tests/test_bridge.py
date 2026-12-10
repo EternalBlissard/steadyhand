@@ -104,6 +104,116 @@ def test_no_value_of_any_field_makes_a_line_check_raise():
             assert (parsed is None) == isinstance(reason, str)
 
 
+DEEP_LINES = {"list20000": "[" * 20000 + "]" * 20000,
+              "object20000": '{"a":' * 20000 + "1" + "}" * 20000,
+              "list100000": "[" * 100000 + "]" * 100000,
+              "object100000": '{"a":' * 100000 + "1" + "}" * 100000}
+
+
+@pytest.mark.parametrize("deep", DEEP_LINES.values(), ids=DEEP_LINES.keys())
+def test_a_line_nested_too_deep_is_not_json_in_every_line_kind(deep):
+    for check in (lambda text: bridge.check_line(text, None), bridge.check_status, bridge.check_events):
+        assert check(deep) == (None, "not JSON")
+
+
+@pytest.mark.parametrize("deep", DEEP_LINES.values(), ids=DEEP_LINES.keys())
+def test_a_deep_launcher_line_is_one_dropped_line_and_the_feed_goes_on(deep):
+    out = io.StringIO()
+    feed = bridge.Feed("RecordedEmg", report_to=out)
+    assert feed.take_launcher("@status " + json.dumps(STATUS_LINE)) is True
+    assert feed.take_launcher("@status " + deep) is False
+    assert feed.take_launcher("@events " + deep) is False
+    assert feed.bad == 2 and out.getvalue().count("\n") == 2 and out.getvalue().count("not JSON") == 2
+    assert f"(cut, {len(deep) + 8} chars)" in out.getvalue() and len(out.getvalue()) < 900
+    assert feed.take_launcher("@status " + json.dumps(STATUS_LINE)) is True and feed.bad == 2
+
+
+@pytest.mark.parametrize("deep", DEEP_LINES.values(), ids=DEEP_LINES.keys())
+def test_a_deep_telemetry_line_over_the_limit_is_dropped_unparsed(deep):
+    out = io.StringIO()
+    feed = bridge.Feed("RecordedEmg", report_to=out)
+    assert feed.take(deep) is False and feed.bad == 1
+    assert f"{len(deep)} chars in a complete line, limit 4096" in out.getvalue()
+    assert feed.take(line(1)) is True
+
+
+def test_a_deep_line_in_a_recording_is_skipped_not_raised(tmp_path):
+    deep = DEEP_LINES["list20000"]
+    assert bridge.check_record(deep) == (None, "not JSON")
+    path = tmp_path / "rec.jsonl"
+    path.write_text(deep + "\n")
+    assert bridge.load_recording(str(path))[3] is not None
+
+
+def serve_telemetry(feed):
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+
+    def run():
+        try:
+            bridge.telemetry_loop(server, feed)
+        except OSError:      # the test closed the listening socket
+            pass
+    threading.Thread(target=run, daemon=True).start()
+    return server, socket.create_connection(server.getsockname())
+
+
+def wait_for(condition):
+    end = time.monotonic() + 5
+    while not condition() and time.monotonic() < end:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_the_telemetry_reader_thread_lives_on_after_a_deep_line():
+    feed = bridge.Feed("RecordedEmg", report_to=io.StringIO())
+    server, client = serve_telemetry(feed)
+    with client, server:
+        client.sendall(line(1).encode() + b"\n" + ("[" * 3000 + "]" * 3000).encode() + b"\n")
+        client.sendall(("[" * 30000 + "]" * 30000).encode() + b"\n" + line(2).encode() + b"\n")
+        assert wait_for(lambda: feed.bad >= 2 and feed.version == 2)   # a long line split over recvs may count more
+        assert feed.frame()["sim"]["seq"] == 2
+
+
+def test_the_launcher_reader_thread_lives_on_after_a_deep_line():
+    feed = bridge.Feed("RecordedEmg", report_to=io.StringIO())
+    deep = DEEP_LINES["list20000"]
+    stream = io.BytesIO(("@status " + deep + "\n@events " + deep + "\n@status "
+                         + json.dumps(STATUS_LINE) + "\n").encode())
+    bridge.launcher_loop(stream, feed, io.BytesIO())
+    assert feed.bad == 2 and feed.status is not None
+
+
+def padded(length):
+    text = line(1)
+    return text[:-1] + ',"pad":"' + "x" * (length - len(text) - 9) + '"}'
+
+
+def test_a_complete_telemetry_line_has_the_length_limit_of_an_unfinished_one():
+    # a longer line is dropped unparsed; one of the limit is judged as today (here: extra key)
+    assert len(padded(4096)) == 4096 and len(padded(4097)) == 4097
+    out = io.StringIO()
+    feed = bridge.Feed("RecordedEmg", report_to=out)
+    assert feed.take(line(1)) is True
+    assert feed.take(padded(4096)) is False
+    assert "keys differ" in out.getvalue()
+    assert feed.take(padded(4097)) is False
+    assert "4097 chars in a complete line, limit 4096" in out.getvalue()
+    assert "(cut, 4097 chars)" in out.getvalue()
+    assert feed.bad == 2 and feed.take(line(2)) is True
+
+
+def test_a_whole_over_long_line_in_one_recv_is_dropped_with_its_length():
+    out = io.StringIO()
+    feed = bridge.Feed("RecordedEmg", report_to=out)
+    server, client = serve_telemetry(feed)
+    with client, server:
+        client.sendall(padded(4097).encode() + b"\n" + line(2).encode() + b"\n")
+        assert wait_for(lambda: feed.version == 1)
+        assert feed.bad == 1 and "4097 chars" in out.getvalue() and "limit 4096" in out.getvalue()
+
+
 def test_repeated_or_lower_seq_is_dropped():
     feed = bridge.Feed("RecordedEmg")
     assert feed.take(line(5, force=1))
@@ -531,8 +641,8 @@ def test_exactly_eight_drops_give_no_closing_line():
 
 def test_a_long_dropped_line_is_cut_and_its_length_stated():
     feed, out = reporting()
-    assert not feed.take("z" * 5000)
-    assert out.getvalue() == f"bridge: dropped telemetry line (bad 1): not JSON: '{'z' * 200}' (cut, 5000 chars)\n"
+    assert not feed.take("z" * 4000)    # under LINE_LIMIT; a longer one is dropped for its length
+    assert out.getvalue() == f"bridge: dropped telemetry line (bad 1): not JSON: '{'z' * 200}' (cut, 4000 chars)\n"
     assert not feed.take("z" * 200)                                 # at the limit: whole, no length
     assert out.getvalue().splitlines()[1] == f"bridge: dropped telemetry line (bad 2): not JSON: '{'z' * 200}'"
     wide = line(1, **{"k" * 3000: 0, "j\x1b" * 500: 0})             # the reason is bounded too
