@@ -27,6 +27,7 @@ supervisor whose step function is modelled and proved in Lean 4.
 | `make scenarios SCENARIO=<name>` | One target scenario; output in `build/qnx/run/<name>/`. |
 | `make measure` | Baseline timing series (`qnx/measure.sh baseline`): restarts the guest, five valid runs of 120 s on the unloaded pipeline, void when host memory is short. Report written anew in `build/measure/baseline/`; chooses no limit. Not part of `make check`. About 12 minutes. |
 | `make measure-load` | The same series under the starvation load (`qnx/measure.sh load`): 10 times `faultctl flood` per run; every quantity in a load, after a load and between loads. Report written anew in `build/measure/load/`; chooses no limit. Not part of `make check`. About 12 minutes. |
+| `make starve-trace` | Arm B of the starvation series under the kernel tracer (`qnx/run-scenarios.sh starve-trace`): restarts the guest, five valid runs, each capture read by `tests/trace_lift.py`. Report written anew in `build/measure/starve-trace/`; order and priorities only. Not part of `make check`. About 3 minutes. |
 | `make params` | Regenerate `common/params.h` and `lean/Steadyhand/Params.lean` from `common/params.toml`. |
 | `qnx/build-image.sh` | Rebuild the guest image (only when files inside the image change). |
 

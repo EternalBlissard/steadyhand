@@ -29,6 +29,7 @@
 // the classifier starvation: the same load below the classifier as the control, then above it
 // through `faultctl flood`. starve-emg-a, -b and -c are measurement runs, started by name only
 // (`make starve-emg`): they print one `starve-emg result` line each and are not part of `all`.
+// starve-emg-trace is arm b with a kernel-trace capture (`make starve-trace`), by name only too.
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
 #include <cerrno>
@@ -54,6 +55,7 @@
 #include <sys/procfs.h>
 #include <sys/syspage.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -3418,7 +3420,7 @@ Started spawnAt(const std::vector<std::string>& args, const sched::Entry& row, b
     if (rc == 0) rc = posix_spawnattr_setschedparam(&attr, &sp);
     if (rc == 0) rc = pthread_spawnattr_setrunmask_np(&attr, std::uint64_t{1} << row.cpu);
     if (rc == 0) rc = posix_spawnattr_setxflags(&attr, POSIX_SPAWN_SETSCHEDULER | POSIX_SPAWN_SETSCHEDPARAM | POSIX_SPAWN_EXPLICIT_CPU);
-    const std::string path = gBin + "/" + args[0];
+    const std::string path = args[0][0] == '/' ? args[0] : gBin + "/" + args[0];   // a full path: a program of the guest
     fflush(stdout);
     if (rc == 0) rc = posix_spawn(&s.pid, path.c_str(), &fa, &attr, argv.data(), env.data());
     posix_spawnattr_destroy(&attr);
@@ -3829,6 +3831,7 @@ struct WatchSample {
     unsigned long long ns;
     int state;
     int priority;
+    unsigned long long cyclesBefore, cyclesAfter;   // ClockCycles() around the request, the kernel trace's clock
 };
 
 struct Watch {
@@ -3869,8 +3872,10 @@ void* watchMain(void* arg) {
     while (!w.stop && w.samples.size() < kWatchMax) {
         procfs_status st{};
         st.tid = 1;
+        const unsigned long long cyclesBefore = ClockCycles();
         if (devctl(fd, DCMD_PROC_TIDSTATUS, &st, sizeof st, nullptr) == EOK && st.tid == 1) {
-            w.samples.push_back({monotonicNs(), static_cast<int>(st.state), static_cast<int>(st.priority)});
+            const unsigned long long cyclesAfter = ClockCycles();
+            w.samples.push_back({monotonicNs(), static_cast<int>(st.state), static_cast<int>(st.priority), cyclesBefore, cyclesAfter});
         }
         next.tv_nsec += kWatchPeriodMs * 1000000L;
         if (next.tv_nsec >= 1000000000L) {
@@ -3906,8 +3911,21 @@ const char* stateName(int state) {
 //   C  as B, with the load at 9, started by the scenario (the control).
 // It measures and prints; the only checks are that the run could be made at all. The last line
 // is `starve-emg result ...`, one per run, which qnx/run-scenarios.sh collects.
-void starveEmg(char arm) {
-    const std::string name = std::string("starve-emg-") + static_cast<char>(arm - 'A' + 'a');
+//
+// `trace` (scenario starve-emg-trace, `make starve-trace`, docs/trace.md "The lift under the
+// load"): the same arm with one kernel-trace capture inside the load: tracelogger is started
+// 300 ms after the load's start and told to stop 600 ms after its file appeared. Not the
+// whole load: tracelogger empties each CPU's buffers with a thread of its own on that CPU, and
+// the one on CPU 1 does not run under the load, so CPU 1 has its 8 kernel buffers and no
+// more until the load ends (a capture around the whole load lost 5440 events there).
+// tracelogger is started at FIFO 10 on CPU 0 and writes to /dev/shmem; it exits when its
+// CPU 1 thread has run, after the load. The scenario also writes <name>.pids (who is who in
+// the capture) and <name>.watch (the watcher's samples with ClockCycles() around each, for
+// the cross-check).
+constexpr long kTraceAfterLoadStartMs = 300;
+constexpr long kTraceWindowMs = 600;
+void starveEmg(char arm, bool trace = false) {
+    const std::string name = trace ? std::string("starve-emg-trace") : std::string("starve-emg-") + static_cast<char>(arm - 'A' + 'a');
     const sched::Entry belowRow{sched::kClassifier.priority - 1, sched::kClassifier.cpu};
     const sched::Entry readerRow{sched::kClassifier.priority - 1, sched::kSupervisor.cpu};
     Launched l;
@@ -3936,6 +3954,8 @@ void starveEmg(char arm) {
     w.samples.reserve(kWatchMax);
     pthread_create(&w.thread, nullptr, watchMain, &w);
     sleepMs(100);
+    Started tracer;
+    const std::string traceFile = "/dev/shmem/" + name + ".kev";
 
     LoadSaid said;
     long loadPid = -1;
@@ -3951,13 +3971,45 @@ void starveEmg(char arm) {
         faultctl({"flood", "1"}, answer);
         waitForLine(log, "spawn load pid ", 1000, &loadLine, before);
         loadPid = numberAfter(loadLine, "spawn load pid ");
+        if (trace) {
+            sleepMs(kTraceAfterLoadStartMs);
+            const sched::Entry tracerRow{sched::kClassifier.priority, sched::kSupervisor.cpu};
+            tracer = spawnAt({"/system/bin/tracelogger", "-w", "-n", "0", "-f", traceFile}, tracerRow, false);
+            printf("scenario   -- tracelogger pid %d at FIFO %d on CPU %d writes %s\n", static_cast<int>(tracer.pid), tracerRow.priority,
+                   tracerRow.cpu, traceFile.c_str());
+            for (int i = 0; i < 200 && access(traceFile.c_str(), F_OK) != 0; ++i) sleepMs(10);
+            sleepMs(kTraceWindowMs);
+            kill(tracer.pid, SIGTERM);
+        }
         waitForLine(log, "load ended: ", 4000, nullptr, before);
         sleepMs(20);
         said = loadSaid(capturedSoFar(), loadPid);
     }
     sleepMs(300);
+    if (trace) {
+        const int tracerRc = waitExit(tracer.pid, 5000);
+        struct stat ts{};
+        const bool have = stat(traceFile.c_str(), &ts) == 0;
+        check(tracerRc == 0 && have, "tracelogger stopped and wrote the capture",
+              "exit " + num(tracerRc) + ", " + (have ? num(static_cast<long>(ts.st_size)) + " bytes" : std::string("no file")));
+        std::string clfLine;
+        waitForLine(log, "spawn classifier 1 pid ", 0, &clfLine);
+        if (FILE* f = fopen((gOut + "/" + name + ".pids").c_str(), "w")) {
+            fprintf(f, "emg-resmgr %ld -\nemg_reader %d -\ncpu-load %ld -\nclassifier %ld -\ntracelogger %d -\nscenario %d -\n", emg,
+                    static_cast<int>(reader.pid), loadPid, numberAfter(clfLine, "spawn classifier 1 pid "), static_cast<int>(tracer.pid),
+                    static_cast<int>(getpid()));
+            fclose(f);
+        }
+    }
     w.stop = true;
     pthread_join(w.thread, nullptr);
+    if (trace) {
+        // S cyclesBefore cyclesAfter state priority: every sample, the load's window is the reader's to find.
+        if (FILE* f = fopen((gOut + "/" + name + ".watch").c_str(), "w")) {
+            for (const WatchSample& s : w.samples) fprintf(f, "S %llu %llu %s %d\n", s.cyclesBefore, s.cyclesAfter, stateName(s.state), s.priority);
+            fclose(f);
+        }
+    }
     sleepMs(900);   // the classifier's way back, for its record
     if (reader.pid != -1) {
         stopChild(reader.pid);
@@ -4082,6 +4134,7 @@ const struct {
     {"starve-emg-a", [] { starveEmg('A'); }},
     {"starve-emg-b", [] { starveEmg('B'); }},
     {"starve-emg-c", [] { starveEmg('C'); }},
+    {"starve-emg-trace", [] { starveEmg('B', true); }},
 };
 
 struct Entry {

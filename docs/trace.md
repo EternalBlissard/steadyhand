@@ -200,7 +200,115 @@ check to fail each time. For `trace-order-fail` two more: a tick line appended a
 last line (the log claims the failing tick was stepped) and a command line appended after
 the last line (the log claims a command was accepted after the failure). Eight in all.
 
+## The lift under the load (third use, 2026-12-10)
+
+A different question, same tools: under the CPU load, what does the kernel do with
+emg-resmgr's one thread when its 10 ms timer pulse (priority 30) is queued while the thread
+waits at a reader's priority 9, below the load at 15 (`docs/scheduling.md`, "Kernel trace of
+arm B")? Scenario `starve-emg-trace` is arm B of `make starve-emg` with one capture;
+`make starve-trace` makes five valid runs of it; `tests/trace_lift.py` reads each printout.
+Neither is part of `make check`. Order and priorities only: no timing is taken from the trace,
+and the series' other figures are not comparable with the untraced series (tracing changes
+the guest's load).
+
+### Capture window
+
+Not the whole load. `tracelogger` empties each CPU's kernel buffers with a thread of its own
+bound to that CPU, at tracelogger's priority. Started at FIFO 10, its CPU 1 thread does not
+run while the load at 15 has CPU 1, wherever tracelogger itself was started. CPU 1 then has
+the kernel's 8 buffers of about 1000 events and no more until the load ends. A first trial
+around the whole load (5.9 MB, 407762 printed lines) lost 5440 events on CPU 1: the second
+half of the load. The load itself makes almost no events (its clock reads are not kernel
+calls here: 534 lines for its pid in that trial, nearly all thread states).
+
+The scenario therefore starts `tracelogger -w -n 0 -f /dev/shmem/starve-emg-trace.kev` at
+FIFO 10 on CPU 0 300 ms after the load's start and sends it SIGTERM 600 ms after its file
+appeared. It exits after the load, when its CPU 1 thread has run. Such a capture holds about
+60 timer periods and 12 reads of the reader; the five captures of the series were 0.71 to
+0.78 MB, 48236 to 52477 printed lines, 4 buffers on CPU 1, none lost.
+
+The scenario also writes `starve-emg-trace.pids` (emg-resmgr, emg_reader, cpu-load,
+classifier, tracelogger, scenario) and `starve-emg-trace.watch`: every sample of its watcher
+thread with `ClockCycles()` before and after the request. `ClockCycles()` is the clock of the
+trace's `t:` values in this guest.
+
+### Events used
+
+One read of the reader under the load, as printed (pids replaced by names, lines of other
+CPUs and most `info->` fields left out):
+
+    CPU:00 COMM   :SND_MESSAGE    rcvid:0x00000003 pid:<emg-resmgr>
+    CPU:00 THREAD :THREPLY        pid:<reader> tid:1 priority:9 policy:1
+    CPU:00 THREAD :THREADY        pid:<emg-resmgr> tid:1 priority:9 policy:1
+      ... the load runs on CPU 1 ...
+    CPU:01 THREAD :THREADY        pid:<load> tid:1 priority:15 policy:1
+    CPU:01 SYSTEM :TIMER          pid:<emg-resmgr> tid:0 timer_id:0 ...
+    CPU:01 COMM   :SND_PULSE_EXE  scoid:0x00010001 pid:<emg-resmgr>
+    CPU:01 THREAD :THREADY        pid:<emg-resmgr> tid:1 priority:30 policy:1
+    CPU:01 THREAD :THRUNNING      pid:<emg-resmgr> tid:1 priority:30 policy:1
+    CPU:01 COMM   :REC_MESSAGE    rcvid:0x00000003 pid:<emg-resmgr>
+    CPU:01 KER_EXIT :MSG_RECEIVEV/14
+                         rcvid:0x00000003
+                     info->pid:<reader>
+                info->priority:9
+    CPU:01 KER_CALL :MSG_RECEIVEV/14
+    CPU:01 COMM   :REC_PULSE      scoid:0x00010001 pid:<emg-resmgr>
+    CPU:01 KER_EXIT :MSG_RECEIVEV/14
+                         rcvid:0x00000000
+    CPU:01 KER_CALL :MSG_RECEIVEV/14
+    CPU:01 THREAD :THRECEIVE      pid:<emg-resmgr> tid:1 priority:30 policy:1
+    CPU:01 THREAD :THRUNNING      pid:<load> tid:1 priority:15 policy:1
+
+- **The reader's send** is `COMM :SND_MESSAGE` with emg-resmgr's pid (the channel's owner);
+  the sender is the thread running on that CPU. The receive-blocked thread becomes
+  `THREADY` at 9 at once, on the reader's CPU. It has not received anything yet.
+- **"The pulse arrives"** is `COMM :SND_PULSE_EXE` with emg-resmgr's pid, straight after the
+  `SYSTEM :TIMER` event: the queueing itself is in the trace. The load's thread is `THREADY`
+  before it, taken off the CPU by the clock interrupt's thread.
+- **The lift** is the `THREADY` of emg-resmgr's thread at 30 that follows the queueing, and
+  its `THRUNNING` at 30.
+- **What it then receives** is the `KER_EXIT :MSG_RECEIVEV` blocks while it runs: the
+  reader's message first (`rcvid` not 0, `info->pid` the reader), then the pulse (`rcvid` 0).
+
+### Rules of `tests/trace_lift.py`
+
+Counted inside the load window, from the first to the last `THRUNNING` of the load's pid:
+
+1. **A wait at 9**: the thread is `THREADY` or `THRUNNING` at priority 9 after a send of
+   the reader, until its next state or priority. (The task was written expecting "a read
+   received at 9 and held"; the trace shows the thread waiting at 9 before the receive.)
+2. **A case**: a pulse is queued on emg-resmgr's channel during a wait at 9.
+3. **LIFTED**: the thread's next `THRUNNING` is at 30 while the load's thread is alive and
+   `THREADY`. **NOT LIFTED**: its next `THRUNNING` is at 9. **UNCLEAR**: anything else (a
+   second pulse first, the load's thread in another state, a wait at 9 after another
+   sender, the capture's end), with the capture line.
+4. One line per run: `trace-lift cases=<n> lifted=<n> not_lifted=<n> unclear=<n>
+   pulses_while_receive_blocked=<n> held_reads=<n> lost_buffers=<n>` (`held_reads` are the
+   waits at 9), the capture lines of the first case of each kind, at which priority the
+   reader's reads were received, how often the thread ran at 9, and in how many LIFTED
+   cases the load's thread ran again before the thread blocked in its receive.
+5. A lost buffer or `DROPPED` event anywhere, a pid missing from the pids file or the
+   capture, or no case: `trace-lift NOT CHECKED: <why>`, exit 1. In the series such a run
+   is REFUSED, kept and listed.
+6. Cross-check, printed and never repaired: every watcher sample READY at 9 inside the
+   window must overlap a wait at 9 of the trace.
+
+`tests/test_trace_lift.py` covers these on hand-written inputs.
+
+### What it does not show
+
+- Why the kernel does it, or that it always does: the result is a count of cases seen in a
+  QEMU guest.
+- The thread's priority between two thread-state events: the trace prints a priority only
+  with a state. That the thread stayed above the load after receiving the reader's message
+  is taken from the load's thread not running before the thread's next `THRECEIVE`.
+- Anything outside the 600 ms window, arms A and C, the event flood, or any timing.
+
 ## Guest notes
+
+- `tracelogger` has one thread per CPU for that CPU's buffers. A load above tracelogger's
+  priority on a CPU stops that CPU's buffers from being emptied; after 8 full buffers the
+  kernel drops events there.
 
 - Write captures to the scenario's output directory only for short scenarios. The guest's
   `/data` holds 64 MB; a capture of a few seconds under load can fill it.

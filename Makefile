@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load starve-emg
+.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load starve-emg starve-trace
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -243,6 +243,13 @@ measure-load: qnx                           ## timing series under the starvatio
 # build/measure/starve-emg/. Not part of `make check`. Chooses nothing. This machine only.
 starve-emg: qnx                             ## starvation series in the guest; report in build/measure/starve-emg/
 	@qnx/run-scenarios.sh starve-emg
+
+# Arm B of that series under the kernel tracer (qnx/run-scenarios.sh starve-trace, docs/trace.md):
+# restarts the guest, five valid runs, each capture printed and read by tests/trace_lift.py,
+# report written anew under build/measure/starve-trace/. Not part of `make check`. Order and
+# priorities only. This machine only.
+starve-trace: qnx                           ## arm B under the kernel tracer; report in build/measure/starve-trace/
+	@qnx/run-scenarios.sh starve-trace
 
 # A recording of a run (host/sessions/, written by `make run`) on the page. Needs no QNX.
 replay:                                     ## make replay REC=<file>: a recorded run as TELEMETRY REPLAY

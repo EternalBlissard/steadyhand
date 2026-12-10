@@ -234,9 +234,10 @@ What else the figures say, and what they do not:
 
 - In arm B the thread was never seen ready at 9 for longer than about one period of its own
   10 ms timer pulse, and after such a row it was seen at 30 again. That fits a queued pulse at
-  30 lifting the thread, which this page had left open before. It is not proof of the
-  mechanism: no kernel trace was taken (T5idc), and the thread was never sampled while running
-  at 9.
+  30 lifting the thread. The kernel trace taken afterwards shows exactly that in every case it
+  holds, 60 of 60 in five runs ("Kernel trace of arm B" below): seen in a QEMU guest, not a
+  claim that it is always so. The thread was never sampled while running at 9, and in the
+  trace it never ran at 9 during the load.
 - What a read below the load costs is delay of that read's handling, up to about one timer
   period, not the cadence: the head moves by the clock at the pulse, and a waiting read is
   answered from the pulse.
@@ -255,6 +256,53 @@ What else the figures say, and what they do not:
 No fix is proposed here. The options for emg-resmgr are the ones named before: leave it as it
 is, or give it a fixed-priority channel as a task of its own. The project owner decides.
 
+### Kernel trace of arm B (`make starve-trace`)
+
+Arm B again, with the kernel's own record of 600 ms inside each load (`docs/trace.md`, "The
+lift under the load": window, events, rules, and why not the whole load). Outside
+`make check`. Order and priorities only; no time is taken from the trace, and this series'
+other figures do not join the table above, because tracing changes the guest's load.
+
+Series of 2026-12-10, started 12:10 UTC, code at `df68c6c` plus this task's changes, guest
+started fresh: 5 valid runs of 5 made, none VOID, none REFUSED, no buffer lost. Swap limit of
+the void rule 1000 MB (the project owner's limit for that day; standing limit 500 MB): host
+swap in use was 879 MB at every reading, available memory 2.9 to 3.0 GB. By the standing
+limit every run would be VOID.
+
+| Per run, the same in all five | |
+|---|---|
+| Waits at 9: the reader's send made the receive-blocked thread ready at 9 | 12 |
+| Cases: the timer pulse was queued during such a wait | 12 |
+| LIFTED: the thread was made ready at 30 and next ran at 30, the load's thread ready | 12 |
+| NOT LIFTED (next ran at 9) / UNCLEAR | 0 / 0 |
+| Pulses queued while the thread was receive-blocked | 49 |
+| The reader's reads received by the thread: at 30 / at 9 | 12 / 0 |
+| Times the thread ran at 9 | 0 |
+| LIFTED cases in which the load's thread ran again before the thread blocked in its receive | 0 |
+| Watcher samples READY at 9 in the window, all inside a wait at 9 of the trace | 12 to 24 |
+
+**Result.** In all 60 cases of the five runs, the kernel made emg-resmgr's thread ready at 30
+when the pulse was queued, and the thread next ran at 30, taking the CPU from the load.
+
+What the trace adds to the sampled picture, and corrects in the wording above:
+
+- Under the load the read is not "received at 9 and then served at 9". The reader's send makes
+  the receive-blocked thread ready at 9, and the kernel reports 9 from then on, but the thread
+  does not run: the load has the CPU. It has received nothing yet.
+- When the pulse is queued the thread is made ready at 30 and runs. It then receives the
+  reader's message first, then the pulse, and blocks in its receive again at 30. The load's
+  thread did not run in between in any case. So in these runs every read that arrived during
+  the load was taken and handled at the pulse's priority, at the next timer pulse.
+- Where this page says a read is "served at 9, below the load" (arm B's description, the
+  finding), read: it waits at 9 below the load until the next pulse. The delay of up to about
+  one timer period stays as measured.
+- Not shown: why the kernel does this, what happens without a pending pulse within the
+  wait (there always was one within a period), a channel with several threads, or hardware.
+
+The row on the load's thread running again was produced after the series, by running
+`tests/trace_lift.py` by hand on the five kept printouts; every other row is the series' own
+report (`build/measure/starve-trace/report.md`).
+
 ### Limits of the experiment
 
 - QEMU guest, 2 virtual CPUs under nested KVM on a shared laptop; no hardware claim and no
@@ -270,7 +318,9 @@ is, or give it a fixed-priority channel as a task of its own. The project owner 
   fallback is what covers that.
 - The distributions of every timing quantity under this load are in `docs/qemu-timing.md`,
   "Under the starvation load: all quantities" (`make measure-load`). The same under an
-  event-request flood (T5idb) and the kernel trace under load (T5idc) have not been made.
+  event-request flood (T5idb) has not been made. The kernel trace under the load covers
+  600 ms of arm B per run, five runs ("Kernel trace of arm B"); arms A and C and the rest of
+  the load were not traced.
   No limit is chosen from this page (T5ie).
 
 ## Limits

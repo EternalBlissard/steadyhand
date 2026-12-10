@@ -8,10 +8,13 @@
 # tick spacing is measured for the flood scenario and one without a flood (tests/check_ticks.py).
 # Scenarios trace-order and trace-order-fail also bring a kernel-trace capture each; it is
 # printed here with the SDP's traceprinter and its order compared with the log
-# (tests/check_order.py, docs/trace.md). The captures and their printouts stay under build/.
+# (tests/check_order.py, docs/trace.md). Scenario starve-emg-trace brings a capture too; it is
+# printed the same way and read by tests/trace_lift.py. The captures and their printouts stay
+# under build/.
 #
 #   qnx/run-scenarios.sh [all|<scenario>|list]
 #   qnx/run-scenarios.sh starve-emg      a measurement series, see below; not a check
+#   qnx/run-scenarios.sh starve-trace    the traced series of arm b, see below; not a check
 #
 # Needs: `make qnx` done, guest running (qnx/run-guest.sh). Exit status is the scenario
 # runner's: 0 only if every check passed.
@@ -44,21 +47,33 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
 # VOID and REFUSED runs are kept, listed, and in no figure. Output: build/measure/starve-emg/
 # (<arm>/run<N>/, report.txt, report.md); an earlier series there is moved aside first. The
 # report lists what was seen and chooses nothing. All times are QEMU guest times on a laptop.
-if [ "$WHICH" = starve-emg ]; then
-    RUNS="${RUNS:-20}"
-    ATTEMPTS="${ATTEMPTS:-30}"
+#
+# ---- `make starve-trace`: arm b under the kernel tracer ----
+#
+#   qnx/run-scenarios.sh starve-trace
+#
+# The same series with one arm, scenario starve-emg-trace (arm b with a kernel-trace capture
+# of 600 ms inside the load, docs/trace.md "The lift under the load"). RUNS default 5,
+# ATTEMPTS default 8, SWAP_LIMIT_MB and the verdicts as above. Per run the capture is printed
+# on the host and read by tests/trace_lift.py (in the single-scenario part of this script); a
+# `trace-lift NOT CHECKED` run is REFUSED. Output: build/measure/starve-trace/ (trace/run<N>/,
+# report.txt, report.md: one row per run, the totals, one sentence). Its figures are not
+# comparable with starve-emg's: tracing changes the guest's load. Order and priorities only.
+if [ "$WHICH" = starve-emg ] || [ "$WHICH" = starve-trace ]; then
+    if [ "$WHICH" = starve-emg ]; then ARMS="a b c"; RUNS="${RUNS:-20}"; ATTEMPTS="${ATTEMPTS:-30}"
+    else ARMS="trace"; RUNS="${RUNS:-5}"; ATTEMPTS="${ATTEMPTS:-8}"; fi
     SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-500}"
-    case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "starve-emg: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
-    SERIES="$ROOT/build/measure/starve-emg"
+    case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "$WHICH: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
+    SERIES="$ROOT/build/measure/$WHICH"
     if [ -e "$SERIES" ]; then
         mv "$SERIES" "$SERIES-$(date -u -r "$SERIES" +%Y%m%dT%H%M%SZ)" || exit 1
     fi
     mkdir -p "$SERIES" || exit 1
-    echo "starve-emg $RUNS valid runs per arm wanted, at most $ATTEMPTS attempts per arm; void above $SWAP_LIMIT_MB MB of host swap used; QEMU guest times on a laptop"
+    echo "$WHICH $RUNS valid runs per arm wanted, at most $ATTEMPTS attempts per arm; void above $SWAP_LIMIT_MB MB of host swap used; QEMU guest times on a laptop"
     "$ROOT/qnx/run-guest.sh" stop
     "$ROOT/qnx/check.sh" guest-up || exit 1
     {
-        echo "# steadyhand measurement series: EMG stream under classifier starvation"
+        echo "# steadyhand measurement series: EMG stream under classifier starvation$([ "$WHICH" = starve-trace ] && echo ', arm B under the kernel tracer')"
         echo "# date:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
         echo "# revision:  $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet || echo ' (uncommitted changes)')"
         echo "# guest:     $("$ROOT/qnx/run-guest.sh" ssh uname -a)"
@@ -70,10 +85,10 @@ if [ "$WHICH" = starve-emg ]; then
     memory_ok() {  # <host.txt>: every Swap: line at or below the limit, every Mem: line with 1500 MB available
         awk -v limit="$SWAP_LIMIT_MB" '$2 == "Swap:" && $4 > limit { bad = 1 } $2 == "Mem:" && $8 < 1500 { bad = 1 } END { exit bad }' "$1"
     }
-    valid_a=0; valid_b=0; valid_c=0; tried_a=0; tried_b=0; tried_c=0
+    for arm in $ARMS; do eval "valid_$arm=0; tried_$arm=0"; done
     while :; do
         progressed=0
-        for arm in a b c; do
+        for arm in $ARMS; do
             eval "valid=\$valid_$arm; tried=\$tried_$arm"
             { [ "$valid" -ge "$RUNS" ] || [ "$tried" -ge "$ATTEMPTS" ]; } && continue
             progressed=1
@@ -97,11 +112,75 @@ if [ "$WHICH" = starve-emg ]; then
             elif [ "$run_rc" -ne 0 ] || ! grep -q "^starve-emg result arm=. made=1 " "$RUN/transcript.txt"; then verdict=REFUSED
             else verdict=VALID; valid=$((valid + 1)); fi
             echo "verdict $verdict" >> "$RUN/host.txt"
-            echo "starve-emg arm $arm run $tried: $verdict"
+            echo "$WHICH arm $arm run $tried: $verdict"
             eval "valid_$arm=$valid; tried_$arm=$tried"
         done
         [ "$progressed" -eq 1 ] || break
     done
+    if [ "$WHICH" = starve-trace ]; then
+        python3 - "$SERIES" "$RUNS" > "$SERIES/report.txt" <<'PY'
+import re, sys
+from pathlib import Path
+series, wanted = Path(sys.argv[1]), int(sys.argv[2])
+head = (series / "series.txt").read_text().rstrip()
+out, md = [head, ""], ["```\n" + head + "\n```\n"]
+runs = sorted((series / "trace").glob("run*"), key=lambda p: int(p.name[3:])) if (series / "trace").is_dir() else []
+KEYS = ["cases", "lifted", "not_lifted", "unclear", "pulses_while_receive_blocked", "held_reads", "lost_buffers"]
+header = ["run", "verdict", "capture, bytes", "printed lines"] + KEYS + ["reads received at priority", "thread ran at 9", "watcher cross-check", "host memory, MB"]
+rows, total, valid, apart = [], dict.fromkeys(KEYS, 0), 0, 0
+for run in runs:
+    host = (run / "host.txt").read_text()
+    verdict = re.search(r"^verdict (\w+)", host, re.M).group(1)
+    memory = "; ".join(" ".join(l.split()[:2] + l.split()[3:4] + l.split()[7:8]) for l in host.splitlines() if l.startswith(("before", "after")))
+    text = (run / "transcript.txt").read_text()
+    kev, printed = run / "starve-emg-trace.kev", run / "starve-emg-trace.kev.txt"
+    size = str(kev.stat().st_size) if kev.exists() else "-"
+    lines = str(sum(1 for _ in printed.open(errors="replace"))) if printed.exists() else "-"
+    lift = re.search(r"^\s*trace-lift (cases=.*)$", text, re.M)
+    refused = re.search(r"^\s*(trace-lift NOT CHECKED: .*)$", text, re.M)
+    fields = dict(f.split("=", 1) for f in lift.group(1).split()) if lift else {}
+    reads = re.search(r"received by the thread in the window: (.*?); the thread ran at 9: (\d+) time", text)
+    cross = re.search(r"watcher cross-check: (.*)$", text, re.M)
+    rows.append([run.name[3:], verdict + (f" ({refused.group(1)})" if refused else ""), size, lines] + [fields.get(k, "-") for k in KEYS] +
+                [reads.group(1) if reads else "-", reads.group(2) if reads else "-", cross.group(1) if cross else "-", memory])
+    if verdict == "VALID" and lift:
+        valid += 1
+        for k in KEYS:
+            total[k] += int(fields[k])
+        if cross and not re.search(r", 0 not$", cross.group(1)):
+            apart += 1
+out.append(f"arm B under the kernel tracer: {valid} valid run(s) of {len(runs)} made, {wanted} wanted")
+for row in rows:
+    out.append("")
+    out.extend(f"  {h}: {c}" for h, c in zip(header, row))
+md.append("| " + " | ".join(header) + " |")
+md.append("|" + "---|" * len(header))
+md.extend("| " + " | ".join(row) + " |" for row in rows)
+totals = f"Totals over the {valid} valid run(s): " + ", ".join(f"{k} {total[k]}" for k in KEYS) + f"; runs whose watcher cross-check disagreed: {apart}."
+complete = valid >= wanted
+if not complete:
+    sentence = f"Not shown: INCOMPLETE SERIES, {valid} valid run(s) of {wanted} wanted."
+elif total["not_lifted"] > 0:
+    sentence = (f"Not lifted in {total['not_lifted']} of {total['cases']} cases: the thread next ran at 9 "
+                f"({total['lifted']} lifted, {total['unclear']} unclear).")
+elif total["unclear"] > 0:
+    sentence = f"Not shown: {total['unclear']} of {total['cases']} cases are unclear ({total['lifted']} lifted, none not lifted)."
+elif total["cases"] < 20:
+    sentence = f"Not shown: {total['cases']} cases, fewer than 20 (all lifted)."
+else:
+    sentence = (f"Lifted in every case seen: in {total['cases']} cases of {valid} valid runs the kernel made the thread ready at 30 when the "
+                f"pulse was queued, and the thread next ran at 30 with the load's thread ready. Seen in a QEMU guest, not a claim of always.")
+out += ["", totals, sentence, "Order and priorities only; no timing is taken from the trace. QEMU guest on a laptop."]
+md += ["", totals, "", "**" + sentence + "**", "", "Order and priorities only; no timing is taken from the trace. QEMU guest on a laptop."]
+print("\n".join(out))
+(series / "report.md").write_text("\n".join(md) + "\n")
+sys.exit(0 if complete else 1)
+PY
+        report=$?
+        tail -n 4 "$SERIES/report.txt" | sed 's/^/starve-trace /'
+        echo "starve-trace report: $SERIES/report.txt and $SERIES/report.md"
+        exit "$report"
+    fi
     python3 - "$SERIES" "$RUNS" > "$SERIES/report.txt" <<'PY'
 import re, sys
 from pathlib import Path
@@ -187,7 +266,7 @@ fi
 mkdir -p "$OUT"
 # Deleted: the previous run's outputs for this selection, so no stale file is checked.
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
-      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/transcript.txt
+      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/*.watch "$OUT"/transcript.txt
 
 # The logs and the fixtures' records go to the guest's memory file system: a fixture writes its
 # record before every send, and a write to the guest's emulated disk was measured to take
@@ -443,6 +522,27 @@ for ORDER in trace-order trace-order-fail; do
         order_self_check "command line $command appended after the last line" "$command_script"
     fi
 done
+
+# The capture of starve-emg-trace: what the kernel did with emg-resmgr's thread when its timer
+# pulse was queued during a wait at 9 (tests/trace_lift.py, docs/trace.md). A capture that
+# cannot be printed, or that the reader refuses (NOT CHECKED), fails the run.
+LIFT=starve-emg-trace
+if [ -f "$OUT/$LIFT.pids" ]; then
+    echo "kernel trace of the lift ($LIFT):" | tee -a "$OUT/transcript.txt"
+    if [ ! -s "$OUT/$LIFT.kev" ]; then
+        rc=1
+        result="FAIL: no capture came back from the guest"
+    elif ! (. "${QNX_SDP:-$HOME/qnx800}/qnxsdp-env.sh" >/dev/null && traceprinter -f "$OUT/$LIFT.kev" \
+                > "$OUT/$LIFT.kev.txt" 2> "$OUT/$LIFT.kev.err"); then
+        rc=1
+        result="FAIL: traceprinter could not print the capture: $(head -1 "$OUT/$LIFT.kev.err")"
+    else
+        result="$(python3 "$ROOT/tests/trace_lift.py" "$OUT/$LIFT.kev.txt" "$OUT/$LIFT.pids" --watch "$OUT/$LIFT.watch" 2>&1)" || rc=1
+        result="capture $(wc -c < "$OUT/$LIFT.kev") bytes, printed as $(wc -l < "$OUT/$LIFT.kev.txt") lines
+$result"
+    fi
+    echo "$result" | sed 's/^/  /' | tee -a "$OUT/transcript.txt"
+fi
 
 echo "transcript: $OUT/transcript.txt"
 exit "$rc"
