@@ -207,8 +207,13 @@ goes out as recorded but with "replay":true, paced as live; a recorded "telemetr
 gives {"v":1,"connected":false,"replay":true}, as does a new client while the replay has no
 telemetry connection. Events go out as recorded, with the recorded "lost" and "lateMs";
 nothing is measured again. A replay sends what was recorded: it repairs, reorders and fills
-nothing. After the last line only ": idle" goes out, and the page ages into
-"TELEMETRY REPLAY · STALE <n> s" by itself.
+nothing. After the last record has been given the feed holds one closing state and sends it to
+every client, and to any client that connects later (after the held events):
+{"v":1,"connected":false,"replay":true,"recording":"ended"|"incomplete","recSkipped":N},
+"ended" when the last valid record of the file is its end line, else "incomplete". An end
+line that is not the last valid record counts as a skipped line. N, the count of lines
+load_recording skipped, is also put on every other frame a replay sends when it is above 0.
+A live bridge sends none of these keys. After the closing state only ": idle" goes out.
 
 No action in replay. POST /restart and the four fault routes answer 409, reason "telemetry
 replay", whatever the body (a foreign Origin is still 403 first); nothing is run. A frame
@@ -663,13 +668,14 @@ def check_record(text):
 
 
 def load_recording(path):
-    """(records for play(), reports of skipped lines, None), or (None, None, why the file is
-    not a recording)."""
+    """(records for play(), reports of skipped lines, count of skipped lines, None), or
+    (None, None, 0, why the file is not a recording). An end record that is not the last
+    valid record is skipped and counted."""
     try:
         with open(path, encoding="utf-8", errors="replace") as file:
             lines = file.read().split("\n")
     except OSError as error:
-        return None, None, f"cannot read {path}: {error}"
+        return None, None, 0, f"cannot read {path}: {error}"
     if lines and lines[-1] == "":
         lines.pop()
     try:
@@ -678,19 +684,30 @@ def load_recording(path):
         first = None
     if not (isinstance(first, dict) and first.get("rec") == 1 and first.get("kind") == "start"
             and not isinstance(first["rec"], bool)):
-        return None, None, f'{path} is not a recording: the first line is not {{"rec":1,"kind":"start",...}}'
+        return None, None, 0, f'{path} is not a recording: the first line is not {{"rec":1,"kind":"start",...}}'
     records, reports, skipped = [], [], 0
     for number, text in enumerate(lines[1:], 2):
         record, reason = check_record(text)
+        if record is not None and records and records[-1][1] == "end":
+            records.pop()       # an end line that was not the last valid record
+            skipped += 1
+            if skipped <= REPORT_LIMIT:
+                reports.append(f"bridge: recording line {end_line} skipped: an end line before the last line")
         if record is not None:
             records.append(record)
+            end_line = number
             continue
         skipped += 1
         if skipped <= REPORT_LIMIT:
             reports.append(f"bridge: recording line {number} skipped: {reason}")
     if skipped > REPORT_LIMIT:
         reports.append(f"bridge: {skipped} recording lines skipped; the first {REPORT_LIMIT} are reported above")
-    return records, reports, None
+    return records, reports, skipped, None
+
+
+def recording_end(records):
+    """"ended" when the last record is the end line, else "incomplete"."""
+    return "ended" if records and records[-1][1] == "end" else "incomplete"
 
 
 def play(feed, records, clock=time.monotonic, sleep=time.sleep):
@@ -703,9 +720,11 @@ def play(feed, records, clock=time.monotonic, sleep=time.sleep):
         feed.replayed(kind, value)
 
 
-def replay_loop(feed, records):
+def replay_loop(feed, records, skipped=0):
+    feed.rec_skipped = skipped
     feed.has_client.wait()
     play(feed, records)
+    feed.replay_closed(recording_end(records))
 
 
 class Client:
@@ -716,6 +735,7 @@ class Client:
         self.drops = drops
         self.next_ok = 0.0
         self.pos = pos          # items of the event store sent or missed so far
+        self.closing_sent = False   # replay: the closing state has been sent
         self.missed = None      # [first cursor, last cursor] of items dropped before it got them
 
 
@@ -751,6 +771,8 @@ class Feed:
         self.recorder = recorder     # a Recorder, or None: not recording (or recording ended)
         self.replay = replay         # fed by play() from a recording; no action is accepted
         self.replay_frame = None     # replay: the newest recorded frame, as bytes
+        self.rec_skipped = 0         # replay: lines of the file load_recording skipped
+        self.closing = None          # replay: the closing state, as bytes, once the last record was given
         self.has_client = threading.Event()   # a page client has connected at least once
 
     def _record(self, now, kind, **fields):
@@ -811,6 +833,22 @@ class Feed:
                 self.connected = False
                 self.drops += 1
             self.changed.notify_all()
+
+    def replay_closed(self, ending):
+        """The last record has been given: from now on every client gets the closing state once."""
+        with self.changed:
+            frame = {"v": 1, "connected": False, "replay": True, "recording": ending,
+                     "recSkipped": self.rec_skipped}
+            self.closing = b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
+            self.changed.notify_all()
+
+    def _replay_bytes(self, data):
+        """`data` (an SSE message of a replay) with recSkipped added while that is above 0."""
+        if not self.rec_skipped:
+            return data
+        frame = json.loads(data[len(b"data: "):])
+        frame["recSkipped"] = self.rec_skipped
+        return b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
 
     def _drop(self, what, reason, text, length, unit="chars"):
         """Counts one dropped line. Gives what to write about it, or None: a report for each of
@@ -1030,7 +1068,7 @@ class Feed:
                 now = clock()
                 if client.drops != self.drops:
                     client.drops = self.drops
-                    return DOWN_REPLAY if self.replay else DOWN
+                    return self._replay_bytes(DOWN_REPLAY) if self.replay else DOWN
                 if client.missed is not None or client.pos < self.total:
                     return events_message(self._events_for(client))
                 until = idle_at
@@ -1039,10 +1077,13 @@ class Feed:
                         client.version = self.version
                         client.next_ok = now + FRAME_MIN_S
                         if self.replay:
-                            return b"data: " + self.replay_frame + b"\n\n"
+                            return self._replay_bytes(b"data: " + self.replay_frame + b"\n\n")
                         frame = make_frame(self.line, self.source, self.bad, self._sup(now))
                         return b"data: " + json.dumps(frame, separators=(",", ":")).encode() + b"\n\n"
                     until = min(until, client.next_ok)
+                if self.closing is not None and not client.closing_sent:
+                    client.closing_sent = True
+                    return self.closing
                 if now >= idle_at:
                     return IDLE
                 self.changed.wait(until - now)
@@ -1304,7 +1345,7 @@ def serve(http, feed):
 
 
 def serve_replay(args):
-    records, reports, error = load_recording(args.replay)
+    records, reports, skipped, error = load_recording(args.replay)
     if error is not None:
         print(f"bridge: {error}", file=sys.stderr)
         return 2
@@ -1318,7 +1359,7 @@ def serve_replay(args):
         return 1
     print(f"replay {args.replay}")
     print(f"page http://127.0.0.1:{http.server_address[1]}/?live=1", flush=True)
-    threading.Thread(target=replay_loop, args=(feed, records), daemon=True).start()
+    threading.Thread(target=replay_loop, args=(feed, records, skipped), daemon=True).start()
     return serve(http, feed)
 
 

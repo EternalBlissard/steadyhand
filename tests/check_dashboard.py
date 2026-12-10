@@ -37,6 +37,7 @@ Chromium: the CHROME environment variable, else the newest build in the Playwrig
 Not a pytest file on purpose: it needs a browser, so it is not part of the host tests.
 """
 import base64
+import contextlib
 import glob
 import html
 import json
@@ -204,6 +205,20 @@ ROWS = [
     ("6e", "stale replay", "frame=5&replay=1&age=3", dict(
         source="TELEMETRY REPLAY · STALE 3 s", replay=True, lit=None, cue=False, last="Last confirmed: ACTIVE, 3 s ago",
         run="RUNNING", dim=True, hatch=True, panel=False)),
+    ("6f", "replay, recording ended", "frame=5&replay=1&recording=ended", dict(
+        source="TELEMETRY REPLAY · ENDED", replay=True, lit=None, cue=False, last="Last confirmed: ACTIVE, 0 s ago",
+        run="RUNNING", dim=True, hatch=False, panel=False, outline=True, small=True)),
+    ("6g", "replay, recording incomplete", "frame=5&replay=1&recording=incomplete", dict(
+        source="TELEMETRY REPLAY · RECORDING INCOMPLETE", replay=True, lit=None, cue=False,
+        last="Last confirmed: ACTIVE, 0 s ago", run="RUNNING", dim=True, hatch=False, panel=False, outline=True,
+        small=True)),
+    ("6h", "replay disconnected", "frame=9&replay=1", dict(
+        source="TELEMETRY REPLAY · DISCONNECTED", replay=True, lit=None, last="Last confirmed: HOLD_SAFE, 1 s ago",
+        run="FAILED: " + REASON, dim=True, hatch=False, panel=True, reason=REASON, restart_disabled=True,
+        outline=True, small=True)),
+    ("6i", "replay, 2 lines skipped", "frame=5&replay=1&recskipped=2", dict(
+        source=REPLAY, replay=True, lit=5, cue=False, small=True, badge="ACTIVE", run="RUNNING",
+        dim=False, hatch=False, panel=False, recording_row="2 lines skipped by the bridge · not shown")),
     ("11", "mode cue held", "frame=7&age=0.5", dict(
         source=FIXTURE, lit=2, cue=True, badge="HOLD_SAFE", run="RUNNING", dim=False, hatch=False,
         panel=False)),
@@ -430,6 +445,10 @@ def row_problems(p, want):
             bad.append(f"{name} {got!r}, expected {exp!r}")
 
     same("source bar", st["source-status"]["text"], want["source"])
+    if want.get("replay") and not st["source-status"]["text"].startswith("TELEMETRY REPLAY"):
+        bad.append(f'replay bar {st["source-status"]["text"]!r} does not start with TELEMETRY REPLAY')
+    same("recording row", [r[1] for r in p["diagnostics"] if r[0] == "Recording"],
+         [want["recording_row"]] if "recording_row" in want else [])
     same("source bar shown", st["source-status"]["rendered"], True)
     if "badge" in want:
         same("badge", st["mode-badge"]["text"], want["badge"])
@@ -483,6 +502,9 @@ FAULT_STOPS = [f'#region-faults button "{label}"' for label, _ in FAULTS]
 MOVING = ["#mode-badge", "#region-hand"]     # the two 200 ms border colours of DD-11, nothing else
 SOURCE_SAID = {FIXTURE: "Source: live, fixture input", RECORDED: "Source: live, recorded EMG input",
                REPLAY: "Telemetry replay", "DISCONNECTED": "Source: disconnected"}
+REPLAY_SAID = {REPLAY: "Telemetry replay", "TELEMETRY REPLAY · ENDED": "Telemetry replay ended",
+               "TELEMETRY REPLAY · RECORDING INCOMPLETE": "Telemetry replay: recording incomplete",
+               "TELEMETRY REPLAY · DISCONNECTED": "Telemetry replay: disconnected"}
 PENDING_SAID = "Run waiting: reset not yet confirmed"
 # What the scripted session announces, by script index (?steps=1 renders after every entry;
 # ?pressed=1 presses the button at 8, hence the second text there).
@@ -513,8 +535,8 @@ SAID_RUNS = [
     ("whole session, restart pressed", "frame=12&pressed=1&steps=1", session_said(12)),
     ("failed, then 3 s without a frame", "frame=8&age=3&steps=1", session_said(8, pressed=False) + ["Source: stale"]),
     ("replay", "frame=5&replay=1&steps=1",
-     ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started", "Source: stale",
-      "Telemetry replay"]),
+     ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started",
+      "Telemetry replay: stale", "Telemetry replay"]),
     # Key 4 at script index 1; the script's answer is due at index 2, "no answer" at index 7.
     ("key 4, acknowledged", "frame=5&fault=4&answer=ack&steps=1",
      session_said(1) + ["Add sensor noise: requested", "Add sensor noise: acknowledged"] + session_said(5)[2:]),
@@ -525,8 +547,8 @@ SAID_RUNS = [
      session_said(1) + ["Add sensor noise: requested"] + session_said(6)[2:]
      + [SESSION_SAID[7][0] + ". Add sensor noise: no answer"]),
     ("key 4 in replay", "frame=5&fault=4&replay=1&steps=1",
-     ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started", "Source: stale",
-      "Telemetry replay"]),
+     ["Telemetry replay. Mode: RELAX_SAFE. Run waiting", "Mode: ACTIVE. Trial 7 started",
+      "Telemetry replay: stale", "Telemetry replay"]),
 ]
 HAIRLINE = ("frame=1&hairline=trial", "#trial")    # the contrast check must report this element
 CALM_ROWS = [REDUCED_MOTION, "frame=8"]            # runs with reduced motion
@@ -666,7 +688,9 @@ def a11y_problems(p, want, wide=True):
         bad.append(f"live region is drawn: {live['box']}")
     # One render per row (two more when the button is pressed): the last text names the source,
     # unless the press came last.
-    said = "Source: stale" if "STALE" in want["source"] else SOURCE_SAID[want["source"]]
+    said = (REPLAY_SAID.get(want["source"]) or ("Telemetry replay: stale" if "STALE" in want["source"] else None)
+            ) if want["source"].startswith("TELEMETRY REPLAY") else (
+        "Source: stale" if "STALE" in want["source"] else SOURCE_SAID[want["source"]])
     pressed = want["run"] == PENDING
     if (not live["text"].startswith(said) and not (pressed and live["text"] == PENDING_SAID)
             or live["log"][-1:] != [live["text"]] or (pressed and PENDING_SAID not in live["log"])):
@@ -863,6 +887,230 @@ class Launcher(threading.Thread):
         self.join()
 
 
+LIVE_RECORDING = OUT_DIR / "live-recording.jsonl"
+REPLAY_FILES = {name: OUT_DIR / f"replay-{name}.jsonl" for name in ("ended", "incomplete", "damaged-first", "damaged-lost")}
+
+
+@contextlib.contextmanager
+def chrome_page(chrome, url, posts=False):
+    """Headless Chromium on `url` as (cdp, probe, wait). With `posts`, every POST the page makes
+    through fetch is counted in window.postCount from the first script on."""
+    with tempfile.TemporaryDirectory(prefix="dashboard-replay-") as profile:
+        browser = subprocess.Popen(
+            [chrome, "--headless", "--no-sandbox", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
+             f"--window-size={W},{H}", "--force-device-scale-factor=1", "--remote-debugging-port=0", "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            port_file = Path(profile) / "DevToolsActivePort"
+            until = time.monotonic() + 30
+            while not port_file.exists() or not port_file.read_text().strip():
+                if time.monotonic() > until:
+                    raise OSError("Chromium opened no DevTools port")
+                time.sleep(0.05)
+            port = int(port_file.read_text().split()[0])
+            cdp = None
+            while cdp is None:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=10) as reply:
+                    pages = [t for t in json.load(reply) if t.get("type") == "page"]
+                if pages:
+                    cdp = Cdp(pages[0]["webSocketDebuggerUrl"])
+                elif time.monotonic() > until:
+                    raise OSError("Chromium shows no page")
+                else:
+                    time.sleep(0.05)
+            if posts:
+                cdp.call("Page.enable")
+                cdp.call("Page.addScriptToEvaluateOnNewDocument", source=(
+                    "window.postCount = 0; const f = window.fetch;"
+                    "window.fetch = (u, o) => { if (o && o.method === 'POST') window.postCount += 1; return f(u, o); };"))
+            cdp.call("Page.navigate", url=url)
+
+            def probe():
+                value = cdp.call("Runtime.evaluate", returnByValue=True,
+                                 expression="JSON.stringify(window.probeNow ? window.probeNow() : null)")
+                return json.loads(value["result"].get("value") or "null")
+
+            def wait(test, seconds=40, seen=None):
+                """The first probe that passes `test`, or None; every bar text met goes into `seen`."""
+                until = time.monotonic() + seconds
+                while time.monotonic() < until:
+                    p = probe()
+                    if p is not None:
+                        if seen is not None:
+                            bar = p["status"]["source-status"]["text"]
+                            if not seen or seen[-1] != bar:
+                                seen.append(bar)
+                        if test(p):
+                            return p
+                    time.sleep(0.03)
+                return None
+
+            yield cdp, probe, wait
+        finally:
+            browser.kill()
+            browser.wait()
+
+
+def replay_variants(rec):
+    """The segment of the check's recording from the supervisor step (the telemetry connection
+    before its first events line, to the late batch), times counted from its start, as four
+    files: with its end line, without it, the first events line damaged, the line with the lost
+    range and the late batch damaged. Returns the problems found in the recording itself."""
+    bad = []
+    lines = rec.read_text().splitlines()
+    records = [json.loads(text) for text in lines]
+    if records[-1].get("kind") != "end":
+        return [f"recording: last line {lines[-1][:60]!r}, not the end line"]
+    events = [i for i, r in enumerate(records) if r.get("kind") == "events"]
+    late = next((i for i in events if records[i]["message"].get("lateMs")), None)
+    if late is None or not events:
+        return ["recording: no events line with a late batch"]
+    start = max(i for i in range(events[0]) if records[i].get("kind") == "mark" and
+                records[i].get("what") == "telemetry connected")
+    shift = records[start]["t"]
+    seg = []
+    for i in range(start, late + 1):
+        r = dict(records[i], t=records[i]["t"] - shift)
+        seg.append(json.dumps(r, separators=(",", ":")))
+    end = json.dumps({"t": json.loads(seg[-1])["t"] + 5, "kind": "end"}, separators=(",", ":"))
+    first_ev = next(i for i in events if i >= start) - start
+    head = lines[0]
+    REPLAY_FILES["ended"].write_text("\n".join([head] + seg + [end]) + "\n")
+    REPLAY_FILES["incomplete"].write_text("\n".join([head] + seg) + "\n")
+    damaged = list(seg)
+    damaged[first_ev] = damaged[first_ev][:len(damaged[first_ev]) // 2]
+    REPLAY_FILES["damaged-first"].write_text("\n".join([head] + damaged + [end]) + "\n")
+    damaged = list(seg)
+    damaged[-1] = damaged[-1][:len(damaged[-1]) // 2]
+    REPLAY_FILES["damaged-lost"].write_text("\n".join([head] + damaged + [end]) + "\n")
+    return bad
+
+
+def recording_problems(chrome, rec, live_rows, live_incident):
+    """UI3's check on a recording: what the live step showed (lost range, late batch, row order,
+    incident sentence) is shown again from a replay of the recording, and the page says how the
+    recording ended or what it lacks."""
+    bad = replay_variants(rec)
+    if bad:
+        return bad
+    late_rows = [t for t in live_rows if t.endswith("late")]
+
+    def serve(path):
+        return subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--replay", str(path),
+                                 "--http-port", "0"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+    def url_of(replay):
+        replay.stdout.readline()
+        return replay.stdout.readline().split()[1] + "&probe=1"
+
+    def rows(p):
+        return [r["text"] for r in p["events"]]
+
+    def feed_row(p):
+        return dict(map(tuple, p["diagnostics"])).get("Feed")
+
+    def recording_rows(p):
+        return [r[1] for r in p["diagnostics"] if r[0] == "Recording"]
+
+    def common(step, p, bar):
+        out = []
+        if p["status"]["source-status"]["text"] != bar:
+            out.append(f"{step}: source bar {p['status']['source-status']['text']!r}, expected {bar!r}")
+        if [f["rendered"] for f in p["faults"]] != [False] * 6:
+            out.append(f"{step}: a fault button is shown")
+        if p["restartDisabled"] is not True:
+            out.append(f"{step}: restart not disabled")
+        if p["faultRequests"] != 0:
+            out.append(f"{step}: {p['faultRequests']} fault requests built")
+        if "replay" not in p["classes"]:
+            out.append(f"{step}: no replay class (watermark)")
+        return out
+
+    def run(name, bar, feed_words, recorded=None, same_rows=None, same_incident=False, reopen=False,
+            shot_name=None):
+        out = []
+        step = f"recording {name}"
+        replay = serve(REPLAY_FILES[name])
+        try:
+            with chrome_page(chrome, url_of(replay), posts=True) as (cdp, probe, wait):
+                seen = []
+                p = wait(lambda p: p["status"]["source-status"]["text"] == bar, seen=seen)
+                if p is None:
+                    return [f"{step}: bar never {bar!r}; saw {seen!r}"]
+                replayed = seen[next((i for i, t in enumerate(seen) if t.startswith("TELEMETRY REPLAY")), 0):]
+                if "TELEMETRY REPLAY" not in seen:
+                    out.append(f"{step}: no TELEMETRY REPLAY while playing; saw {seen!r}")
+                if not all(t.startswith("TELEMETRY REPLAY") for t in replayed):
+                    out.append(f"{step}: a replay bar not starting with TELEMETRY REPLAY: {seen!r}")
+                time.sleep(0.3)
+                p = probe()
+                out += common(step, p, bar)
+                if feed_row(p) != feed_words:
+                    out.append(f"{step}: Feed row {feed_row(p)!r}, expected {feed_words!r}")
+                if recording_rows(p) != ([recorded] if recorded else []):
+                    out.append(f"{step}: Recording row {recording_rows(p)!r}, expected {recorded!r}")
+                if same_rows is not None and rows(p) != same_rows:
+                    out.append(f"{step}: rows {rows(p)!r}, expected {same_rows!r}")
+                if same_incident and p["incident"] != live_incident:
+                    out.append(f"{step}: incident {p['incident']!r}, expected {live_incident!r}")
+                if p["smallestText"] is None or p["smallestText"]["px"] < 18:
+                    out.append(f"{step}: smallest text {p['smallestText']}")
+                if shot_name:
+                    path = OUT_DIR / shot_name
+                    if path.exists():
+                        path.unlink()
+                    path.write_bytes(base64.b64decode(cdp.call("Page.captureScreenshot", format="png")["data"]))
+                # the page cannot know it is a replay before its first frame: what it said until then is the live feed's
+                said = p["a11y"]["live"]["log"]
+                said = said[next((i for i, t in enumerate(said) if t.startswith("Telemetry replay")), 0):]
+                sentence = {"TELEMETRY REPLAY · ENDED": "Telemetry replay ended",
+                            "TELEMETRY REPLAY · RECORDING INCOMPLETE": "Telemetry replay: recording incomplete"}[bar]
+                if sentence not in " ".join(said) or any("Source:" in t for t in said):
+                    out.append(f"{step}: announcements {said!r}")
+                if bar.endswith("INCOMPLETE"):     # no age counts for ever
+                    time.sleep(2)
+                    again = probe()["status"]["source-status"]["text"]
+                    if again != bar:
+                        out.append(f"{step}: after 2 s the bar reads {again!r}")
+                if reopen:
+                    # a sleep of the check's own, then the page joins again: the bridge hands it the
+                    # held events as a late client; the lateness it shows is the recorded one
+                    time.sleep(1.5)
+                    cdp.call("Runtime.evaluate", expression="window.probeReopenStream()")
+                    p = wait(lambda p: p["status"]["source-status"]["text"] == bar, seconds=15)
+                    if p is None:
+                        out.append(f"{step}: after the stream was opened again the bar never read {bar!r}")
+                    else:
+                        time.sleep(0.3)
+                        p = probe()
+                        if rows(p) != same_rows:
+                            out.append(f"{step}: rows after joining again {rows(p)!r}, expected {same_rows!r}")
+                posted = cdp.call("Runtime.evaluate", returnByValue=True, expression="window.postCount")
+                if posted["result"].get("value") != 0:
+                    out.append(f"{step}: the page sent {posted['result'].get('value')!r} POST requests")
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            out.append(f"{step}: {type(error).__name__}: {error}")
+        finally:
+            replay.kill()
+            replay.wait()
+        return out
+
+    if [t for t in live_rows if "lost" in t] != [LOST] or len(late_rows) != 2:
+        return [f"recording: the live rows {live_rows!r} hold no lost range and two late rows"]
+    bad += run("ended", "TELEMETRY REPLAY · ENDED", "recording ended", same_rows=live_rows, same_incident=True,
+               reopen=True, shot_name="state-replay-ended.png")
+    bad += run("incomplete", "TELEMETRY REPLAY · RECORDING INCOMPLETE", "recording stops without its end line",
+               same_rows=live_rows, same_incident=True, shot_name="state-replay-incomplete.png")
+    one = "1 line skipped by the bridge · not shown"
+    bad += run("damaged-first", "TELEMETRY REPLAY · ENDED", "recording ended", recorded=one,
+               same_rows=live_rows[2:],
+               shot_name="state-replay-skipped.png")
+    # the first events line is damaged: its two rows are gone and the rest is as it was; then the line that
+    # held the lost range and the late batch: those rows are gone, nothing stands in their place
+    bad += run("damaged-lost", "TELEMETRY REPLAY · ENDED", "recording ended", recorded=one, same_rows=live_rows[:2])
+    return bad
+
+
 def live_problems(chrome):
     """Runs the live row. Returns (problems, text shown on a pass)."""
     bad = []
@@ -899,8 +1147,12 @@ def live_problems(chrome):
                             "    sys.exit(1)\n"
                             "print('accepted')\n")
     asked = lambda: fault_file.read_text().splitlines() if fault_file.exists() else []
+    if LIVE_RECORDING.exists():
+        LIVE_RECORDING.unlink()     # the check's own recording of the last run; the bridge never overwrites one
+    live_rows = live_incident = None
     bridge = subprocess.Popen([sys.executable, str(ROOT / "host" / "bridge.py"), "--telemetry-port", "0",
-                               "--http-port", "0", "--launcher-lines", "-", "--restart-command",
+                               "--http-port", "0", "--record", str(LIVE_RECORDING), "--launcher-lines", "-",
+                               "--restart-command",
                                f"'{sys.executable}' '{script}' '{sent_file}' '{reject_file}'", "--fault-command",
                                f"'{sys.executable}' '{fault_script}' '{fault_file}' '{fault_reject}' '{fault_slow}'"],
                               stdin=subprocess.PIPE,
@@ -1122,6 +1374,7 @@ def live_problems(chrome):
                     bad.append(f"{step}: row order {at} for {order!r} in {texts!r}")
                 same(step, "on-time rows unmarked", [t for t in texts[:2] if t.endswith("late")], [])
                 bad.extend(f"{step}: {problem}" for problem in event_problems(p, {}))
+                live_rows, live_incident = texts, p["incident"]
                 small = p["smallestText"]
                 if small is None or small["px"] < 18:
                     bad.append(f"{step}: smallest text {small}")
@@ -1357,6 +1610,11 @@ def live_problems(chrome):
             finally:
                 browser.kill()
                 browser.wait()
+        # The bridge is stopped as a user stops it; its recording must end with its end line.
+        bridge.terminate()
+        bridge.wait(timeout=15)
+        if live_rows is not None:
+            bad += recording_problems(chrome, LIVE_RECORDING, live_rows, live_incident)
     except (OSError, ValueError, IndexError, KeyError, TypeError) as error:
         bad.append(f"{type(error).__name__}: {error}")
     finally:

@@ -1713,8 +1713,8 @@ def test_replay_gives_the_frames_in_order_marked_replay_with_the_recorded_gaps(t
         {"t": 1900, "kind": "frame", "frame": FRAME_B},
         {"t": 2000, "kind": "mark", "what": "telemetry ended"},
         {"t": 2000, "kind": "end"}))
-    records, reports, error = bridge.load_recording(path)
-    assert (reports, error) == ([], None)
+    records, reports, skipped, error = bridge.load_recording(path)
+    assert (reports, skipped, error) == ([], 0, None)
     feed = bridge.Feed("RecordedEmg", replay=True)
     got, waits = played(feed, records)
     assert waits == [250, 10, 140, 1500, 100]
@@ -1732,6 +1732,95 @@ def test_replay_gives_the_frames_in_order_marked_replay_with_the_recorded_gaps(t
     assert owed(feed, late) == [("events", {"lost": LOST_RANGE, "events": []}),
                                 ("events", {"lateMs": 800, "events": [ENTRY]})]
     assert feed.wait(late) == bridge.IDLE       # after the last line: only idle (one real second)
+
+
+def closed_replay(tmp_path, *records, skipped_expected=None):
+    """A replay of `records` played to its end on a virtual clock, closed as replay_loop does."""
+    path = tmp_path / "rec.jsonl"
+    path.write_text(recording(*records))
+    recs, _, skipped, error = bridge.load_recording(path)
+    assert error is None
+    feed = bridge.Feed("RecordedEmg", replay=True)
+    feed.rec_skipped = skipped
+    client = feed.client()
+    got, _ = played(feed, recs)
+    feed.replay_closed(bridge.recording_end(recs))
+    return feed, client, skipped
+
+
+def test_a_replay_that_ends_with_its_end_line_closes_as_ended(tmp_path):
+    feed, client, skipped = closed_replay(
+        tmp_path, {"t": 5, "kind": "mark", "what": "telemetry connected"}, {"t": 6, "kind": "frame", "frame": FRAME_A},
+        {"t": 9, "kind": "mark", "what": "telemetry ended"}, {"t": 9, "kind": "end"})
+    assert skipped == 0
+    closing = ("frame", {"v": 1, "connected": False, "replay": True, "recording": "ended", "recSkipped": 0})
+    # the first client, owed the closing state once, then only idle
+    assert owed(feed, client) == [("frame", {"v": 1, "connected": False, "replay": True})]
+    assert owed(feed, client) == [closing]
+    assert feed.wait(client) == bridge.IDLE
+    # a client that joins after the end: told there is no telemetry, then the closing state
+    late = feed.client()
+    assert owed(feed, late) == [("frame", {"v": 1, "connected": False, "replay": True})]
+    assert owed(feed, late) == [closing]
+    assert feed.wait(late) == bridge.IDLE
+
+
+def test_a_replay_without_its_end_line_closes_as_incomplete(tmp_path):
+    feed, _, skipped = closed_replay(
+        tmp_path, {"t": 5, "kind": "mark", "what": "telemetry connected"}, {"t": 6, "kind": "frame", "frame": FRAME_A})
+    late = feed.client()     # joins after the end: connected, so no "ended" frame, then the closing state
+    assert owed(feed, late) == [("frame", {"v": 1, "connected": False, "replay": True, "recording": "incomplete",
+                                           "recSkipped": 0})]
+    assert feed.wait(late) == bridge.IDLE
+
+
+def test_an_end_line_in_the_middle_is_a_skipped_line_and_the_recording_incomplete(tmp_path):
+    path = tmp_path / "rec.jsonl"
+    path.write_text(recording({"t": 5, "kind": "mark", "what": "telemetry connected"}, ) +
+                    json.dumps({"t": 6, "kind": "end"}) + "\n" +
+                    json.dumps({"t": 7, "kind": "frame", "frame": FRAME_A}) + "\n")
+    records, reports, skipped, error = bridge.load_recording(path)
+    assert (skipped, error) == (1, None) and bridge.recording_end(records) == "incomplete"
+    assert [kind for _, kind, _ in records] == ["mark", "frame"]
+    assert reports == ["bridge: recording line 3 skipped: an end line before the last line"]
+
+
+def test_skipped_lines_are_counted_on_every_frame_and_in_the_closing_state(tmp_path):
+    feed, client, skipped = closed_replay(
+        tmp_path, {"t": 5, "kind": "mark", "what": "telemetry connected"}, "damaged",
+        {"t": 6, "kind": "frame", "frame": FRAME_A}, {"t": 9, "kind": "end"})
+    assert skipped == 1
+    assert feed.rec_skipped == 1
+    late = feed.client()
+    kinds = []
+    for _ in range(4):
+        got = feed.wait(late)
+        if got == bridge.IDLE:
+            break
+        kinds += messages(got)
+    assert kinds[-1] == ("frame", {"v": 1, "connected": False, "replay": True, "recording": "ended",
+                                   "recSkipped": 1})
+    # a recorded frame and a "telemetry ended" mark carry the count too
+    feed2 = bridge.Feed("RecordedEmg", replay=True)
+    feed2.rec_skipped = 2
+    feed2.replayed("frame", json.dumps({**FRAME_A, "replay": True}).encode())
+    c2 = feed2.client()
+    feed2.replayed("frame", json.dumps({**FRAME_B, "replay": True}).encode())
+    assert owed(feed2, c2) == [("frame", {**FRAME_B, "replay": True, "recSkipped": 2})]
+    feed2.replayed("mark", "telemetry ended")
+    assert owed(feed2, c2) == [("frame", {"v": 1, "connected": False, "replay": True, "recSkipped": 2})]
+
+
+def test_a_live_bridge_sends_none_of_the_replay_keys():
+    feed = bridge.Feed("Fixture")
+    feed.opened()
+    assert feed.take(line(1, force=5))
+    client = feed.client()
+    feed.take(line(2, force=5))
+    for message in owed(feed, client):
+        assert not {"recording", "recSkipped"} & set(message[1])
+    assert feed.closing is None
+    assert bridge.DOWN == b'data: {"v":1,"connected":false}\n\n'
 
 
 def test_replay_waits_for_the_first_page_client():
@@ -1756,8 +1845,8 @@ def test_a_damaged_middle_line_is_skipped_and_reported_with_its_number(tmp_path)
         {"t": 8, "kind": "jump"},
         {"t": 9, "kind": "events", "message": {"events": "none"}},
         {"t": 10, "kind": "frame", "frame": FRAME_B}))
-    records, reports, error = bridge.load_recording(path)
-    assert error is None
+    records, reports, skipped, error = bridge.load_recording(path)
+    assert error is None and skipped == 6
     assert [(t, kind) for t, kind, _ in records] == [(0, "mark"), (10, "frame")]
     assert reports == ["bridge: recording line 3 skipped: not JSON",
                        'bridge: recording line 4 skipped: "frame" is not a v1 frame',
@@ -1770,8 +1859,8 @@ def test_a_damaged_middle_line_is_skipped_and_reported_with_its_number(tmp_path)
 def test_many_damaged_lines_give_eight_reports_and_the_count(tmp_path):
     path = tmp_path / "rec.jsonl"
     path.write_text(recording(*["x"] * 11))
-    records, reports, error = bridge.load_recording(path)
-    assert (records, error, len(reports)) == ([], None, 9)
+    records, reports, skipped, error = bridge.load_recording(path)
+    assert (records, error, skipped, len(reports)) == ([], None, 11, 9)
     assert reports[-1] == "bridge: 11 recording lines skipped; the first 8 are reported above"
 
 
@@ -1780,7 +1869,7 @@ def test_many_damaged_lines_give_eight_reports_and_the_count(tmp_path):
 def test_a_wrong_first_line_ends_the_bridge_with_a_message(tmp_path, text):
     path = tmp_path / "rec.jsonl"
     path.write_text(text + json.dumps({"t": 1, "kind": "end"}) + "\n")
-    assert bridge.load_recording(path)[2].endswith("is not a recording: the first line is not "
+    assert bridge.load_recording(path)[3].endswith("is not a recording: the first line is not "
                                                    '{"rec":1,"kind":"start",...}')
     done = subprocess.run([sys.executable, str(ROOT / "host" / "bridge.py"), "--replay", str(path), "--http-port", "0"],
                           capture_output=True, text=True, timeout=10)

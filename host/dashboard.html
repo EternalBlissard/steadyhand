@@ -617,8 +617,10 @@ const MODES = {
   Recovering: { cls: "state-recovering", label: "RECOVERING" },
 };
 // Source bar texts for a live source that is not a replay (DD-5).
-// The others, from render(): "TELEMETRY REPLAY", "DISCONNECTED", "STALE · <n> s", and for a
-// replay that went silent "TELEMETRY REPLAY · STALE <n> s": a stale replay still names itself.
+// The others, from render(): "DISCONNECTED" and "STALE · <n> s" for the live feed; a replay
+// always names itself, first that applies: "TELEMETRY REPLAY · ENDED" (the recording ended
+// with its end line), "TELEMETRY REPLAY · RECORDING INCOMPLETE" (it stops without it),
+// "TELEMETRY REPLAY · DISCONNECTED", "TELEMETRY REPLAY · STALE <n> s", "TELEMETRY REPLAY".
 const SOURCES = {
   RecordedEmg: "LIVE · recorded EMG input",
   Fixture:     "LIVE · fixture input",
@@ -839,6 +841,9 @@ const view = {
   frameAt: 0,            // its arrival time, ms
   modeChangedAt: null,   // arrival time of the last confirmed frame whose mode differed from the one before
   connected: false,
+  replay: false,         // any frame of this page load said replay; stays true
+  recording: null,       // replay: "ended" or "incomplete", from the closing frame
+  recSkipped: 0,         // replay: recording lines the bridge skipped
   trial: null,           // run id of the newest run seen Running
   restartPending: null,  // { failedRunId, at, sent } from the button press until the new run is Running;
                          // at: the press on the page's clock; sent: the bridge answered 202 (live feed only)
@@ -856,6 +861,9 @@ const view = {
 let clock = () => performance.now();
 
 function applyFrame(frame, nowMs) {
+  if (frame.replay === true) view.replay = true;
+  if (frame.recording === "ended" || frame.recording === "incomplete") view.recording = frame.recording;
+  if (Number.isInteger(frame.recSkipped) && frame.recSkipped >= 0) view.recSkipped = frame.recSkipped;
   if (frame.connected === false) {   // keeps the last confirmed frame and its age
     view.connected = false;
     view.feed = frame.feed || "no-telemetry";
@@ -1018,7 +1026,8 @@ function render(nowMs) {
   const reason = !failed ? "" : noSup ? NO_REASON :
     supStale && source === "live" ? "last confirmed " + confirmedS + " s ago: " + failWords : failWords;
   const live = source === "live";
-  const replay = f !== null && f.replay === true;
+  const replay = view.replay;
+  const ended = replay && view.recording === "ended", incomplete = replay && view.recording === "incomplete";
   // A prediction is current only while the source is live.
   const lit = live && !noSup && Number.isInteger(f.gesture) ? f.gesture : null;
   const cue = live && !supStale && view.modeChangedAt !== null && nowMs - view.modeChangedAt < MODE_CUE_MS;
@@ -1029,9 +1038,14 @@ function render(nowMs) {
                           LIVE_FEED ? "no-prediction" : "", supStale ? "sup-stale" : ""].filter(Boolean).join(" ");
 
   $("source-status").textContent =
-    source === "stale" ? (replay ? "TELEMETRY REPLAY · STALE " + ageS + " s" : "STALE · " + ageS + " s") :
+    ended ? "TELEMETRY REPLAY · ENDED" :
+    incomplete ? "TELEMETRY REPLAY · RECORDING INCOMPLETE" :
+    replay && source === "disconnected" ? "TELEMETRY REPLAY · DISCONNECTED" :
+    replay && source === "stale" ? "TELEMETRY REPLAY · STALE " + ageS + " s" :
+    replay ? "TELEMETRY REPLAY" :
+    source === "stale" ? "STALE · " + ageS + " s" :
     source === "disconnected" ? "DISCONNECTED" :
-    replay ? "TELEMETRY REPLAY" : SOURCES[f.source] || "LIVE · " + String(f.source);
+    SOURCES[f.source] || "LIVE · " + String(f.source);
   gestureChips.forEach((c, i) => c.classList.toggle("lit", i === lit));
   $("mode-badge").textContent = mode.label;
   $("mode-last").textContent = f && !noSup ? "Last confirmed: " + mode.label + ", " + confirmedS + " s ago" : "";
@@ -1040,13 +1054,16 @@ function render(nowMs) {
     pending ? "WAITING: reset not yet confirmed" : failed ? "FAILED: " + reason : run.label;
   $("fail-reason").textContent = reason;
   $("trial").textContent = view.trial === null ? "" : "Trial " + view.trial;
-  $("restart").disabled = !(failed && source === "live" && f.replay !== true && !pending && !noSup && !supStale);
+  $("restart").disabled = !(failed && source === "live" && !replay && !pending && !noSup && !supStale);
   renderFaults(nowMs);
+  if (!LIVE_FEED) renderSampleRecording();
   if (LIVE_FEED) renderSim(f ? f.sim : null, source, noSup);
   renderEvents();
   announce({
-    source: source === "stale" ? "Source: stale" : source === "disconnected" ? "Source: disconnected" :
-      replay ? "Telemetry replay" :
+    source: ended ? "Telemetry replay ended" :
+      incomplete ? "Telemetry replay: recording incomplete" :
+      replay ? "Telemetry replay" + (source === "stale" ? ": stale" : source === "disconnected" ? ": disconnected" : "") :
+      source === "stale" ? "Source: stale" : source === "disconnected" ? "Source: disconnected" :
       "Source: live, " + (SOURCES[f.source] ? SOURCES[f.source].replace("LIVE · ", "") : String(f.source)),
     mode: noSup ? "Mode: no data" : f ? "Mode: " + mode.label : "",
     // The reason without the age a stale status gives it on the page.
@@ -1057,6 +1074,19 @@ function render(nowMs) {
       run.label ? "Run: " + run.label : "",
     fault: view.faultSaid,
   });
+}
+
+// Replay: the lines of the file the bridge skipped, as a count. What they held is not guessed.
+const recordingRow = () => ["Recording", view.recSkipped + " " + (view.recSkipped === 1 ? "line" : "lines") +
+                            " skipped by the bridge · not shown"];
+// Scripted and ?frame pages only: the same row after the sample rows.
+function renderSampleRecording() {
+  const old = $("diag-recording");
+  if (old) old.remove();
+  if (view.recSkipped <= 0) return;
+  const row = diagRow(recordingRow());
+  row.id = "diag-recording";
+  $("diag-rows").append(row);
 }
 
 // Live feed only, called by render() only: force, finger outlines and the diagnostics rows.
@@ -1078,7 +1108,10 @@ function renderSim(sim, source, noSup) {
     });
   }
   const f = view.frame;
-  const rows = [["Feed", FEED_WORDS[view.feed] + (source === "stale" ? " · silent" : "")]];
+  const rows = [["Feed", view.recording === "ended" ? "recording ended" :
+                         view.recording === "incomplete" ? "recording stops without its end line" :
+                         FEED_WORDS[view.feed] + (source === "stale" ? " · silent" : "")]];
+  if (view.recSkipped > 0) rows.push(recordingRow());
   if (noSup) rows.push(["Supervisor status", "not received"]);
   if (f && f.sup) {
     const target = Number.isInteger(f.sup.target) && f.sup.target >= 0 && f.sup.target < WRIST
@@ -1166,7 +1199,7 @@ function sendFault(request) {
 function requestFault(i) {
   const now = clock();
   render(now);
-  if (view.frame === null || view.frame.replay === true || faultVerdict(i, now) !== null) return;
+  if (view.frame === null || view.replay || faultVerdict(i, now) !== null) return;
   view.faultCount += 1;
   view.faultOpen = {
     id: view.faultCount, fault: i, action: FAULTS[i].request, runId: view.frame.runId,
@@ -1193,8 +1226,11 @@ document.addEventListener("keydown", (event) => {
   requestFault(i);
 });
 
-// Feeding the script. ?replay=1 marks every frame as replay (capture aid).
-const feed = (entry) => (query.get("replay") === "1" ? { ...entry, replay: true } : entry);
+// Feeding the script. ?replay=1 marks every frame as replay, ?recskipped=<n> gives every frame
+// that count (capture aids); ?recording=ended|incomplete adds the closing frame at the end.
+const feed = (entry) => ({ ...entry,
+  ...(query.get("replay") === "1" ? { replay: true } : {}),
+  ...(query.has("recskipped") ? { recSkipped: parseInt(query.get("recskipped"), 10) || 0 } : {}) });
 
 if (query.has("frame")) {
   // Capture: apply the script up to ?frame on a virtual clock (one entry per second) and stop.
@@ -1226,6 +1262,9 @@ if (query.has("frame")) {
     if (query.get("steps") === "1") render(now);
   }
   if (keyDue) sendKey();
+  if (query.get("recording") === "ended" || query.get("recording") === "incomplete") {
+    applyFrame(feed({ connected: false, replay: true, recording: query.get("recording") }), now);
+  }
   now += (parseFloat(query.get("age")) || 0) * 1000;
   render(now);
   const focus = faultCells[parseInt(query.get("focus"), 10) - 1];
