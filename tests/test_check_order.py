@@ -95,6 +95,8 @@ class Scene:
         return self
 
     def files(self):
+        def record(lines):
+            return "".join(line + "\n" for line in lines)
         said = "".join(f"supervisor    1.000 ms  REFUSED command from pid {p}: not the authorized sender\n"
                        for p in self.refused)
         out = {
@@ -106,9 +108,9 @@ class Scene:
             f"{NAME}.requests": "\n".join(self.requests) + "\n",
             f"{NAME}.trace": "\n".join(self.trace) + "\n",
             f"{NAME}.times": "\n".join(self.times) + "\n",
-            f"{NAME}.force.1.sent": "\n".join(self.sent[FORCE]) + "\n",
-            f"{NAME}.producer.1.sent": "\n".join(self.sent[PRODUCER]) + "\n",
-            f"{NAME}.producer.2.sent": "\n".join(self.sent[ROGUE]) + "\n",
+            f"{NAME}.force.1.sent": record(self.sent[FORCE]),
+            f"{NAME}.producer.1.sent": record(self.sent[PRODUCER]),
+            f"{NAME}.producer.2.sent": record(self.sent[ROGUE]),
             "transcript.txt": f"# header\n\nscenario === {NAME} ===\n{said}scenario === {NAME}: PASS ===\n",
         }
         return out
@@ -244,3 +246,98 @@ def test_incomplete_log(tmp_path):
     code, out = run(tmp_path, damage(scene().files(), lambda lines: lines.append("INCOMPLETE")))
     assert code == 1
     assert "INCOMPLETE" in out
+
+
+# ---- a run that fails on a tick (stale force) ------------------------------------------
+
+
+def failing(before=None, failing_ticks=1):
+    """One run that fails on a tick: the force source stops after sample 3, the producer goes on.
+    `before` adds receives between the last `run` answer and the failing tick."""
+    s = Scene()
+    s.message(LAUNCHER, CONNECT).ask(STATUS)                    # marker 1
+    s.tick(False).ask(AUTHORIZE, "force", FORCE)
+    s.message(FORCE, CONNECT).force(1, "waiting").force(2, "run", start=True)
+    s.tick(True).ask(AUTHORIZE, "producer", PRODUCER, line=True)
+    s.message(PRODUCER, CONNECT).command(1, "run").tick(True).force(3, "run")
+    s.tick(True).command(2, "run").tick(True).ask(STATUS).command(3, "run")
+    if before:
+        before(s)
+    for _ in range(failing_ticks):
+        s.tick(False)                                           # the failing tick: no line
+    s.ask(STATUS).command(4, "norun").tick(False).command(5, "norun").ask(STATUS).tick(False)
+    s.command(6, None)                                          # killed mid-send, but received
+    s.ask(QUIT)                                                 # marker 2
+    return s
+
+
+def test_failed_on_a_tick_agrees(tmp_path):
+    code, out = run(tmp_path, failing().files())
+    assert code == 0, out
+    lines = out.splitlines()
+    assert lines[0] == "kernel order agrees: 26 receives, 10 lines, 0 lost buffers (0 refused, 1 runs, 1 failed on a tick)", out
+    # Receive 19 is the failing tick; the ticks at receives 14 and 16 lie between force sample 3 and it.
+    assert len(lines) == 2 and lines[1].startswith("run 1 failed on a tick: receive 19 (capture line "), out
+    assert lines[1].endswith("2 tick pulses between the last force receive (sample 3) and it, "
+                             "2 commands answered norun after it"), out
+
+
+def test_failing_tick_given_a_line(tmp_path):
+    files = damage(failing().files(), lambda lines: lines.append(lines[2]))  # line 3 is a tick line
+    code, out = run(tmp_path, files)
+    assert code == 1
+    assert "log line 12: the kernel order expects nothing (end), the log has tick" in out
+
+
+def test_command_line_after_the_failure(tmp_path):
+    def add(lines):
+        lines.append(trace_line(1, 4) if len(lines[-1].split()) == 28 else "12000 -1")
+    code, out = run(tmp_path, damage(failing().files(), add))
+    assert code == 1
+    assert "log line 12: the kernel order expects nothing (end), the log has command 4" in out
+
+
+def test_tick_line_missing_before_the_failing_tick(tmp_path):
+    # Line 10 is the last tick that was stepped, line 11 the last command answered run.
+    code, out = run(tmp_path, damage(failing().files(), lambda lines: lines.pop(9)))
+    assert code == 1
+    assert "log line 10: the kernel order expects tick, the log has command 3" in out
+
+
+def test_two_ticks_before_the_first_norun(tmp_path):
+    code, out = run(tmp_path, failing(failing_ticks=2).files())
+    assert code == 1
+    assert out.startswith("kernel order NOT CHECKED: 2 ticks between the last message answered run (receive 18) "
+                          "and the first command answered norun (receive 22,"), out
+    assert "agrees" not in out
+
+
+def test_no_tick_before_the_first_norun(tmp_path):
+    code, out = run(tmp_path, failing(failing_ticks=0).files())
+    assert code == 1
+    assert out.startswith("kernel order NOT CHECKED: 0 ticks between the last message answered run"), out
+
+
+def test_force_sample_before_the_first_norun(tmp_path):
+    # Stopped mid-send: received, never answered. Before or after the failing tick? Not decidable.
+    code, out = run(tmp_path, failing(lambda s: s.force(4, None)).files())
+    assert code == 1
+    assert out.startswith("kernel order NOT CHECKED: a force sample received between the last message "
+                          "answered run (receive 18)"), out
+
+
+def test_norun_after_a_restart_request_is_no_failure(tmp_path):
+    code, out = run(tmp_path, scene().files())
+    assert code == 0, out
+    assert out.splitlines() == ["kernel order agrees: 29 receives, 13 lines, 0 lost buffers "
+                                "(1 refused, 2 runs, 0 failed on a tick)"], out
+
+
+def test_run_answer_after_the_failure_without_restart(tmp_path):
+    s = failing()
+    files = s.files()
+    # The producer's record claims its fifth command was answered run.
+    files[f"{NAME}.producer.1.sent"] = files[f"{NAME}.producer.1.sent"].replace("A 5 norun", "A 5 run")
+    code, out = run(tmp_path, files)
+    assert code == 1
+    assert "seq 5 answered run, but run 1 failed in the kernel order and no restart request followed" in out

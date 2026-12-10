@@ -1,8 +1,9 @@
 # Kernel-trace order check
 
-The supervisor writes its own step log, so the log cannot prove its own order. For one
-scenario, `trace-order`, the kernel's own record of what was delivered to the supervisor's
-channel, and in which order, is compared with the log on the host (`tests/check_order.py`).
+The supervisor writes its own step log, so the log cannot prove its own order. For two
+scenarios, `trace-order` and `trace-order-fail` (a run that fails on a tick for stale
+force), the kernel's own record of what was delivered to the supervisor's channel, and in
+which order, is compared with the log on the host (`tests/check_order.py`).
 
 Everything here was observed in the QEMU guest (QNX 8.0.0, `procnto-smp-instr`, 2 virtual
 CPUs) on a laptop. Nothing is a hardware figure, and no timing claim is made from the trace.
@@ -11,7 +12,7 @@ CPUs) on a laptop. Nothing is a hardware figure, and no timing claim is made fro
 
 In the guest, started and stopped by `fixtures/scenario.cpp` around the scenario:
 
-    tracelogger -w -n 0 -f <out>/trace-order.kev     # wide events, until stopped
+    tracelogger -w -n 0 -f <out>/<scenario>.kev      # wide events, until stopped
     kill -TERM <tracelogger pid>                     # flushes and exits 0
 
 `-w` (wide events) is needed: only wide events carry the sender's pid and the first bytes
@@ -20,9 +21,9 @@ exited.
 
 On the host, by `qnx/run-scenarios.sh`, with the SDP's own tool:
 
-    traceprinter -f build/qnx/run/<selection>/trace-order.kev > .../trace-order.kev.txt
+    traceprinter -f build/qnx/run/<selection>/<scenario>.kev > .../<scenario>.kev.txt
 
-The capture and its printout stay under `build/`. They are not committed, not as a test
+The captures and their printouts stay under `build/`. They are not committed, not as a test
 fixture either; `tests/test_check_order.py` uses small hand-written inputs in this format.
 
 ## Which kernel event is "received on the supervisor's channel"
@@ -62,12 +63,15 @@ The supervisor never annotates the trace.
 ## Mapping from kernel events to log lines
 
 This describes what `supervisor/wrapper.cpp` does today. "Run on" means: after a force
-sample that its sender recorded as answered `run`, and before the next restart request.
+sample that its sender recorded as answered `run`, and before the next restart request or
+the tick on which the run fails, whichever comes first.
 
 | Receive | Step-log line | Elsewhere |
 |---|---|---|
 | Tick pulse, run on | one kind-0 line | |
 | Tick pulse, no run | none | |
+| Tick pulse on which the run fails | **none** | `RUN n FAILED` on stdout |
+| Tick pulse or command after it, until a restart | none | |
 | Disconnect pulse | none | |
 | `_IO_CONNECT` (any sender) | none | |
 | Force sample answered `run`, no run on | `R`, then one kind-3 line with its sample number | `RUN n started` on stdout |
@@ -88,12 +92,40 @@ The authorize row differs from the decision record's summary, which lists author
 the requests without a step line. The code feeds a replace-session input when a producer is
 authorized during a run, and the table follows the code.
 
-Not in the table because the captured scenario has none: a force sample answered `failed`,
-a tick on which a run fails, a malformed command (kind 2). The script refuses a capture
-that contains a `failed` answer instead of guessing.
+Not in the table because the captured scenarios have none: a force sample answered
+`failed`, a run failed by a bad force sample, a malformed command (kind 2). The script
+refuses a capture that contains a `failed` answer instead of guessing.
 
 A fixture's last send may have no answer in its record (it was killed). If the kernel shows
 that send was received, it is judged by the same table.
+
+## The tick on which a run fails
+
+On a tick with the last force sample older than `forceMaxAgeMs` the supervisor fails the
+run and makes no step: that tick has no log line, later ticks have none, later commands are
+answered `norun`, and the log ends with the last line before that tick. The supervisor
+does not mark the tick in the trace, and the script may not find it by looking where the
+log stops. It finds it from the kernel order and the senders' records alone:
+
+- a producer command answered `norun` while a run is on, with no restart request before
+  it, means the run failed;
+- the failing tick is a tick pulse received after the last message answered `run` (any
+  sender) and before that first `norun` command;
+- exactly one tick pulse there: it is the failing tick. It gets no line, every tick before
+  it keeps its line, and nothing after it gets a line until a restart;
+- no tick pulse there, or more than one, or a force sample received between the two: the
+  tick cannot be named. The script prints `kernel order NOT CHECKED: <n> ticks between ...`
+  and fails. It never guesses.
+
+The `stdout` line `RUN n FAILED` is the supervisor's own and is not used. For each run that
+failed on a tick the script prints the receive number and capture line of the failing tick,
+the number of tick pulses between the last force receive and it, that sample's number, and
+how many commands after it were answered `norun`. The tick count is reported, not required,
+and no timing is taken from the trace.
+
+In `trace-order-fail` the producer sends every 5 ms, half the tick period, so that normally
+one tick at most lies between two commands. A capture in which the guest delivers two ticks
+between two commands around the failure is reported as NOT CHECKED and fails the check.
 
 ## Markers
 
@@ -123,6 +155,16 @@ Loss was provoked once on purpose to see this (2026-11-24): `tracelogger -k 2 -b
 526 sequence gaps on the two CPUs and one `DROPPED` event. With the defaults the
 `trace-order` capture (about 1.5 MB for half a second of guest time) lost none in any run.
 
+## The failing capture (2026-12-10)
+
+One capture of `trace-order-fail`, QEMU guest: 1.1 MB, printed as 69464 lines; 154 receives
+inside the window, 47 log lines, 0 lost buffers, 1 run, which failed on a tick. The failing
+tick was receive 120; 10 tick pulses lay between the last force receive (sample 9) and it;
+18 commands after it were answered `norun`. It is the last of 20 runs of the scenario in a row
+with nothing else working on the laptop: 20 agreed, 0 NOT CHECKED, 0 lost buffers, and the
+count of tick pulses before the failing tick was 10 in every one. That count is what this
+guest did in these runs, not a timing figure.
+
 ## The mapping capture (2026-11-24)
 
 Before the script was written, `kill-empty` was captured by hand (`tracelogger -w -n 0 -s 6`)
@@ -133,22 +175,30 @@ pid for messages, and the buffer numbers had no gap.
 
 ## What the check shows, and what it does not
 
-For the one captured run of `trace-order`: the log has one line for every delivery that
-should make one and none besides, in the kernel's order across all senders and the tick,
-with the same sequence and sample numbers, and `R` exactly at each run start; the refused
-deliveries are the transcript's `REFUSED` lines, by pid and in order.
+For the captured run of each of the two scenarios: the log has one line for every delivery
+that should make one and none besides, in the kernel's order across all senders and the
+tick, with the same sequence and sample numbers, and `R` exactly at each run start; the
+refused deliveries are the transcript's `REFUSED` lines, by pid and in order.
+
+For `trace-order-fail` in addition: the last force sample received, the tick on which the
+run failed (it has no log line), and that no tick and no command received after it left a
+log line; every such command was answered `norun` by its sender's record.
 
 It does not show:
 
-- any other scenario; the claim is limited to this one;
-- a failure inside a run: the tick on which a run fails is not covered;
+- any other scenario; the claim is limited to these two;
+- a force sample answered `failed` (the force source continuing after the failure), or a
+  run failed by a bad force sample;
+- a failing tick that cannot be named by the rule above (reported as NOT CHECKED);
 - malformed commands;
 - that the log's *contents* are right (the Lean replay and `check_senders.py` cover that);
 - anything about timing, or about hardware. This is a QEMU guest.
 
-`qnx/run-scenarios.sh` also damages copies of the log three ways (one tick line deleted, two
-adjacent lines of different kinds swapped, the last ten lines cut) and requires the check to
-fail each time.
+`qnx/run-scenarios.sh` also damages copies of each log three ways (one tick line deleted,
+two adjacent lines of different kinds swapped, the last ten lines cut) and requires the
+check to fail each time. For `trace-order-fail` two more: a tick line appended after the
+last line (the log claims the failing tick was stepped) and a command line appended after
+the last line (the log claims a command was accepted after the failure). Eight in all.
 
 ## Guest notes
 

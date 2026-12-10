@@ -58,7 +58,9 @@ if [ "$MODE" != host ]; then
         echo "target     $verdict  ${summary:-no summary line}"
         echo "model      $agree log(s) agree with the Lean model, $badlogs with a mismatch or violation"
         echo "senders    $(grep -c 'senders agree' "$OUT/target.log") log(s) agree with the fixtures' records, $(grep -c 'senders DISAGREE' "$OUT/target.log") disagree; dropped-line self-check $(grep -c 'dropped-line self-check: PASS' "$OUT/target.log")/2"
-        echo "order      $(grep -Eo 'kernel order (agrees|DISAGREES|NOT CHECKED)[^(]*' "$OUT/target.log" | head -1 | sed 's/ *$//; s/^$/no order line/' | grep . || echo 'no order line'); self-check $(grep -c 'order self-check: PASS' "$OUT/target.log")/3"
+        # Both captures (docs/trace.md): the result rows of trace-order and trace-order-fail, not the self-check lines.
+        order_row() { grep -E "^  $1 +(kernel order|FAIL)" "$OUT/target.log" | head -1 | sed -E 's/^  [a-z-]+ +//; s/^kernel order //; s/ *\(.*$//; s/, 0 lost buffers$//' | grep . || echo 'no order line'; }
+        echo "order      trace-order $(order_row trace-order); trace-order-fail $(order_row trace-order-fail), $(grep -c '^ *run [0-9]* failed on a tick: receive' "$OUT/target.log") run(s) failed on a named tick; lost buffers $(grep -E '^  trace-order(-fail)? +kernel order agrees' "$OUT/target.log" | grep -Eo '[0-9]+ lost buffers' | awk '{ n += $1 } END { print n + 0 }'); self-check $(grep -c 'order self-check: [a-z-]*: PASS' "$OUT/target.log")/8"
         if [ "$verdict" = FAIL ]; then
             grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders|senders DISAGREE|kernel order DISAGREES|kernel-trace order: FAIL|self-check: FAIL' "$OUT/target.log" | head -8 | sed 's/^/           /'
             echo "           full output: build/check/target.log"

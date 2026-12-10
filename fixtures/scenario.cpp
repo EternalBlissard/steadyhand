@@ -12,7 +12,8 @@
 // <out-dir>/<name>.requests is the launcher's own record of what it sent, one line per
 // MsgSend written before the send (running number, message type, and role and pid for an
 // authorize); <out-dir>/<name>.pids names the processes of the scenario. Both are read by
-// tests/check_order.py, which compares the kernel trace of scenario trace-order with the log.
+// tests/check_order.py, which compares the kernel traces of scenarios trace-order and
+// trace-order-fail with the log.
 // The emg-* scenarios run emg-resmgr alone, without a supervisor: each reader's record goes to
 // <out-dir>/<name>.reader.<n>.hops (tests/check_emg_hops.py).
 // The clf-* scenarios run the real pipeline: supervisor, hand-sim, emg-resmgr and the classifier.
@@ -913,11 +914,11 @@ void eventsFlood() {
     finish(sup);
 }
 
-// The one scenario captured with the kernel tracer (docs/trace.md). The capture runs from
+// The scenarios captured with the kernel tracer (docs/trace.md). A capture runs from
 // before the supervisor starts until after it has exited, so it holds both marker requests:
-// the first status request, sent before any fixture exists, and the quit request. No force
-// failure and no malformed command: tests/check_order.py derives "the run is Running" from
-// the senders' records and the kernel order alone.
+// the first status request, sent before any fixture exists, and the quit request. In
+// trace-order: no force failure and no malformed command; tests/check_order.py derives "the
+// run is Running" from the senders' records and the kernel order alone.
 pid_t startKernelTrace(const std::string& file) {
     const char* const argv[] = {"tracelogger", "-w", "-n", "0", "-f", file.c_str(), nullptr};
     pid_t pid = -1;
@@ -931,6 +932,15 @@ pid_t startKernelTrace(const std::string& file) {
     for (int i = 0; i < 200 && access(file.c_str(), F_OK) != 0; ++i) sleepMs(10);
     sleepMs(300);
     return pid;
+}
+
+void stopKernelTrace(pid_t tracer) {
+    sleepMs(100);
+    kill(tracer, SIGTERM);
+    int st = 0;
+    waitpid(tracer, &st, 0);
+    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "tracelogger stopped and wrote the capture",
+          WIFEXITED(st) ? "exit " + num(WEXITSTATUS(st)) : std::string("killed by a signal"));
 }
 
 void traceOrder() {
@@ -971,13 +981,43 @@ void traceOrder() {
     expectMode("ACTIVE with the second producer", kActive, 1000);
     sleepMs(100);
     finish(sup);  // marker 2: the quit request
+    stopKernelTrace(tracer);
+}
 
+// The second captured scenario: a run that fails on a tick inside the window. The force
+// fixture is stopped and stays stopped, the supervisor fails the run for stale force on a
+// tick, and the producer's commands keep arriving. Nothing else happens in this capture: no
+// restart, no second producer, no refused sender. The producer's period is 5 ms, half the
+// tick, so that normally one tick at most lies between two commands: tests/check_order.py
+// names the failing tick only when exactly one tick pulse lies between the last message
+// answered `run` and the first command answered `norun`.
+void traceOrderFail() {
+    const pid_t tracer = startKernelTrace(gOut + "/trace-order-fail.kev");
+    const pid_t sup = startSupervisor("trace-order-fail");
+    msg::StatusReply s = status();  // marker 1
+    check(s.run == msg::Run::WaitingForForce && s.runId == 0, "marker: first status request, before any run",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", run id " + num(s.runId));
+
+    const pid_t fixture = startFixture();
+    expectRun("run 1 starts on the first fresh force reading", msg::Run::Running, 500);
+    startProducer("1:0:5");
+    expectMode("ACTIVE after the power-on streak", kActive, 1000);
+
+    printf("scenario   -- stop the force fixture with SIGSTOP and leave it stopped\n");
+    kill(fixture, SIGSTOP);
+    expectRun("stale force latches FAILED", msg::Run::Failed, 400);
+    s = status();
+    check(s.failReason == msg::FailReason::ForceStale && s.runId == 1, "reason recorded as stale force, run 1",
+          "reason " + num(static_cast<int>(s.failReason)) + ", run id " + num(s.runId));
+    const std::uint32_t noRunBefore = s.commandsNoRun;
     sleepMs(100);
-    kill(tracer, SIGTERM);
-    int st = 0;
-    waitpid(tracer, &st, 0);
-    check(WIFEXITED(st) && WEXITSTATUS(st) == 0, "tracelogger stopped and wrote the capture",
-          WIFEXITED(st) ? "exit " + num(WEXITSTATUS(st)) : std::string("killed by a signal"));
+    s = status();
+    check(s.commandsNoRun > noRunBefore && s.run == msg::Run::Failed && s.runId == 1,
+          "commands keep arriving and are answered as no-run; still FAILED",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", " + num(s.commandsNoRun - noRunBefore) +
+              " answered as no-run");
+    finish(sup);  // marker 2: the quit request
+    stopKernelTrace(tracer);
 }
 
 // ---- the same flows with hand-sim as the force source --------------------------------
@@ -3363,6 +3403,7 @@ const Entry kScenarios[] = {
     {"events-old-run", eventsOldRun},
     {"events-flood", eventsFlood},
     {"trace-order", traceOrder},
+    {"trace-order-fail", traceOrderFail},
     {"sim-grip", simGrip},
     {"sim-force-loss-gripping", [] { simForceLoss(true); }},
     {"sim-force-loss-empty", [] { simForceLoss(false); }},

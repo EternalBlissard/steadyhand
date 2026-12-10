@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Compare the order in which the kernel delivered messages and pulses to the supervisor
-with the order of the supervisor's step log, for the one scenario captured with tracelogger.
+with the order of the supervisor's step log, for a scenario captured with tracelogger.
 
 The supervisor writes its own log, so the log cannot prove its own order. The kernel trace
 is written by the kernel: for every receive on the supervisor's channel it gives the time,
@@ -30,6 +30,14 @@ order (mapping table in docs/trace.md):
   * producer authorize while a run is on: one replace-session line (kind 4);
   * everything else (status, events, quit, restart, force authorize, connect, disconnect
     pulse, refused, no-run and waiting answers): no line;
+  * a producer command answered `norun` while a run is on, with no restart request before
+    it, means the run failed on a tick (stale force: the supervisor fails the run on a tick
+    and makes no line for it). The failing tick is a tick pulse received after the last
+    message answered `run` (any sender) and before that first `norun` command. Exactly one
+    tick pulse there: it is the failing tick; it gets no line, and nothing after it gets a
+    line until a restart request. None, or more than one, or a force sample received
+    between the two: the tick cannot be named and the check stops with
+    `kernel order NOT CHECKED: ...`. The tick is never found by looking where the log stops;
   * a fixture's final send without an answer, if the kernel shows it was received, is
     judged by the same rules.
 
@@ -41,13 +49,18 @@ Fails closed on: a lost trace buffer anywhere in the capture; a missing marker; 
 from a pid not in .pids; a pulse that is neither the tick nor a disconnect; a message type
 that does not match the sender's record; an INCOMPLETE log; a `failed` answer.
 
-Exit 1 with the first disagreement, else one line
-`kernel order agrees: <receives> receives, <lines> lines, 0 lost buffers`.
+Exit 1 with the first disagreement, else the line
+`kernel order agrees: <receives> receives, <lines> lines, 0 lost buffers (<n> refused,
+<r> runs, <f> failed on a tick)` and one line for each run that failed on a tick: the run,
+the receive number and capture line of the failing tick, the number of tick pulses between
+the last force receive and it, that force sample's number, and how many commands after it
+were answered `norun`. The tick count is reported, not required.
 
-What this shows: for this one captured run, the log has one line for every delivery that
-should make one, none besides, in the kernel's order across all senders and the tick. What
-it does not show: other scenarios; a run that fails inside the window (the tick on which a
-run fails is not covered); malformed commands; anything about timing. QEMU guest only.
+What this shows: for the captured run, the log has one line for every delivery that should
+make one, none besides, in the kernel's order across all senders and the tick; for a run
+that failed on a tick, that the failing tick and everything after it left no line. What it
+does not show: other scenarios; a force sample answered `failed`; a run failed by a bad
+force sample; malformed commands; anything about timing. QEMU guest only.
 """
 import re
 import sys
@@ -273,9 +286,17 @@ def show(item):
 
 
 def expected_log(receives, launcher, senders, requests, errors):
-    """Walk the receives. Returns (expected items, refused pids, receives inside the window)."""
-    out, refused = [], []
+    """Walk the receives. Returns (expected items, refused pids, receives inside the window,
+    runs that failed on a tick, reasons why the order cannot be checked)."""
+    out, refused, failures, unchecked = [], [], [], []
     running = False
+    failed = None        # the record of a run that failed and has not been restarted since
+    runs = 0
+    last_run = None      # receive number of the last message answered `run`
+    gap_ticks = []       # tick pulses since then, run on: (receive number, capture line, index in `out`)
+    gap_force = 0        # force-fixture messages since then that were not answered `run`
+    force_sample = None  # the last force sample that got a line, and the tick pulses since
+    force_ticks = 0
     producer = force = None
     asked = 0
     first_status = next((i for i, r in enumerate(requests) if r[0] == K_STATUS), None)
@@ -288,6 +309,8 @@ def expected_log(receives, launcher, senders, requests, errors):
             code = r.word1 & 0xFF
             if code == TICK_PULSE:
                 if running:
+                    gap_ticks.append((i + 1, r.line, len(out)))
+                    force_ticks += 1
                     out.append((TICK,))
             elif code != DISCONNECT_PULSE:
                 errors.append(f"{where}: pulse with code 0x{code:02x} is neither the tick nor a disconnect")
@@ -314,6 +337,7 @@ def expected_log(receives, launcher, senders, requests, errors):
             asked += 1
             if rtype == K_RESTART:
                 running = False
+                failed = None
             elif rtype == K_AUTHORIZE:
                 if role == "producer":
                     producer = pid
@@ -336,6 +360,8 @@ def expected_log(receives, launcher, senders, requests, errors):
         seq, outcome = s.sends[s.used]
         s.used += 1
         what = f"{where}: {s.report} seq {seq} answered {outcome}"
+        if running and s.kind == FORCE and outcome != "run":
+            gap_force += 1
         if outcome is None:
             # Received, but the sender was killed before it wrote the answer down.
             authorized = r.sender == (producer if s.kind == COMMAND else force)
@@ -343,20 +369,49 @@ def expected_log(receives, launcher, senders, requests, errors):
                 refused.append(r.sender)
             elif running:
                 out.append((s.kind, seq))
+                if s.kind == FORCE:
+                    force_sample, force_ticks = seq, 0
             elif s.kind == FORCE:
                 errors.append(f"{where}: unanswered force sample outside a run cannot be judged")
         elif outcome == "run":
+            if failed is not None:
+                errors.append(f"{what}, but run {failed['run']} failed in the kernel order and no "
+                              f"restart request followed")
+                continue
             if not running:
                 if s.kind != FORCE:
                     errors.append(f"{what}, but no run is on in the kernel order")
                 running = True
+                runs += 1
                 out.append(("R",))
             out.append((s.kind, seq))
+            last_run, gap_ticks, gap_force = i + 1, [], 0
+            if s.kind == FORCE:
+                force_sample, force_ticks = seq, 0
         elif outcome == "refused":
             refused.append(r.sender)
+        elif outcome == "norun" and s.kind == COMMAND and running:
+            # The run failed on a tick somewhere after the last `run` answer.
+            running = False
+            failed = {"run": runs, "norun": 1}
+            between = (f"between the last message answered run (receive {last_run}) and the first "
+                       f"command answered norun (receive {i + 1}, capture line {r.line})")
+            if gap_force:
+                unchecked.append(f"a force sample received {between}; the tick on which run {runs} "
+                                 f"failed cannot be named")
+            elif len(gap_ticks) != 1:
+                unchecked.append(f"{len(gap_ticks)} ticks {between}; the tick on which run {runs} "
+                                 f"failed cannot be named")
+            else:
+                number, line, at = gap_ticks[0]
+                del out[at:]  # the failing tick has no line, and nothing received after it has one
+                failed.update(receive=number, line=line, ticks=force_ticks - 1, sample=force_sample)
+                failures.append(failed)
         elif outcome in ("norun", "waiting"):
             if running:
                 errors.append(f"{what}, but a run is on in the kernel order")
+            elif failed is not None and outcome == "norun" and s.kind == COMMAND:
+                failed["norun"] += 1
         else:
             errors.append(f"{what}: a failure inside the window is outside what this check covers")
 
@@ -371,7 +426,7 @@ def expected_log(receives, launcher, senders, requests, errors):
         if s.used != len(s.sends) and not (unanswered and s.used == len(s.sends) - 1):
             errors.append(f"{s.report}: {len(s.sends)} sends recorded, the kernel shows {s.used} received")
     window = closed - opened + 1 if opened is not None and closed is not None else 0
-    return out, refused, window
+    return out, refused, window, failures, unchecked
 
 
 def main() -> int:
@@ -393,7 +448,13 @@ def main() -> int:
     receives, lost = read_capture(directory / f"{scenario}.kev.txt", supervisor, errors)
     if lost:
         errors.append(f"capture: {lost} lost trace buffer(s); the kernel order is not complete")
-    expected, refused, window = expected_log(receives, launcher, senders, requests, errors)
+    expected, refused, window, failures, unchecked = expected_log(receives, launcher, senders, requests, errors)
+    if unchecked:
+        # Never a guess: without the failing tick the expected log cannot be built.
+        print(f"kernel order NOT CHECKED: {unchecked[0]}")
+        for e in errors[:MAX_SHOWN]:
+            print(e)
+        return 1
     log = read_log(directory, scenario, errors)
 
     for n in range(max(len(expected), len(log))):
@@ -417,7 +478,12 @@ def main() -> int:
         print(f"kernel order DISAGREES with the log: {len(errors)} problem(s)")
         return 1
     print(f"kernel order agrees: {window} receives, {sum(1 for x in log if x != ('R',))} lines, "
-          f"{lost} lost buffers ({len(refused)} refused, {sum(1 for x in log if x == ('R',))} runs)")
+          f"{lost} lost buffers ({len(refused)} refused, {sum(1 for x in log if x == ('R',))} runs, "
+          f"{len(failures)} failed on a tick)")
+    for f in failures:
+        print(f"run {f['run']} failed on a tick: receive {f['receive']} (capture line {f['line']}), "
+              f"{f['ticks']} tick pulses between the last force receive (sample {f['sample']}) and it, "
+              f"{f['norun']} commands answered norun after it")
     return 0
 
 
