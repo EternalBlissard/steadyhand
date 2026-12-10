@@ -32,6 +32,12 @@
 // starve-emg-trace is arm b with a kernel-trace capture (`make starve-trace`), by name only too.
 // The sim-telemetry* scenarios are the TCP listener for hand-sim's telemetry (hand-sim -t) on
 // the guest's own loopback address, and the one that reads, floods, closes or ignores it.
+// receipts is the one scenario whose supervisor requires source receipts (every other one
+// starts it with -u): the scripted producer registers windows and cites them (producer -R),
+// named by this program as producer and as source at once. It shows the answers of the
+// registration rule and of the admission rule to such a sender. It does not show that a
+// source and a producer are independent processes, and a receipt never shows more than that
+// a fresh window was available.
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -147,7 +153,8 @@ void noteRequest(std::uint16_t type, const char* role = nullptr, pid_t pid = 0) 
 template <typename M>
 void noteSend(const M& m) { noteRequest(m.type); }
 void noteSend(const msg::Authorize& m) {
-    noteRequest(m.type, m.role == msg::Role::Producer ? "producer" : "force", m.pid);
+    noteRequest(m.type,
+                m.role == msg::Role::Producer ? "producer" : m.role == msg::Role::Source ? "source" : "force", m.pid);
 }
 
 template <typename M>
@@ -288,7 +295,8 @@ std::string reportFile(const char* role, int& count) {
     return gPendingReport;
 }
 
-pid_t startSupervisor(const std::string& name, const std::vector<std::string>& extra = {}) {
+pid_t startSupervisor(const std::string& name, const std::vector<std::string>& extra = {},
+                      bool receiptsRequired = false) {
     gScenario = name;
     gProducers = gFixtures = 0;
     gPendingReport.clear();
@@ -300,8 +308,10 @@ pid_t startSupervisor(const std::string& name, const std::vector<std::string>& e
     gRequests = fopen((gOut + "/" + name + ".requests").c_str(), "w");
     if (gRequests != nullptr) setvbuf(gRequests, nullptr, _IOFBF, 1 << 16);
     // -u: the fixtures of these scenarios register no windows and cite no receipts, so the
-    // supervisor is told not to require them. Receipt admission is not exercised here.
-    std::vector<std::string> args = {"supervisor", "-u", "-o", gOut + "/" + name};
+    // supervisor is told not to require them. Receipt admission is not exercised there.
+    // The scenario `receipts` alone leaves -u out.
+    std::vector<std::string> args = {"supervisor", "-o", gOut + "/" + name};
+    if (!receiptsRequired) args.insert(args.begin() + 1, "-u");
     args.insert(args.end(), extra.begin(), extra.end());
     const pid_t pid = spawn(args);
     gCoid = -1;
@@ -4474,6 +4484,284 @@ void starveEmg(char arm, bool trace = false) {
            f.commandsAfterFallback, f.ticks, f.forces, f.maxAgeUs, f.activeAgainUs, failed ? 1 : 0, rc);
 }
 
+// ---- source receipts on the target --------------------------------------------------------
+
+// A producer's own record (producer -r, with -R): its answers and its registrations, in order.
+struct SentAnswer {
+    long seq = 0;
+    std::string outcome;  // refused, norun, run
+    long run = 0;
+    long reply = -1;      // with outcome run
+    long admission = -1;  // with outcome run, from a producer started with -R
+};
+struct SentRegistration {
+    std::string result;   // refused, or the msg::Registered number
+    unsigned long long id = 0;
+};
+struct SentRecord {
+    std::vector<SentAnswer> answers;
+    std::vector<SentRegistration> registrations;
+};
+
+SentRecord readSent(const std::string& path) {
+    SentRecord rec;
+    for (const std::string& line : readLines(path)) {
+        char outcome[16] = "", result[16] = "";
+        SentAnswer a;
+        SentRegistration g;
+        long n = 0;
+        const int got = sscanf(line.c_str(), "A %ld %15s %ld %ld %ld", &a.seq, outcome, &a.run, &a.reply, &a.admission);
+        if (got >= 3) {
+            a.outcome = outcome;
+            rec.answers.push_back(a);
+        } else if (sscanf(line.c_str(), "H %ld %15s %llu", &n, result, &g.id) == 3) {
+            g.result = result;
+            rec.registrations.push_back(g);
+        }
+    }
+    return rec;
+}
+
+// Answers [from, from + count) of a record: true if every one is a `run` answer with this
+// admission and, when `reply` is not -1, this step reply. `seen` gets the answers as text.
+bool answersAre(const SentRecord& rec, std::size_t from, std::size_t count, msg::Admission admission, long reply,
+                std::string& seen) {
+    bool ok = from + count <= rec.answers.size();
+    long other = 0;
+    std::string first;
+    for (std::size_t i = from; i < from + count && i < rec.answers.size(); ++i) {
+        const SentAnswer& a = rec.answers[i];
+        const bool good = a.outcome == "run" && a.admission == static_cast<long>(admission) && (reply == -1 || a.reply == reply);
+        if (good) continue;
+        ok = false;
+        if (other++ == 0)
+            first = "seq " + num(a.seq) + " " + a.outcome + ", reply " + num(a.reply) + ", admission " + num(a.admission);
+    }
+    if (from + count > rec.answers.size()) {
+        seen = "the record has " + num(static_cast<long>(rec.answers.size())) + " answer(s), " +
+               num(static_cast<long>(from + count)) + " expected";
+    } else if (other != 0) {
+        seen = num(other) + " of " + num(static_cast<long>(count)) + " differ, first: " + first;
+    } else {
+        const SentAnswer& a = rec.answers[from];
+        seen = num(static_cast<long>(count)) + " answer(s) from seq " + num(a.seq) + ": admission " +
+               num(static_cast<long>(admission)) + (count == 1 || reply != -1 ? ", reply " + num(a.reply) : "");
+    }
+    return ok;
+}
+
+std::string registrationText(const SentRecord& rec, std::size_t from, std::size_t count) {
+    std::string out;
+    for (std::size_t i = from; i < from + count && i < rec.registrations.size(); ++i)
+        out += (out.empty() ? "" : ", ") + rec.registrations[i].result + " (id " + num(static_cast<long>(rec.registrations[i].id)) + ")";
+    return out.empty() ? "no such registration in the record" : out;
+}
+
+// A scripted producer that registers windows (producer -R). `bothRoles`: this program names
+// its pid as the producer and as the source, the one arrangement in which the supervisor
+// stores what a single process registers. Without it the producer is named in no role.
+pid_t startReceiptProducer(const std::vector<std::string>& segments, bool bothRoles, std::string* file) {
+    *file = reportFile("producer", gProducers);
+    std::vector<std::string> args = {"producer", "-R", "-d", "60", "-r", *file};
+    args.insert(args.end(), segments.begin(), segments.end());
+    const pid_t pid = spawn(args);
+    if (bothRoles) {
+        authorize(msg::Role::Producer, pid);
+        authorize(msg::Role::Source, pid);
+    }
+    return pid;
+}
+
+// Source receipts with the requirement switched on: every answer of the registration rule
+// and of the admission rule that a sender can provoke from outside, against a supervisor
+// started without -u. Each producer is a finite script; its record is read after it has
+// exited and each answer is checked by its place in the script.
+//
+// What this shows and what it does not: the scripted producer is one process named as
+// producer and as source at once, so it registers the windows it then cites. The answers of
+// the two rules are shown; that source and producer are independent is not (that needs
+// emg-resmgr as the source). A receipt shows that a fresh window was available to the
+// producer, never that a command was computed from it.
+//
+// Not provoked here: admission Future (6). A registration stamped after the supervisor's
+// clock is not stored (case "future" below), so no stored receipt can be in the future at
+// its command; that answer is checked on the host only (tests/run_control_test.cpp).
+// Registered Exhausted (6) needs 2^64 registrations: host only too.
+//
+// The supervisor's ready line (`receipts: required`) and its closing line
+// (`receipts at exit: ...`) are in the transcript; tests/check_senders.py compares the three
+// counts of the closing line with the records written here.
+void receipts() {
+    using A = msg::Admission;
+    const pid_t sup = startSupervisor("receipts", {}, true);
+    msg::StatusReply s = status();
+    check(s.receipts == 1, "the supervisor says receipts are required", "StatusReply.receipts " + num(s.receipts));
+    const pid_t fixture = startFixture();
+    expectRun("run starts on the first fresh force reading", msg::Run::Running, 500);
+
+    // The first producer's script. Counts of the three long segments, then one command each.
+    const long kFresh = 100, kNone = 30, kFreshAgain = 40;
+    const long burst = static_cast<long>(p::receiptCapacity) + 1;
+    const long lowConfidence = static_cast<long>(p::confFloor) - 1;
+    const std::vector<std::string> script = {
+        "2:" + num(kFresh) + ":20:32767:f",       // a fresh window registered and cited per command
+        "2:" + num(kNone) + ":20:32767:z",        // a window registered per command, none cited
+        "2:" + num(kFreshAgain) + ":20:32767:f",  // fresh again
+        "2:1:20:32767:p",                         // the id of the command before, again
+        "2:1:20:32767:w" + num(p::receiptMaxAgeMs + 50),  // registered, cited too late
+        "2:1:20:32767:p",                         // and once more
+        "2:1:20:32767:b",                         // windows A and B registered, B cited
+        "2:1:20:32767:k",                         // then A
+        "2:1:20:32767:e" + num(burst),            // one window more than the registry holds, the first cited
+        "2:1:20:32767:i1099511627776",            // an id never issued (2^40)
+        "2:1:20:" + num(lowConfidence) + ":f",    // fresh, confidence below the floor
+        "2:1:20:32767:p",                         // the same id
+        "r:same", "r:future", "r:pid", "r:short", // four registrations that are not stored
+        "r:ok",                                   // one stored and never cited: handed to the next producer
+    };
+    printf("scenario   -- producer 1, named as producer and source: fresh receipts, then none, then fresh again\n");
+    std::string file1, file2, file3, file4;
+    const pid_t p1 = startReceiptProducer(script, true, &file1);
+    expectMode("ACTIVE after the power-on streak, each command citing a fresh receipt", kActive, 1000);
+    const long rose = waitFor(1500, [](const msg::StatusReply& r) { return r.lastForce > p::holdThreshold; }, &s);
+    check(rose >= 0 && s.target == 2, "the grip target is set, force rises above the hold threshold",
+          num(rose) + " ms, target " + num(s.target));
+
+    const long fell = waitFor(4000, [](const msg::StatusReply& r) { return r.mode != kActive; }, &s);
+    check(fell >= 0 && s.mode == kHoldSafe, "commands that cite no receipt: fallback HOLD_SAFE at the command deadline",
+          fell >= 0 ? std::string(kModeNames[s.mode]) + " after " + num(fell) + " ms" : "still ACTIVE");
+    sleepMs(150);
+    s = status();
+    check(s.mode == kHoldSafe && s.validStreak == 0 && s.activations == 1,
+          "neither those commands nor their registrations refresh anything",
+          std::string(kModeNames[s.mode]) + ", streak " + num(s.validStreak) + ", ticks since valid " +
+              num(s.ticksSinceValid) + ", activations " + num(s.activations));
+
+    int origin = -1;
+    bool recovering = false;
+    const std::uint64_t start = nowMs();
+    while (nowMs() - start < 2500) {
+        s = status();
+        if (s.mode == kRecovering) {
+            recovering = true;
+            origin = s.origin;
+        }
+        if (s.mode == kActive) break;
+        sleepMs(2);
+    }
+    check(recovering && s.mode == kActive && s.activations == 2, "fresh receipts again: RECOVERING, then ACTIVE",
+          std::string(recovering ? "RECOVERING seen, " : "RECOVERING not seen, ") + kModeNames[s.mode] +
+              ", activations " + num(s.activations) + ", origin " + num(origin));
+
+    const int exit1 = waitExit(p1, 6000);
+    const SentRecord r1 = readSent(file1);
+    check(exit1 == 0 && r1.answers.size() == static_cast<std::size_t>(kFresh + kNone + kFreshAgain + 9),
+          "producer 1 ran its script to the end", "exit " + num(exit1) + ", " + num(static_cast<long>(r1.answers.size())) + " answers");
+    std::string seen;
+    std::size_t at = 0;
+    bool ok = answersAre(r1, at, kFresh, A::Admitted, -1, seen);
+    check(ok, "every command citing a fresh receipt is Admitted (1)", seen);
+    at += kFresh;
+    ok = answersAre(r1, at, kNone, A::Missing, 3, seen);
+    check(ok, "every command citing none is Missing (2), reply Rejected", seen);
+    at += kNone;
+    ok = answersAre(r1, at, kFreshAgain, A::Admitted, -1, seen);
+    check(ok, "fresh receipts after that are Admitted (1) again", seen);
+    at += kFreshAgain;
+    ok = answersAre(r1, at++, 1, A::Used, 3, seen);
+    check(ok, "the receipt of the command before, cited again: Used (4)", seen);
+    ok = answersAre(r1, at++, 1, A::Expired, 3, seen);
+    check(ok, ("a receipt cited " + num(p::receiptMaxAgeMs + 50) + " ms after its window: Expired (5)").c_str(), seen);
+    ok = answersAre(r1, at++, 1, A::Used, 3, seen);
+    check(ok, "the expired receipt cited once more: Used (4)", seen);
+    ok = answersAre(r1, at++, 1, A::Admitted, -1, seen);
+    check(ok, "windows A and B registered, B cited: Admitted (1)", seen);
+    ok = answersAre(r1, at++, 1, A::NotIncreasing, 3, seen);
+    check(ok, "then A, the earlier window: NotIncreasing (7)", seen);
+    ok = answersAre(r1, at++, 1, A::Unknown, 3, seen);
+    check(ok, ("the first of " + num(burst) + " registered windows, evicted: Unknown (3)").c_str(), seen);
+    ok = answersAre(r1, at++, 1, A::Unknown, 3, seen);
+    check(ok, "an id that was never issued: Unknown (3)", seen);
+    ok = answersAre(r1, at++, 1, A::Admitted, 3, seen);
+    check(ok, "fresh receipt, confidence below the floor: Admitted (1), rejected by step()", seen);
+    ok = answersAre(r1, at++, 1, A::Used, 3, seen);
+    check(ok, "that receipt was consumed by the rejected command: Used (4)", seen);
+
+    // Registrations of producer 1: all stored up to the last five, then results 3, 4, 2, 5, 0.
+    const std::size_t stored1 = static_cast<std::size_t>(kFresh + kNone + kFreshAgain + 1 + 2 + burst + 1);
+    bool regsOk = r1.registrations.size() == stored1 + 5;
+    long notStored = 0;
+    for (std::size_t i = 0; i < stored1 && i < r1.registrations.size(); ++i)
+        if (r1.registrations[i].result != "0" || r1.registrations[i].id == 0) ++notStored;
+    check(regsOk && notStored == 0, "every window of the script so far was registered and given an id",
+          num(static_cast<long>(r1.registrations.size())) + " registrations, " + num(notStored) + " of the first " +
+              num(static_cast<long>(stored1)) + " not stored");
+    const char* const wantNotStored[] = {"3", "4", "2", "5"};
+    bool refusals = regsOk;
+    for (std::size_t i = 0; refusals && i < 4; ++i)
+        refusals = r1.registrations[stored1 + i].result == wantNotStored[i] && r1.registrations[stored1 + i].id == 0;
+    check(refusals,
+          "not stored, no id: the same hop again (3), a stamp 1 s ahead (4), a reader that is not the producer (2), a short message (5)",
+          registrationText(r1, stored1, 4));
+    const unsigned long long unused1 = regsOk ? r1.registrations[stored1 + 4].id : 0;
+    check(regsOk && r1.registrations[stored1 + 4].result == "0" && unused1 != 0,
+          "one more window registered and left uncited", registrationText(r1, stored1 + 4, 1));
+
+    printf("scenario   -- producer 2, named in both roles: cites the first one's unused receipt, then its own\n");
+    const long kOwn = 10;
+    const pid_t p2 = startReceiptProducer(
+        {"2:1:20:32767:i" + std::to_string(unused1), "2:" + num(kOwn) + ":20:32767:f", "r:ok"}, true, &file2);
+    const int exit2 = waitExit(p2, 3000);
+    const SentRecord r2 = readSent(file2);
+    check(exit2 == 0 && r2.answers.size() == static_cast<std::size_t>(kOwn + 1) && r2.registrations.size() == static_cast<std::size_t>(kOwn + 1),
+          "producer 2 ran its script to the end",
+          "exit " + num(exit2) + ", " + num(static_cast<long>(r2.answers.size())) + " answers, " +
+              num(static_cast<long>(r2.registrations.size())) + " registrations");
+    ok = answersAre(r2, 0, 1, A::Unknown, 3, seen);
+    check(ok, "a receipt registered for the earlier session: Unknown (3), deleted and not compared", seen);
+    ok = answersAre(r2, 1, kOwn, A::Admitted, -1, seen);
+    check(ok, "its own fresh receipts are Admitted (1)", seen);
+    const unsigned long long live2 = r2.registrations.empty() ? 0 : r2.registrations.back().id;
+    check(live2 != 0 && r2.registrations.back().result == "0", "it leaves one registered window uncited",
+          registrationText(r2, r2.registrations.empty() ? 0 : r2.registrations.size() - 1, 1));
+
+    printf("scenario   -- a producer named in no role: one registration, one command citing that live receipt\n");
+    waitFor(500, [](const msg::StatusReply& r) { return r.mode != kActive; });
+    const msg::StatusReply before = status();
+    const pid_t rogue = startReceiptProducer({"r:ok", "2:1:20:32767:i" + std::to_string(live2)}, false, &file3);
+    const int exit3 = waitExit(rogue, 3000);
+    const SentRecord r3 = readSent(file3);
+    s = status();
+    check(exit3 == 0 && r3.registrations.size() == 1 && r3.registrations[0].result == "refused" &&
+              r3.answers.size() == 1 && r3.answers[0].outcome == "refused",
+          "its registration and its command are both refused (EPERM)",
+          "exit " + num(exit3) + ", registration " + registrationText(r3, 0, 1) + ", command " +
+              (r3.answers.empty() ? std::string("not in the record") : r3.answers[0].outcome));
+    check(s.unauthorized - before.unauthorized == 2, "the supervisor counted two refused messages",
+          num(s.unauthorized - before.unauthorized));
+    check(s.mode == before.mode && s.target == before.target && s.validStreak == before.validStreak &&
+              s.activations == before.activations,
+          "they changed nothing",
+          std::string(kModeNames[before.mode]) + " -> " + kModeNames[s.mode] + ", target " + num(before.target) + " -> " +
+              num(s.target) + ", streak " + num(s.validStreak) + ", activations " + num(s.activations));
+
+    printf("scenario   -- stop the force fixture; producer 3, named in both roles, in the failed run\n");
+    stopChild(fixture);
+    expectRun("the run fails without force readings", msg::Run::Failed, 500);
+    const pid_t p3 = startReceiptProducer({"2:1:20:32767:f"}, true, &file4);
+    const int exit4 = waitExit(p3, 3000);
+    const SentRecord r4 = readSent(file4);
+    check(exit4 == 0 && r4.registrations.size() == 1 && r4.registrations[0].result == "1" && r4.registrations[0].id == 0,
+          "a registration without a run is not stored: NoRun (1), no id",
+          "exit " + num(exit4) + ", " + registrationText(r4, 0, 1));
+    check(r4.answers.size() == 1 && r4.answers[0].outcome == "norun", "its command is answered no-run",
+          r4.answers.empty() ? std::string("not in the record") : r4.answers[0].outcome);
+    s = status();
+    check(s.run == msg::Run::Failed && s.receipts == 1, "the run stays failed, receipts stay required",
+          std::string(kRunNames[static_cast<int>(s.run)]) + ", StatusReply.receipts " + num(s.receipts));
+    finish(sup);
+}
+
 // Scenarios that measure and are run one at a time by name (`make starve-emg`); `all` and
 // `list` do not include them.
 const struct {
@@ -4538,6 +4826,7 @@ const Entry kScenarios[] = {
     {"load-alone", loadAlone},
     {"launch-starve", launchStarve},
     {"launch-wrist-respawn", launchWristRespawn},
+    {"receipts", receipts},
 };
 
 }  // namespace

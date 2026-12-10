@@ -293,3 +293,222 @@ def test_log_full(tmp_path):
     code, out = run(tmp_path)
     assert code == 1
     assert "LOG INCOMPLETE" in out
+
+
+# ---- source receipts: commands that were not admitted, and the registration counts ----
+
+REJECTED = 3
+RECEIPTS_EXIT = "exit: 9 inputs logged, 0 timer overruns, max force age 90 us, 0 refused messages"
+
+
+def rejected_line():
+    return trace_line(2, 0, REJECTED)
+
+
+def cited(seq, run, reply, admission):
+    return [f"S {seq}", f"A {seq} run {run} {reply} {admission}"]
+
+
+def registration(n, hop, result, receipt_id=0):
+    return [f"G {n} {hop}", f"H {n} {result} {receipt_id}"]
+
+
+def with_receipts(directory, producer=None):
+    """One run of a producer that registers: commands 1 and 4 admitted, 2 (no receipt cited)
+    and 3 (used) not admitted, command 5 admitted and rejected by step(); one registration
+    not stored."""
+    log = Log().start(1).command(1)._add(rejected_line()).tick()._add(rejected_line()).command(4).force(2)
+    log.command(5, REJECTED).tick()
+    log.write(directory)
+    report(directory, "force", 1, answered(1, "run", 1, 0) + answered(2, "run", 1, 0))
+    report(directory, "producer", 1, producer if producer is not None else
+           registration(1, 1, 0, 1) + cited(1, 1, ACCEPTED, 1) +
+           registration(2, 2, 0, 2) + cited(2, 1, REJECTED, 2) +
+           cited(3, 1, REJECTED, 4) +
+           registration(3, 3, 0, 3) + cited(4, 1, ACCEPTED, 1) +
+           registration(4, 3, 3) +
+           registration(5, 4, 0, 4) + cited(5, 1, REJECTED, 1))
+    return log
+
+
+def receipts_transcript(directory, registered=4, not_stored=1, not_admitted=2, exit_line=RECEIPTS_EXIT):
+    transcript(directory, f"receipts at exit: required, {registered} registered, {not_stored} registrations "
+                          f"not stored, {not_admitted} commands not admitted\nsupervisor  2.000 ms  {exit_line}")
+
+
+def test_receipts_agree(tmp_path):
+    with_receipts(tmp_path)
+    receipts_transcript(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 0, out
+    assert "producer x1 sent 5, in-run 5" in out
+    assert "registrations 5 (stored 4, not stored 1, refused 0), commands not admitted 2" in out
+    assert "log run 1: 3 commands, 2 force, 2 rejected" in out
+    assert "supervisor receipts: 4 registered, 1 not stored, 2 not admitted" in out
+
+
+def test_receipts_agree_without_a_transcript(tmp_path):
+    with_receipts(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 0, out
+    assert "commands not admitted 2" in out
+    assert "supervisor receipts" not in out
+
+
+def test_rejected_line_removed(tmp_path):
+    log = with_receipts(tmp_path)
+    drop(log, log.trace.index(rejected_line())).write(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "rejected line missing from the log: a command not admitted, run 1" in out
+    assert "1 mismatch(es)" in out
+
+
+def test_rejected_line_added(tmp_path):
+    with_receipts(tmp_path)._add(rejected_line()).write(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "rejected line in the log that no fixture reports: run 1" in out
+
+
+def test_rejected_line_moved(tmp_path):
+    log = with_receipts(tmp_path)
+    a, b = log.trace.index(trace_line(1, 1, ACCEPTED)), log.trace.index(rejected_line())
+    log.trace[a], log.trace[b] = log.trace[b], log.trace[a]
+    log.write(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "DISAGREE" in out
+
+
+def test_rejected_line_in_place_of_an_admitted_command(tmp_path):
+    log = with_receipts(tmp_path)
+    log.trace[log.trace.index(trace_line(1, 4, ACCEPTED))] = rejected_line()
+    log.write(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "command missing from the log: seq 4, run 1" in out
+    assert "rejected line in the log that no fixture reports" in out
+
+
+def test_rejected_line_that_no_record_claims(tmp_path):
+    # A record without the admission field (the classifier's) claims command lines only.
+    agreeing(tmp_path)._add(rejected_line()).write(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "rejected line in the log that no fixture reports: run 1" in out
+
+
+def test_not_admitted_but_not_answered_rejected(tmp_path):
+    with_receipts(tmp_path, registration(1, 1, 0, 1) + cited(1, 1, ACCEPTED, 1) +
+                  registration(2, 2, 0, 2) + cited(2, 1, ACCEPTED, 2) + cited(3, 1, REJECTED, 4) +
+                  registration(3, 3, 0, 3) + cited(4, 1, ACCEPTED, 1) + registration(4, 3, 3) +
+                  registration(5, 4, 0, 4) + cited(5, 1, REJECTED, 1))
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "seq 2 not admitted (admission 2) but answered reply 1, not 3" in out
+
+
+def test_admitted_command_rejected_by_step_is_a_command_line(tmp_path):
+    # Command 5 of with_receipts: admission 1, reply 3. Claimed as not admitted it disagrees.
+    log = with_receipts(tmp_path)
+    log.trace[log.trace.index(trace_line(1, 5, REJECTED))] = rejected_line()
+    log.write(tmp_path)
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "command missing from the log: seq 5, run 1, reply 3" in out
+
+
+def test_registered_count_off_by_one(tmp_path):
+    with_receipts(tmp_path)
+    for said in (3, 5):
+        receipts_transcript(tmp_path, registered=said)
+        code, out = run(tmp_path)
+        assert code == 1
+        assert f"supervisor says {said} registered, the reports have 4" in out
+        assert "1 mismatch(es)" in out
+
+
+def test_not_stored_count_off_by_one(tmp_path):
+    with_receipts(tmp_path)
+    for said in (0, 2):
+        receipts_transcript(tmp_path, not_stored=said)
+        code, out = run(tmp_path)
+        assert code == 1
+        assert f"supervisor says {said} registrations not stored, the reports have 1" in out
+
+
+def test_not_admitted_count_off_by_one(tmp_path):
+    with_receipts(tmp_path)
+    for said in (1, 3):
+        receipts_transcript(tmp_path, not_admitted=said)
+        code, out = run(tmp_path)
+        assert code == 1
+        assert f"supervisor says {said} commands not admitted, the reports have 2" in out
+
+
+def test_refused_registration_counts_as_a_refused_message(tmp_path):
+    with_receipts(tmp_path)
+    report(tmp_path, "producer", 2, registration(1, 1, "refused") + answered(1, "refused", 0))
+    receipts_transcript(tmp_path, exit_line=RECEIPTS_EXIT.replace("0 refused", "2 refused"))
+    code, out = run(tmp_path)
+    assert code == 0, out
+    assert "registrations 6 (stored 4, not stored 1, refused 1)" in out
+    assert "supervisor refused 2" in out
+    receipts_transcript(tmp_path, exit_line=RECEIPTS_EXIT.replace("0 refused", "1 refused"))
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "supervisor says 1 refused messages, the reports have 2" in out
+
+
+def test_unanswered_registration(tmp_path):
+    with_receipts(tmp_path)
+    with (tmp_path / "s.producer.1.sent").open("a") as fh:
+        fh.write("G 6 5\n")
+    for said, code_wanted in ((4, 0), (5, 0), (6, 1)):
+        receipts_transcript(tmp_path, registered=said)
+        code, out = run(tmp_path)
+        assert code == code_wanted, out
+    assert "supervisor says 6 registered, the reports have 4" in out
+    with (tmp_path / "s.producer.1.sent").open("a") as fh:
+        fh.write("S 6\n")
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "more than one send without an answer (registration 6)" in out
+
+
+def test_unanswered_command_found_as_a_rejected_line(tmp_path):
+    with_receipts(tmp_path)._add(rejected_line()).write(tmp_path)
+    with (tmp_path / "s.producer.1.sent").open("a") as fh:
+        fh.write("S 6\n")
+    for said, code_wanted in ((2, 0), (3, 0), (4, 1)):
+        receipts_transcript(tmp_path, not_admitted=said,
+                            exit_line=RECEIPTS_EXIT.replace("9 inputs", "10 inputs"))
+        code, out = run(tmp_path)
+        assert code == code_wanted, out
+        assert code == 1 or "unanswered sends 1 (1 in the log)" in out
+    assert "supervisor says 4 commands not admitted, the reports have 2" in out
+
+
+def test_registration_answer_without_its_send(tmp_path):
+    with_receipts(tmp_path, registration(1, 1, 0, 1) + cited(1, 1, ACCEPTED, 1) + ["H 2 0 2"])
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "answer for registration 2 without its send" in out
+
+
+def test_old_record_without_the_admission_field_reads_as_before(tmp_path):
+    # Five fields (the classifier's record, and a producer without -R) next to a zero count line.
+    agreeing(tmp_path)
+    receipts_transcript(tmp_path, registered=0, not_stored=0, not_admitted=0,
+                        exit_line="exit: 8 inputs logged, 0 timer overruns, max force age 90 us, 0 refused messages")
+    code, out = run(tmp_path)
+    assert code == 0, out
+    assert "producer x1 sent 4, in-run 3, refused 0, no-run 1" in out
+    assert "log run 1: 3 commands, 4 force;" in out
+    assert "registrations" not in out and "supervisor receipts" not in out
+    receipts_transcript(tmp_path, registered=1, not_stored=0, not_admitted=0,
+                        exit_line="exit: 8 inputs logged, 0 timer overruns, max force age 90 us, 0 refused messages")
+    code, out = run(tmp_path)
+    assert code == 1
+    assert "supervisor says 1 registered, the reports have 0" in out

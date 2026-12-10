@@ -440,7 +440,7 @@ dropped_line_check() {  # <trace kind> <label>; sets `verdict`
         verdict="PASS ($label line $line of $name dropped: $(echo "$said" | head -1))"
     fi
 }
-for pair in "1 command" "3 force"; do
+for pair in "1 command" "2 rejected" "3 force"; do
     dropped_line_check $pair
     case "$verdict" in FAIL*) rc=1 ;; esac
     echo "dropped-line self-check: $verdict" | tee -a "$OUT/transcript.txt"

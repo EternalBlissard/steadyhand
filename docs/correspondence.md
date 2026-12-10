@@ -140,10 +140,29 @@ Outside the replay and the proofs:
     `make run-control` for every answer of the registration rule and of the admission rule,
     the order of their checks, the age at the limit and one above it, and when the registry
     is emptied.
-  - Not checked on the target: nothing registers a window there yet, and every target run
-    starts the supervisor with `-u` (receipts not required; its ready line and status reply
-    say so). The scenario harness passes `-u` for the fixture scenarios for good; the
-    launcher passes it until emg-resmgr registers its windows.
+  - Checked on the target by one scenario, `receipts` (`fixtures/scenario.cpp`), the only
+    target run whose supervisor requires receipts. The scripted producer (`producer -R`)
+    registers windows and cites them. Shown there, each answer read from the producer's own
+    record by its place in the script: admission Admitted, Missing, Unknown (evicted; never
+    issued; registered for an earlier session), Used, Expired and NotIncreasing; a command
+    with a good receipt that `step()` rejects still consumes it; registrations not stored for
+    a repeated hop number, a stamp in the future, a reader that is not the producer, a short
+    message and no run; a process named in no role is refused for both messages; commands
+    that cite no receipt, and their registrations, let the command deadline pass
+    (HOLD_SAFE, streak 0). `tests/check_senders.py` matches every command that was not
+    admitted to a `rejected` line of the step log, in order, and compares the supervisor's
+    three closing counts with the records.
+  - What `receipts` does not show: the producer there is one process named as producer and
+    as source at once, so it registers the windows it then cites. That source and producer
+    are independent processes is not shown until emg-resmgr registers the windows. Admission
+    Future and registration Exhausted cannot be provoked from outside and stay host-only.
+    A registration has no line in the step log: registrations are compared as totals, not
+    one by one. The reason a command was not admitted for is in the producer's record and
+    the supervisor's first-occurrence lines, not in the step log.
+  - Every other target run starts the supervisor with `-u` (receipts not required; its
+    ready line and status reply say so). The scenario harness passes `-u` for the other
+    fixture scenarios for good; the launcher passes it until emg-resmgr registers its
+    windows, so no run of the real pipeline checks a receipt yet.
   - `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are stand-ins, not measured.
   - A receipt shows that a fresh window was available to the producer. It does not show
     that the classifier computed its command from that window.

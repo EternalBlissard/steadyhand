@@ -1078,9 +1078,43 @@ void receiptEmptying() {
     }
 }
 
+// ---- one process in both roles: the scripted fixture of the target scenario `receipts` ----
+//
+// The fixture registers a window and cites it over one connection. This shows the rules'
+// answers for such a sender; it does not show that source and producer are independent.
+void bothRoles() {
+    Lifecycle lc;
+    lc.launcher = kLauncher;
+    rc::handle(lc, authorize(msg::Role::Producer, kProducer), kNow);
+    rc::handle(lc, authorize(msg::Role::ForceSource, kForceSrc), kNow);
+    rc::handle(lc, authorize(msg::Role::Source, kProducer), kNow);
+    rc::handle(lc, echoed(force(10, kNow, 50), 1), kNow);
+    expect(lc.producer.pid == kProducer && lc.source.pid == kProducer, "both roles: one pid is named in both");
+
+    // The registration comes first, so it is the message that binds the connection.
+    rc::Effects reg = rc::handle(lc, receipt(40, kNow, kProducer, kProducer, 5), kNow);
+    expect(reg.reply == ReplyKind::Ok && reg.registered == msg::Registered::Ok && reg.receiptId != 0 && !reg.input,
+           "both roles: the registration is stored");
+    rc::Effects fx = rc::handle(lc, citing(reg.receiptId, 1), kNow);
+    expectAdmitted(fx, 1, "both roles: the command citing it over the same connection");
+    expect(lc.producer.scoid == 5 && lc.source.scoid == 5, "both roles: both sessions are that one connection");
+
+    reg = rc::handle(lc, receipt(41, kNow, kProducer, kProducer, 5), kNow);
+    fx = rc::handle(lc, citing(reg.receiptId, 2), kNow);
+    expectAdmitted(fx, 2, "both roles: a second registration and command");
+    fx = rc::handle(lc, citing(reg.receiptId, 3), kNow);
+    expectRejected(lc, fx, msg::Admission::Used, "both roles: the same receipt again");
+
+    // A second connection of the same process is refused in either role.
+    expect(rc::handle(lc, receipt(42, kNow, kProducer, kProducer, 6), kNow).reply == ReplyKind::Refused &&
+               rc::handle(lc, citing(reg.receiptId, 4, kProducer, 6), kNow).reply == ReplyKind::Refused,
+           "both roles: a second connection of that process is refused for both messages");
+}
+
 }  // namespace
 
 int main() {
+    bothRoles();
     receiptRegistration();
     receiptAdmission();
     receiptEmptying();
