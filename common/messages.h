@@ -2,7 +2,7 @@
 // MsgSend to the supervisor's channel. The first 16 bits are the message type; values
 // start above _IO_MAX so they cannot be mistaken for QNX I/O messages.
 //
-// Direction of blocking sends: producer, force source and launcher send to the
+// Direction of blocking sends: producer, force source, EMG source and launcher send to the
 // supervisor. The supervisor never sends to any of them; it only replies.
 #pragma once
 
@@ -21,9 +21,11 @@ enum Type : std::uint16_t {
     kStatus = 0x5305,     // launcher: read-only snapshot for tests
     kQuit = 0x5306,       // launcher: write logs and exit
     kEvents = 0x5307,     // launcher: read-only batch of supervisor events from a cursor
+    kReceipt = 0x5308,    // source: register one window (a source receipt)
 };
 
-enum class Role : std::uint16_t { Producer = 1, ForceSource = 2 };
+// Source: the process that hands the EMG windows to the producer and registers them.
+enum class Role : std::uint16_t { Producer = 1, ForceSource = 2, Source = 3 };
 
 // Run lifecycle. Kept by the supervisor's wrapper, outside the proved state machine.
 enum class Run : std::uint16_t {
@@ -47,7 +49,20 @@ struct Command {
     std::uint32_t seq;         // strictly increasing within a producer session
     std::uint32_t gesture;
     std::uint32_t confidence;  // Q15
-    std::uint64_t receiptId;   // reserved for source receipts; not checked yet
+    std::uint64_t receiptId;   // the source receipt this command cites; 0: none
+};
+
+// What the supervisor made of the receipt a command cited. A receipt shows that a fresh
+// window was available to the producer, never that the producer used it.
+enum class Admission : std::uint8_t {
+    NotChecked = 0,     // receipts not required, no run, or the message had the wrong size
+    Admitted = 1,
+    Missing = 2,        // receiptId 0
+    Unknown = 3,        // never registered, evicted, or from an earlier run or session
+    Used = 4,           // cited before
+    Expired = 5,        // the window's newest sample is older than receiptMaxAgeMs
+    Future = 6,         // the window's newest sample is stamped after now
+    NotIncreasing = 7,  // not a later window than the last one cited
 };
 
 struct CommandReply {
@@ -55,7 +70,40 @@ struct CommandReply {
     Run run;
     std::uint16_t reply;  // steadyhand::Reply; None when no run is active
     std::uint8_t mode;    // steadyhand::Mode after this command
-    std::uint8_t pad[3];
+    Admission admission;  // anything but Admitted and NotChecked: the command was rejected
+    std::uint8_t pad[2];
+};
+
+// ---- Source receipts -----------------------------------------------------------------
+//
+// The source registers each window it hands to the producer; the supervisor answers at
+// once with an id, which the producer cites in the command it derives from that window.
+// The supervisor never calls back into the source and never waits on it.
+
+struct Receipt {
+    std::uint16_t type;  // kReceipt
+    std::uint16_t reserved;
+    std::int32_t readerPid;   // pid of the open the hop goes to, taken by the source from the kernel
+    std::uint64_t lastHop;    // global number of the window's newest hop; the window is hops
+                              // lastHop-3 .. lastHop
+    std::uint64_t newestNs;   // that hop's completedNs: when its last sample was produced
+};
+
+enum class Registered : std::uint16_t {
+    Ok = 0,
+    NoRun = 1,          // no run is active
+    NotProducer = 2,    // readerPid is not the authorized producer
+    NotIncreasing = 3,  // lastHop not above the last one registered in this source session
+    Future = 4,         // newestNs is after now
+    Malformed = 5,      // wrong message size
+    Exhausted = 6,      // no receipt id is left; ids are never reused
+};
+
+struct ReceiptReply {
+    std::uint64_t receiptId;  // 0: none
+    std::uint32_t runId;
+    Run run;
+    Registered result;
 };
 
 struct Force {
@@ -102,7 +150,7 @@ struct StatusReply {
     std::uint8_t mode;
     std::uint8_t origin;
     std::uint8_t startup;
-    std::uint8_t pad;
+    std::uint8_t receipts;           // 1: commands need a source receipt; 0: not required
     std::uint32_t target;
     std::uint32_t validStreak;
     std::uint32_t holdTicks;
@@ -189,6 +237,11 @@ struct EventsReply {
     EventEntry events[kEventBatchMax];
 };
 
+static_assert(sizeof(Command) == 24);
+static_assert(sizeof(CommandReply) == 12 && offsetof(CommandReply, admission) == 9);
+static_assert(sizeof(Receipt) == 24);
+static_assert(sizeof(ReceiptReply) == 16);
+static_assert(sizeof(StatusReply) == 88 && offsetof(StatusReply, receipts) == 11);
 static_assert(sizeof(EventCursor) == 8);
 static_assert(sizeof(EventEntry) == 24);
 static_assert(sizeof(EventsRequest) == 12);

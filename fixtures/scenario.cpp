@@ -299,7 +299,9 @@ pid_t startSupervisor(const std::string& name, const std::vector<std::string>& e
     gRequestNo = 0;
     gRequests = fopen((gOut + "/" + name + ".requests").c_str(), "w");
     if (gRequests != nullptr) setvbuf(gRequests, nullptr, _IOFBF, 1 << 16);
-    std::vector<std::string> args = {"supervisor", "-o", gOut + "/" + name};
+    // -u: the fixtures of these scenarios register no windows and cite no receipts, so the
+    // supervisor is told not to require them. Receipt admission is not exercised here.
+    std::vector<std::string> args = {"supervisor", "-u", "-o", gOut + "/" + name};
     args.insert(args.end(), extra.begin(), extra.end());
     const pid_t pid = spawn(args);
     gCoid = -1;

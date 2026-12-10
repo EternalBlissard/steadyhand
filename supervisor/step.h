@@ -5,7 +5,8 @@
 // that against traces generated from the model. Change both together.
 //
 // Not covered here or by the proofs: sender and session authentication, source
-// receipts, force freshness and the run-level FAILED latch, timer accuracy.
+// receipts (run_control.cpp; a command that fails admission arrives here as the input
+// Rejected), force freshness and the run-level FAILED latch, timer accuracy.
 #pragma once
 
 #include <cstdint>

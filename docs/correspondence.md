@@ -108,7 +108,8 @@ happens to its output.
 
 ### 1. Wrapper
 
-Files: `supervisor/wrapper.cpp`, `supervisor/run_control.cpp`, `supervisor/event_ring.cpp`.
+Files: `supervisor/wrapper.cpp`, `supervisor/run_control.cpp`, `supervisor/receipts.cpp`,
+`supervisor/event_ring.cpp`.
 
 Outside the replay and the proofs:
 
@@ -124,8 +125,28 @@ Outside the replay and the proofs:
 - Which message becomes which input kind, for example an authorized command of the wrong
   length becoming `rejected`.
 - The event ring and the launcher's read-only requests.
-- Source receipts are not built yet (task T5g). When they are, the admission of a command
-  on a receipt will sit here, and this section and `make coverage` must be redone.
+- Source receipts. Built in the supervisor: the source session registers each window
+  (`msg::Receipt`), the supervisor keeps at most `receiptCapacity` of them in a private
+  registry (`supervisor/receipts.cpp`, the oldest evicted first, ids never reused), and a
+  command is admitted only if it cites a registered, unused receipt whose window is at most
+  `receiptMaxAgeMs` old and later than the last one cited (`supervisor/run_control.cpp`).
+  A command that is not admitted becomes the input `rejected`, the same input as a
+  malformed command; `step()` and the model did not change for it, so the figures of
+  `make coverage` are the same. What `rejected` does in the model is the theorem
+  `rejected_gives_nothing`; that the wrapper produces it for the right commands is not
+  proved. Consequences of using the existing input: such a command does not use up its
+  sequence number, and its line in the step log carries no sequence number.
+  - Checked on the host only: `make receipts` (`tests/receipts_test.cpp`) for the registry,
+    `make run-control` for every answer of the registration rule and of the admission rule,
+    the order of their checks, the age at the limit and one above it, and when the registry
+    is emptied.
+  - Not checked on the target: nothing registers a window there yet, and every target run
+    starts the supervisor with `-u` (receipts not required; its ready line and status reply
+    say so). The scenario harness passes `-u` for the fixture scenarios for good; the
+    launcher passes it until emg-resmgr registers its windows.
+  - `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are stand-ins, not measured.
+  - A receipt shows that a fresh window was available to the producer. It does not show
+    that the classifier computed its command from that window.
 - Sequence numbers run out, as the header of `lean/Steadyhand/Bounds.lean` states: after a
   command with number 2^32 - 1 no later command of that session is valid, the supervisor
   falls back at the deadline, and only a session replacement restarts the numbers. No
@@ -134,8 +155,8 @@ Outside the replay and the proofs:
 Why: the wrapper has state the model does not have (identities, run id, clock readings),
 and it is not modelled.
 
-Checks that exist: `make run-control` (`tests/run_control_test.cpp`) and `make event-ring`
-(`tests/event_ring_test.cpp`) on the host. In the guest, `make scenarios`: the step log of
+Checks that exist: `make run-control` (`tests/run_control_test.cpp`), `make receipts`
+(`tests/receipts_test.cpp`) and `make event-ring` (`tests/event_ring_test.cpp`) on the host. In the guest, `make scenarios`: the step log of
 each audit run is replayed through the model (`lake exe tracecheck`), compared with what
 the senders recorded (`tests/check_senders.py`), and for the scenario `trace-order` with the
 kernel's own order of receives (`tests/check_order.py`, `docs/trace.md`). These are tests on

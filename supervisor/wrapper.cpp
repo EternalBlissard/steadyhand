@@ -1,6 +1,6 @@
 // Supervisor process: the QNX wrapper around the pure state machine in step.cpp.
 //
-//   supervisor [-o <output-prefix> [-n <records>]] [-e <entries>]
+//   supervisor [-o <output-prefix> [-n <records>]] [-e <entries>] [-u]
 //
 // With -o the run is an audit run: every step() input is kept in the step log, up to
 // <records> (default and upper limit kMaxRecords), and written at exit. Without -o it is a
@@ -22,6 +22,14 @@
 //   * the run lifecycle: no run until the force source has echoed the pending run id on
 //     a fresh force reading; stale or invalid force latches Failed until the launcher
 //     asks for a restart
+//   * source receipts: the source registers each window it hands to the producer and is
+//     answered at once with an id (the supervisor never calls the source and never waits
+//     for it); a command must cite a registered, unused, unexpired receipt for a later
+//     window than the last one cited, or step() gets the input Rejected in its place. A
+//     registration is not a step() input and has no line in the step log. A receipt shows
+//     that a fresh window was available, never that the producer used it. With -u receipts
+//     are not required: the receipt id of a command is not looked at, and the ready line
+//     and the status reply say so.
 // Those decisions are made in run_control.cpp, which has no QNX calls and is tested on
 // the host. This file decodes messages, asks the run control, applies what it returns
 // (calls step() when an input comes back, sends the reply) and records. It also owns the
@@ -42,8 +50,9 @@
 // If the step log fills, control continues unchanged; both files end with a line
 // INCOMPLETE, the trace checker rejects the file, and the exit status is a failure.
 //
-// Not done here yet: source receipts, the actuator rewarm after restart, kernel-trace
-// evidence, security policy. Timer overruns are counted, not compensated.
+// Not done here yet: the actuator rewarm after restart, kernel-trace evidence, security
+// policy. Timer overruns are counted, not compensated. A command that was not admitted
+// makes no entry in the event ring.
 #include <cerrno>
 #include <cstdarg>
 #include <cinttypes>
@@ -86,6 +95,15 @@ const char* const kRunNames[] = {"WAITING_FOR_FORCE", "RUNNING", "FAILED"};
 const char* const kFailNames[] = {"none",           "force stale",          "force sample order",
                                   "force timestamp in the future", "force out of range",
                                   "force message malformed"};
+// Indexed by msg::Admission and msg::Registered.
+const char* const kAdmissionNames[] = {"not checked", "admitted", "no receipt cited", "receipt unknown",
+                                       "receipt already used", "receipt expired",
+                                       "receipt's window stamped in the future",
+                                       "receipt's window not later than the last one cited"};
+const char* const kRegisteredNames[] = {"ok", "no run", "reader is not the producer",
+                                        "hop not above the last one registered",
+                                        "window stamped in the future", "message malformed",
+                                        "no receipt id left"};
 
 struct Record {
     bool reset;  // a new run starts here: the state machine was set to its initial state
@@ -117,6 +135,15 @@ struct Supervisor {
     std::uint32_t forceWaiting = 0;
     std::uint32_t lastWaitingForce = 0;
     std::uint32_t lastWaitingEcho = 0;
+
+    // Source receipts: counts for the exit line, and which reasons were already said (one
+    // bit per msg::Admission and msg::Registered value) so that a repeated reason cannot
+    // flood the output. No decision reads these.
+    std::uint32_t receiptsRegistered = 0;
+    std::uint32_t registrationsNotStored = 0;
+    std::uint32_t commandsNotAdmitted = 0;
+    std::uint32_t admissionSaid = 0;
+    std::uint32_t registeredSaid = 0;
 
     // Event ring and its reader limits. Written by note(), read only by onEvents().
     EventRing events;
@@ -226,6 +253,18 @@ void onCommand(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::C
     }
     msg::CommandReply reply{};
     reply.runId = s.lc.runId;
+    reply.admission = fx.admission;
+    if (fx.admission != msg::Admission::NotChecked && fx.admission != msg::Admission::Admitted) {
+        // The run control has turned the command into the input Rejected. Each reason is
+        // said the first time it occurs; all are counted.
+        ++s.commandsNotAdmitted;
+        const std::uint32_t bit = 1u << static_cast<unsigned>(fx.admission);
+        if ((s.admissionSaid & bit) == 0) {
+            s.admissionSaid |= bit;
+            say(s, "command not admitted: %s (receipt id %" PRIu64 "); later ones of this kind are only counted",
+                kAdmissionNames[static_cast<int>(fx.admission)], m.receiptId);
+        }
+    }
     if (fx.reply == rc::ReplyKind::NoRun) {
         ++s.commandsNoRun;
     } else if (fx.input) {
@@ -292,6 +331,34 @@ void onForce(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::For
     MsgReply(rcvid, EOK, &reply, sizeof reply);
 }
 
+// One window registration from the source, answered at once. Never a step() input.
+void onReceipt(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::Receipt& m) {
+    rc::RunEvent ev = eventFrom(rc::EventKind::Receipt, info);
+    ev.receipt = m;
+    const rc::Effects fx = rc::handle(s.lc, ev, nowNs());
+    if (fx.reply == rc::ReplyKind::Refused) {
+        refuse(s, rcvid, info, msg::kReceipt, "window registration");
+        return;
+    }
+    if (fx.registered == msg::Registered::Ok) {
+        ++s.receiptsRegistered;
+    } else {
+        ++s.registrationsNotStored;
+        const std::uint32_t bit = 1u << static_cast<unsigned>(fx.registered);
+        if ((s.registeredSaid & bit) == 0) {
+            s.registeredSaid |= bit;
+            say(s, "window registration not stored: %s; later ones of this kind are only counted",
+                kRegisteredNames[static_cast<int>(fx.registered)]);
+        }
+    }
+    msg::ReceiptReply reply{};
+    reply.receiptId = fx.receiptId;
+    reply.runId = s.lc.runId;
+    reply.run = s.lc.run;
+    reply.result = fx.registered;
+    MsgReply(rcvid, EOK, &reply, sizeof reply);
+}
+
 void onAuthorize(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::Authorize& m) {
     rc::RunEvent ev = eventFrom(rc::EventKind::Authorize, info);
     ev.authorize = m;
@@ -307,6 +374,8 @@ void onAuthorize(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg:
     if (m.role == msg::Role::Producer) {
         say(s, "producer session replaced: pid %d", static_cast<int>(m.pid));
         if (fx.input) feed(s, *fx.input);
+    } else if (m.role == msg::Role::Source) {
+        say(s, "source authorized: pid %d", static_cast<int>(m.pid));
     } else {
         say(s, "force source authorized: pid %d", static_cast<int>(m.pid));
     }
@@ -372,6 +441,7 @@ void onStatus(const Supervisor& s, rcvid_t rcvid) {
     r.mode = static_cast<std::uint8_t>(s.state.mode);
     r.origin = static_cast<std::uint8_t>(s.state.origin);
     r.startup = s.state.startup;
+    r.receipts = s.lc.receiptsRequired ? 1 : 0;
     r.target = s.state.target;
     r.validStreak = s.state.validStreak;
     r.holdTicks = s.state.holdTicks;
@@ -462,6 +532,7 @@ union Incoming {
     _pulse pulse;
     msg::Command command;
     msg::Force force;
+    msg::Receipt receipt;
     msg::Authorize authorize;
     msg::Simple simple;
     msg::EventsRequest events;
@@ -475,7 +546,8 @@ int main(int argc, char** argv) {
     bool audit = false;
     std::size_t capacity = kMaxRecords;
     std::size_t ringEntries = EventRing::kMaxCapacity;
-    for (int opt; (opt = getopt(argc, argv, "o:n:e:")) != -1;) {
+    bool receiptsRequired = true;
+    for (int opt; (opt = getopt(argc, argv, "o:n:e:u")) != -1;) {
         if (opt == 'o') {
             prefix = optarg;
             audit = true;
@@ -484,6 +556,8 @@ int main(int argc, char** argv) {
         } else if (opt == 'e') {
             if (!countOption('e', optarg, EventRing::kMinCapacity, EventRing::kMaxCapacity, ringEntries))
                 return EXIT_FAILURE;
+        } else if (opt == 'u') {
+            receiptsRequired = false;
         } else {
             return EXIT_FAILURE;
         }
@@ -493,6 +567,7 @@ int main(int argc, char** argv) {
     Supervisor s(ringEntries);
     s.startNs = nowNs();
     s.lc.launcher = static_cast<std::int32_t>(getppid());
+    s.lc.receiptsRequired = receiptsRequired;
     if (audit) {
         s.capacity = capacity;
         s.records.reserve(capacity);
@@ -525,8 +600,11 @@ int main(int argc, char** argv) {
     char logMode[64];
     if (audit) snprintf(logMode, sizeof logMode, "%zu records (audit run)", s.capacity);
     else snprintf(logMode, sizeof logMode, "none (demo run, not model-checked)");
-    say(s, "ready: channel %d, priority %d, tick %u ms, launcher pid %d, step log: %s", chid,
-        kSupervisorPriority, p::tickMs, static_cast<int>(s.lc.launcher), logMode);
+    say(s, "ready: channel %d, priority %d, tick %u ms, launcher pid %d, step log: %s, receipts: %s", chid,
+        kSupervisorPriority, p::tickMs, static_cast<int>(s.lc.launcher), logMode,
+        receiptsRequired ? "required" : "not required (-u)");
+    say(s, "receipts: at most %zu held, a window older than %u ms admits no command", rc::Receipts::kCapacity,
+        p::receiptMaxAgeMs);
     say(s, "event ring: %zu entries, at most %u per request, %u reads per tick", s.events.capacity(),
         msg::kEventBatchMax, kEventReadsPerTick);
 
@@ -562,6 +640,9 @@ int main(int argc, char** argv) {
             case msg::kForce:
                 onForce(s, rcvid, info, in.force);
                 break;
+            case msg::kReceipt:
+                onReceipt(s, rcvid, info, in.receipt);
+                break;
             // Launcher-only requests; the run control checks the sender.
             case msg::kAuthorize:
                 onAuthorize(s, rcvid, info, in.authorize);
@@ -588,6 +669,10 @@ int main(int argc, char** argv) {
     }
 
     timer_delete(timer);
+    // Not "exit: ...": the checkers read that prefix as the one closing line below.
+    say(s, "receipts at exit: %s, %u registered, %u registrations not stored, %u commands not admitted",
+        receiptsRequired ? "required" : "not required (-u)", s.receiptsRegistered, s.registrationsNotStored,
+        s.commandsNotAdmitted);
     if (audit) {
         say(s, "exit: %zu inputs logged%s, %" PRIu64 " timer overruns, max force age %u us, "
                "%u refused messages, %u event requests throttled",

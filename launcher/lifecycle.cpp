@@ -212,6 +212,8 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
     std::vector<std::string> args = {program(role)};
     switch (role) {
         case Role::Supervisor:
+            // -u: receipts not required, until emg-resmgr registers its windows (T5gc).
+            args.push_back("-u");
             if (auditRun(c)) args.insert(args.end(), {"-o", c.prefix});
             break;
         case Role::HandSim:

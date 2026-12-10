@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load measure-events measure-ladder starve-emg starve-trace
+.PHONY: params proofs trace coverage run-control receipts event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load measure-events measure-ladder starve-emg starve-trace
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -32,12 +32,19 @@ build/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h
 	$(CXX) $(CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
 
 build/run_control_test: tests/run_control_test.cpp supervisor/run_control.cpp supervisor/run_control.h \
-                        supervisor/step.h common/messages.h common/params.h
+                        supervisor/receipts.cpp supervisor/receipts.h supervisor/step.h common/messages.h common/params.h
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -o $@ tests/run_control_test.cpp supervisor/run_control.cpp
+	$(CXX) $(CXXFLAGS) -o $@ tests/run_control_test.cpp supervisor/run_control.cpp supervisor/receipts.cpp
 
 run-control: build/run_control_test         ## host tests for the supervisor's run control
 	./build/run_control_test
+
+build/receipts_test: tests/receipts_test.cpp supervisor/receipts.cpp supervisor/receipts.h common/params.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tests/receipts_test.cpp supervisor/receipts.cpp
+
+receipts: build/receipts_test               ## host tests for the supervisor's receipt registry
+	./build/receipts_test
 
 build/event_ring_test: tests/event_ring_test.cpp supervisor/event_ring.cpp supervisor/event_ring.h common/messages.h
 	mkdir -p build
@@ -157,9 +164,10 @@ QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build
 QNX_DEPS = common/messages.h common/params.h common/sched.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
+                      supervisor/receipts.cpp supervisor/receipts.h \
                       supervisor/event_ring.cpp supervisor/event_ring.h supervisor/step.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/event_ring.cpp supervisor/step.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/receipts.cpp supervisor/event_ring.cpp supervisor/step.cpp
 
 build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h hand-sim/telemetry.cpp hand-sim/telemetry.h $(QNX_DEPS)
 	mkdir -p build/qnx
@@ -206,7 +214,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace coverage run-control event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
+test-host: proofs trace coverage run-control receipts event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.

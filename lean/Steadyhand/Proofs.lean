@@ -128,6 +128,35 @@ What these do not state:
   (`releaseStreak_le_counterMax`, checked on the generated values 3 and 65535; the build
   fails if it stops holding). Nothing else depends on the value 3.
 
+## A rejected command gives nothing: proved; receipt admission itself is not
+
+The wrapper hands the model the input `rejected` for a command of the authorized producer
+that it did not admit: a malformed one, and one whose source receipt is missing, unknown,
+already used, expired, stamped in the future or for a window not later than the last one
+cited. This theorem says what that input can and cannot do in the model.
+
+`rejected_gives_nothing`: for every state `s` (reachable or not), with `t` the state after
+`step s .rejected`:
+
+- the command age, the last sequence number, the target and the joints of `t` are those of
+  `s`: nothing is refreshed, no sequence number is used up, the hand is not moved;
+- `t` is not `recovering`, and `t` is `active` only if `s` was: the input ends a recovery
+  attempt and never starts or completes one;
+- if `s` was `active`, `t` has no pending target change and a release count of 0;
+- the reply is `rejected`.
+
+What this does not state:
+
+- Nothing about admission. That the wrapper produces `rejected` exactly for the commands
+  named above is C++ code outside the model (`supervisor/run_control.cpp`), tested on the
+  host (`tests/run_control_test.cpp`) and not proved. The registry of receipts, their age
+  and the clock are not in the model at all.
+- Nothing about what a receipt is worth. A receipt records that the source registered a
+  window; no theorem and no test says the classifier computed its command from that window.
+- The hold timer, the last force reading and the startup flag are not in the statement
+  (they are unchanged as well, but that is not claimed here).
+- It is one step. A later tick still ages the command and moves the joints as usual.
+
 ## Exclusions and audit
 
 These are statements about `step` only. They say nothing about the QNX wrapper,
@@ -135,10 +164,11 @@ timers, the compiler, the simulator or the classifier. What is outside for each 
 and how much of `step.cpp` the trace replay runs, is written down in `docs/correspondence.md`.
 
 `make proofs` (`tests/check_proofs.py`) fails if any Lean source uses `sorry`, or if one of
-the thirteen audited theorems depends on an axiom other than `propext`, `Classical.choice`
-and `Quot.sound`. Ten are in this file (`force_cap`, `crossing_tick`, `reachable_fresh`,
+the fourteen audited theorems depends on an axiom other than `propext`, `Classical.choice`
+and `Quot.sound`. Eleven are in this file (`force_cap`, `crossing_tick`, `reachable_fresh`,
 `active_only_by_streak`, `held_target_change`, `streak_counts_valid`, `attempt_broken`,
-`active_after_streak`, `pending_count_sound`, `held_target_change_trace`) and three are in
+`active_after_streak`, `pending_count_sound`, `held_target_change_trace`,
+`rejected_gives_nothing`) and three are in
 `Bounds.lean` (`limits_below_counterMax`, `reachable_bounded`, `step_fits`). The audited
 list is `lean/Audit.lean`.
 -/
@@ -1188,5 +1218,35 @@ example :
 example :
     (stateAfter [.command 1 1 30000, .command 2 1 30000, .command 3 1 30000, .force 200,
       .command 4 2 30000, .command 5 2 30000, .command 6 2 30000]).target = 2 := by decide
+
+/-! ## A rejected command gives nothing -/
+
+/-- The input `rejected` (a command the wrapper did not admit: malformed, or failed
+    source-receipt admission) refreshes nothing, uses up no sequence number, moves nothing,
+    never leaves the state `recovering`, never makes it `active`, and in `active` clears a
+    pending target change. For every state. Admission itself is outside the model. -/
+theorem rejected_gives_nothing (s : State) :
+    (step s .rejected).1.ticksSinceValid = s.ticksSinceValid ∧
+    (step s .rejected).1.lastSeq = s.lastSeq ∧
+    (step s .rejected).1.target = s.target ∧
+    (step s .rejected).1.joints = s.joints ∧
+    (step s .rejected).1.mode ≠ .recovering ∧
+    ((step s .rejected).1.mode = .active → s.mode = .active) ∧
+    (s.mode = .active →
+      (step s .rejected).1.pendingTarget = none ∧ (step s .rejected).1.releaseStreak = 0) ∧
+    (step s .rejected).2.reply = .rejected := by
+  show (stepRejected s).1.ticksSinceValid = s.ticksSinceValid ∧
+    (stepRejected s).1.lastSeq = s.lastSeq ∧
+    (stepRejected s).1.target = s.target ∧
+    (stepRejected s).1.joints = s.joints ∧
+    (stepRejected s).1.mode ≠ .recovering ∧
+    ((stepRejected s).1.mode = .active → s.mode = .active) ∧
+    (s.mode = .active →
+      (stepRejected s).1.pendingTarget = none ∧ (stepRejected s).1.releaseStreak = 0) ∧
+    (mkOutput (stepRejected s).1 (stepRejected s).2.1 (stepRejected s).2.2).reply = .rejected
+  unfold stepRejected mkOutput
+  cases hm : s.mode
+  all_goals cases ho : s.origin
+  all_goals simp [State.clearPending, State.backToOrigin, hm, ho]
 
 end Steadyhand
