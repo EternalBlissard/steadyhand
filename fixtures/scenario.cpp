@@ -1570,6 +1570,11 @@ const std::uint64_t kFlatFrom = 5120, kFlatStep = 7680, kFlatTo = 10240, kFlatFi
 
 std::string replayFile() { return gBin + "/replay_p18.emg"; }
 std::string replayJoins() { return gBin + "/replay_p18.joins"; }
+// The second replay file, for launch-wrist-respawn only: rest, hand open, hand close, wrist
+// extension, rest. The wrist trial is samples [kWristFrom, kWristTo).
+std::string wristReplayFile() { return gBin + "/replay_p18_wrist.emg"; }
+std::string wristReplayJoins() { return gBin + "/replay_p18_wrist.joins"; }
+const std::uint64_t kWristFrom = 3 * kReplaySegment, kWristTo = 4 * kReplaySegment;
 std::string flatFile() { return gOut + "/flat.emg"; }
 
 // The first rest segment of the replay with a flat stretch in its middle: samples [0, 5120),
@@ -1624,6 +1629,8 @@ struct WinLine {
     bool overrun = false;     // G: reason
     bool flat = false;        // W: status
     long cls = -1;
+    long gesture = -1;        // W, sent: the gesture sent (last column)
+    long seq = -1;            // W, sent: the command's sequence number
 };
 
 std::vector<WinLine> readWindows(const std::string& path) {
@@ -1633,17 +1640,19 @@ std::vector<WinLine> readWindows(const std::string& path) {
     char line[256];
     while (fgets(line, sizeof line, f) != nullptr) {
         WinLine l;
-        char word[16] = "", cls[16] = "", conf[16] = "", seq[16] = "";
+        char word[16] = "", cls[16] = "", conf[16] = "", seq[16] = "", gesture[16] = "";
         if (sscanf(line, "O %llu %llu", &l.a, &l.openNs) == 2) {
             l.kind = 'O';
         } else if (sscanf(line, "G %llu %15s", &l.a, word) == 2) {
             l.kind = 'G';
             l.overrun = std::strcmp(word, "overrun") == 0;
-        } else if (sscanf(line, "W %llu %llu %llu %llu %llu %15s %15s %15s %15s %llu", &l.a, &l.lastHop, &l.firstSample,
-                          &l.nSamples, &l.source, word, cls, conf, seq, &l.ageUs) == 10) {
+        } else if (sscanf(line, "W %llu %llu %llu %llu %llu %15s %15s %15s %15s %llu %15s", &l.a, &l.lastHop, &l.firstSample,
+                          &l.nSamples, &l.source, word, cls, conf, seq, &l.ageUs, gesture) >= 10) {
             l.kind = 'W';
             l.flat = std::strcmp(word, "flat") == 0;
             if (!l.flat) l.cls = std::strtol(cls, nullptr, 10);
+            if (!l.flat) l.seq = std::strtol(seq, nullptr, 10);
+            if (!l.flat && gesture[0] != 0) l.gesture = std::strtol(gesture, nullptr, 10);
         } else {
             continue;  // a line cut short by the kill
         }
@@ -2369,6 +2378,344 @@ void launchKillRecover() {
                                                  num(static_cast<long>(firstB->firstSample)) + ")"
                                            : ", 2 has no window"));
     printf("scenario   info  launch-kill-recover classifier 2: %s\n", firstCommandTimes(lb, 0).c_str());
+}
+
+// One record of the supervisor's step log with its time (<prefix>.trace and .times, written by
+// writeLogs() in supervisor/wrapper.cpp when the supervisor exits): the fields
+// launch-wrist-respawn reads.
+struct StepLine {
+    int kind = -1;   // -1: an "R" line (a run starts); else InputKind
+    long a = 0, b = 0;   // command: seq, gesture; force: the reading
+    int mode = -1;
+    long target = -1, lastForce = -1;
+    int reply = 0;
+    unsigned long long timeUs = 0;
+};
+
+std::vector<StepLine> readSteps(const std::string& prefix) {
+    std::vector<StepLine> out;
+    const std::vector<std::string> trace = readLines(prefix + ".trace"), times = readLines(prefix + ".times");
+    for (std::size_t i = 0; i < trace.size(); ++i) {
+        StepLine t;
+        if (trace[i] != "R") {
+            long v[28];
+            const char* p = trace[i].c_str();
+            int n = 0;
+            for (; n < 28; ++n) {
+                char* end = nullptr;
+                v[n] = std::strtol(p, &end, 10);
+                if (end == p) break;
+                p = end;
+            }
+            if (n != 28) continue;  // the INCOMPLETE marker, or a line that is not a record
+            t.kind = static_cast<int>(v[0]);
+            t.a = v[1];
+            t.b = v[2];
+            t.mode = static_cast<int>(v[4]);
+            t.target = v[12];
+            t.lastForce = v[18];
+            t.reply = static_cast<int>(v[26]);
+            if (i < times.size()) sscanf(times[i].c_str(), "%llu", &t.timeUs);
+        }
+        out.push_back(t);
+    }
+    return out;
+}
+
+// The sent windows of one record whose source index lies in the wrist trial.
+std::vector<WinLine> wristWindows(const std::string& windowsFile) {
+    std::vector<WinLine> out;
+    for (const WinLine& w : readWindows(windowsFile))
+        if (w.kind == 'W' && !w.flat && w.source >= kWristFrom && w.source < kWristTo) out.push_back(w);
+    return out;
+}
+
+// The second replay file (rest, hand open, hand close, wrist extension, rest) on the real
+// pipeline under the launcher. Places come from the source index of the classifiers' W lines,
+// never from wall-clock time.
+//   Control: classifier 1 predicted hand close before the wrist trial, so in the trial it
+//   sends its wrist windows (class 5) as gesture 2 and the supervisor stays ACTIVE with target
+//   2 (classifier/hold.h).
+//   Then classifier 1 is killed inside the trial. Classifier 2 is a new process with no
+//   remembered gesture: it sends its wrist windows as gesture 0 (rest).
+// What the supervisor then does with the grip is recorded, not required: this is a known and
+// accepted limit, and the scenario shows it as it is. Required only: a target that changed
+// to rest did so after at least releaseStreak commands of classifier 2.
+void launchWristRespawn() {
+    const std::string name = "launch-wrist-respawn";
+    const long kControlWindows = 10;
+    const std::uint64_t kLatestKill = kWristFrom + 5120;   // 2.5 s into the wrist trial, in samples
+    Launched l;
+    startLauncher(l, name, {"-f", wristReplayFile(), "-j", wristReplayJoins(), "-o", gOut + "/" + name, "-s", "-c", "500"});
+    const std::string& log = l.logFile;
+    const std::string base = gOut + "/" + name + ".producer.";
+    const std::string win1 = base + "1.windows", win2 = base + "2.windows";
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0, "the pipeline the launcher started on the second replay file reaches ACTIVE",
+          active1 > 0 ? lineText(line) : "no such line");
+    if (active1 < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    // Wait for classifier 1's first window of the wrist trial (15 s into the file).
+    printf("scenario   -- waiting for classifier 1's first window of the wrist trial (sample %ld of the file, 15 s)\n",
+           static_cast<long>(kWristFrom));
+    std::vector<WinLine> wrist1;
+    for (const std::uint64_t start = nowMs(); nowMs() - start < 22000 && wrist1.empty(); sleepMs(20)) wrist1 = wristWindows(win1);
+    check(!wrist1.empty(), "classifier 1 scores a window of the wrist trial: the first wrist window scored in the guest",
+          wrist1.empty() ? "none in 22 s" : "source index " + num(static_cast<long>(wrist1[0].source)) + ", class " +
+                                                num(wrist1[0].cls) + ", sent as gesture " + num(wrist1[0].gesture));
+    if (wrist1.empty()) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    // Before it: hand-close windows sent as gesture 2.
+    long closeAs2 = 0, closeAll = 0;
+    for (const WinLine& w : readWindows(win1)) {
+        if (w.kind != 'W' || w.flat || w.source < 2 * kReplaySegment || w.source >= kWristFrom) continue;
+        ++closeAll;
+        if (w.cls == 2 && w.gesture == 2) ++closeAs2;
+    }
+    check(closeAs2 >= 10, "before the wrist trial classifier 1 sent hand-close windows as gesture 2",
+          num(closeAs2) + " of " + num(closeAll) + " window(s) of the hand-close trial are class 2, gesture 2");
+
+    // The join before the wrist trial leaves four hops without a command, so the supervisor
+    // has left ACTIVE by now and comes back with the first wrist commands. The control counts
+    // from the moment the launcher's newest status line is ACTIVE again.
+    sleepMs(50);
+    long lastStatus = -1;
+    std::string lastStatusLine;
+    for (const std::uint64_t start = nowMs(); nowMs() - start < 3000; sleepMs(10)) {
+        const std::vector<std::string> lines = readLines(log);
+        lastStatus = -1;
+        for (std::size_t i = 0; i < lines.size(); ++i)
+            if (lines[i].find("  status run=") != std::string::npos) {
+                lastStatus = static_cast<long>(i) + 1;
+                lastStatusLine = lines[i];
+            }
+        if (lastStatus > 0 && lastStatusLine.find("run=Running runId=1 mode=ACTIVE") != std::string::npos) break;
+    }
+    const bool activeInTrial = lastStatusLine.find("run=Running runId=1 mode=ACTIVE") != std::string::npos;
+    pthread_mutex_lock(&gCapturedLock);
+    const std::size_t capturedFrom = gCaptured.size();
+    pthread_mutex_unlock(&gCapturedLock);
+    const std::size_t controlFrom = wristWindows(win1).size();
+    check(activeInTrial, "inside the wrist trial the supervisor is ACTIVE in run 1",
+          lineText(lastStatusLine) + "; " + num(static_cast<long>(controlFrom)) + " wrist window(s) of classifier 1 by then");
+    if (!activeInTrial) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    // Control, before any kill.
+    for (const std::uint64_t start = nowMs(); nowMs() - start < 3000; sleepMs(10)) {
+        wrist1 = wristWindows(win1);
+        if (static_cast<long>(wrist1.size()) >= static_cast<long>(controlFrom) + kControlWindows) break;
+    }
+    pthread_mutex_lock(&gCapturedLock);
+    const std::string controlOut = gCaptured.substr(capturedFrom);
+    pthread_mutex_unlock(&gCapturedLock);
+    long control = 0, controlHeld = 0;
+    for (std::size_t i = controlFrom; i < wrist1.size(); ++i) {
+        ++control;
+        if (wrist1[i].cls == 5 && wrist1[i].gesture == 2) ++controlHeld;
+    }
+    long wristAll1 = 0, wristHeld1 = 0;
+    for (const WinLine& w : wrist1) {
+        ++wristAll1;
+        if (w.cls == 5 && w.gesture == 2) ++wristHeld1;
+    }
+    check(control >= kControlWindows && controlHeld == control,
+          "control: at least 10 wrist windows of classifier 1 while ACTIVE, every one class 5 and sent as gesture 2",
+          num(controlHeld) + " of " + num(control) + " in the control; " + num(wristHeld1) + " of " + num(wristAll1) +
+              " wrist window(s) of classifier 1 so far are class 5 sent as gesture 2");
+    long statusInControl = 0, statusAsWanted = 0;
+    for (std::size_t at = 0; at < controlOut.size();) {
+        std::size_t end = controlOut.find('\n', at);
+        if (end == std::string::npos) break;  // a line still being written
+        const std::string one = controlOut.substr(at, end - at);
+        at = end + 1;
+        if (one.compare(0, 8, "@status ") != 0) continue;
+        ++statusInControl;
+        if (one.find("\"runId\":1,\"run\":\"Running\"") != std::string::npos && one.find("\"mode\":\"ACTIVE\"") != std::string::npos &&
+            one.find("\"target\":2,") != std::string::npos)
+            ++statusAsWanted;
+    }
+    const long changedInControl = waitForLine(log, "  status run=", 0, &line, lastStatus);
+    check(statusInControl >= 1 && statusAsWanted == statusInControl && changedInControl == -1,
+          "control: every status line in that time is run 1 Running, ACTIVE, target 2 (the grip is kept through wrist extension)",
+          num(statusAsWanted) + " of " + num(statusInControl) + " @status line(s)" +
+              (changedInControl == -1 ? ", no status change in the launcher's log" : "; status changed: " + lineText(line)));
+
+    // The kill, inside the wrist trial.
+    const std::uint64_t killAt = wrist1.back().source;
+    if (killAt >= kLatestKill) {
+        check(false, "the kill comes no later than 2.5 s into the wrist trial",
+              "classifier 1's newest window is at sample " + num(static_cast<long>(killAt - kWristFrom)) + " of the trial, limit 5120");
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    std::string spawnLine;
+    waitForLine(log, "spawn classifier 1 pid ", 0, &spawnLine);
+    const long clf1 = numberAfter(spawnLine, "spawn classifier 1 pid ");
+    printf("scenario   -- kill request for classifier 1 of run 1, its newest window at sample %ld of the wrist trial\n",
+           static_cast<long>(killAt - kWristFrom));
+    expectFaultctl({"kill-classifier", "1", "1"}, "accepted", 0, "the launcher accepts the kill of classifier 1 in run 1");
+    std::string endedLine, leftLine, spawn2Line, auth2Line, active2Line;
+    const long ended = waitForLine(log, "classifier 1 pid " + num(clf1) + " ended (signal 9)", 1000, &endedLine, lastStatus);
+    check(ended > 0, "the launcher reports the end of classifier 1", ended > 0 ? lineText(endedLine) : "no such line");
+    const long left = waitForLine(log, "  status run=", 2000, &leftLine, ended, "mode=ACTIVE");
+    check(left > 0 && leftLine.find("run=Running runId=1") != std::string::npos,
+          "the supervisor leaves ACTIVE after the kill and run 1 stays Running (the mode it enters is printed, not required)",
+          left > 0 ? lineText(leftLine) : "never left ACTIVE");
+    const long spawn2 = waitForLine(log, "spawn classifier 2 pid ", 2000, &spawn2Line, ended);
+    const long clf2 = numberAfter(spawn2Line, "spawn classifier 2 pid ");
+    const long auth2 = waitForLine(log, "authorize producer: classifier 2 pid " + num(clf2) + ": ok", 1000, &auth2Line, spawn2);
+    check(spawn2 > 0 && auth2 > 0 && clf2 > 0 && clf2 != clf1, "the launcher starts classifier 2 and authorizes it as the producer",
+          auth2 > 0 ? lineText(auth2Line) : "spawn: " + lineText(spawn2Line));
+
+    // Classifier 2's first window.
+    WinLine first2;
+    for (const std::uint64_t start = nowMs(); nowMs() - start < 3000 && first2.kind == 0; sleepMs(10))
+        for (const WinLine& w : readWindows(win2))
+            if (w.kind == 'W' && first2.kind == 0) first2 = w;
+    const bool firstInTrial = first2.kind == 'W' && first2.source >= kWristFrom && first2.source < kWristTo;
+    check(firstInTrial && first2.cls == 5 && first2.gesture == 0,
+          "classifier 2's first window lies inside the wrist trial, is class 5 and is sent as gesture 0 (rest)",
+          first2.kind != 'W' ? "no window in 3 s"
+                             : "sample " + num(static_cast<long>(first2.source) - static_cast<long>(kWristFrom)) +
+                                   " of the trial, class " + num(first2.cls) + ", sent as gesture " + num(first2.gesture));
+    if (first2.kind == 'W')
+        printf("scenario   info  launch-wrist-respawn classifier 2's first W line: hops %ld to %ld, source index %ld, class %ld, seq %ld, gesture %ld\n",
+               static_cast<long>(first2.a), static_cast<long>(first2.lastHop), static_cast<long>(first2.source), first2.cls,
+               first2.seq, first2.gesture);
+    const long active2 = waitForLine(log, "mode=ACTIVE", 4000, &active2Line, auth2);
+    check(active2 > 0 && active2Line.find("run=Running runId=1") != std::string::npos,
+          "the supervisor is ACTIVE again in run 1 with classifier 2",
+          active2 > 0 ? lineText(active2Line) : "not ACTIVE again in 4 s");
+
+    // Let classifier 2 play the rest of the wrist trial: until its first window after it.
+    bool pastTrial = false;
+    for (const std::uint64_t start = nowMs(); nowMs() - start < 7000 && !pastTrial; sleepMs(20))
+        for (const WinLine& w : readWindows(win2))
+            if (w.kind == 'W' && (w.source >= kWristTo || w.source < kWristFrom)) pastTrial = true;
+    check(pastTrial, "classifier 2 plays the wrist trial to its end", pastTrial ? "a window after the trial is in its record" : "none in 7 s");
+    const std::vector<WinLine> wrist2 = wristWindows(win2);
+    long wrist2AsRest = 0, wrist2Class5 = 0;
+    for (const WinLine& w : wrist2) {
+        if (w.cls == 5) ++wrist2Class5;
+        if (w.cls == 5 && w.gesture == 0) ++wrist2AsRest;
+    }
+    check(!wrist2.empty() && wrist2AsRest == wrist2Class5 && wrist2Class5 >= 10,
+          "every wrist window (class 5) of classifier 2 is sent as gesture 0",
+          num(wrist2AsRest) + " of " + num(wrist2Class5) + " class 5 window(s); " + num(static_cast<long>(wrist2.size())) +
+              " window(s) of the trial in all");
+
+    printf("scenario   -- SIGTERM to the launcher: stop request\n");
+    const std::uint64_t stopAt = nowMs();
+    const int rc = finishLauncher(l, SIGTERM, 2000);
+    check(rc == 0, "the launcher exits 0 within 2 s", "exit " + num(rc) + " after " + num(static_cast<long>(nowMs() - stopAt)) + " ms");
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+
+    // The whole log, now complete.
+    long requests = 0, kills = 0, spawns = 0, classifierSpawns = 0, others = 0;
+    for (const std::string& one : readLines(log)) {
+        if (one.find("  request: ") != std::string::npos && one.find("request: stop") == std::string::npos) {
+            ++requests;
+            if (one.find("request: kill-classifier") != std::string::npos) ++kills;
+        }
+        if (one.find("  spawn ") != std::string::npos) ++spawns;
+        if (one.find("  spawn classifier ") != std::string::npos) ++classifierSpawns;
+        if (one.find("restart sent") != std::string::npos || one.find("runId=2") != std::string::npos ||
+            one.find("run=Failed") != std::string::npos ||
+            one.find("request: freeze") != std::string::npos || one.find("request: noise") != std::string::npos ||
+            one.find("request: flatline") != std::string::npos || one.find("request: flood") != std::string::npos)
+            ++others;
+    }
+    check(requests == 1 && kills == 1 && classifierSpawns == 2 && spawns == 5 && others == 0,
+          "whole log: one request, the kill; two classifiers; no restart, no run 2, no failure, no sensor fault, no freeze",
+          num(requests) + " request(s), " + num(kills) + " kill(s), " + num(classifierSpawns) + " classifier spawn(s) of " +
+              num(spawns) + ", " + num(others) + " line(s) of the other kinds");
+
+    // The step log: the grip before the wrist trial, and what became of it under classifier 2.
+    const std::vector<StepLine> steps = readSteps(gOut + "/" + name);
+    std::size_t replaced = steps.size();   // the session replacement that made classifier 2 the producer
+    long runs = 0, replacements = 0;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        if (steps[i].kind == -1) ++runs;
+        if (steps[i].kind == 4) {
+            ++replacements;
+            replaced = i;   // the last one
+        }
+    }
+    bool gripBefore = false;
+    long forceBefore = -1, targetBefore = -1;
+    for (std::size_t i = 0; i < replaced && i < steps.size(); ++i) {
+        if (steps[i].kind == -1) continue;
+        if (steps[i].mode == kActive && steps[i].target == 2 && steps[i].lastForce > static_cast<long>(p::holdThreshold)) gripBefore = true;
+        forceBefore = steps[i].lastForce;
+        targetBefore = steps[i].target;
+    }
+    check(runs == 1 && replacements == 2 && gripBefore,
+          "step log: one run, two session replacements, and before the second the supervisor was ACTIVE with target 2 and a force above holdThreshold",
+          num(runs) + " run(s), " + num(replacements) + " replacement(s); at the second: target " + num(targetBefore) + ", force " +
+              num(forceBefore) + " (holdThreshold " + num(static_cast<long>(p::holdThreshold)) + ")");
+
+    // Release, recorded. Commands of classifier 2 are the command inputs after the replacement.
+    long commands = 0, commandsAtChange = -1, seqAtChange = -1, targetAfter = targetBefore, forceAfter = -1, lowest = -1;
+    unsigned long long replacedUs = replaced < steps.size() ? steps[replaced].timeUs : 0, changeUs = 0, belowUs = 0;
+    long commandsAtBelow = -1;
+    for (std::size_t i = replaced + 1; i < steps.size(); ++i) {
+        const StepLine& t = steps[i];
+        if (t.kind == -1) continue;
+        if (t.kind == 1) ++commands;
+        if (commandsAtChange < 0 && t.target != targetBefore) {
+            commandsAtChange = commands;
+            seqAtChange = t.kind == 1 ? t.a : -1;
+            targetAfter = t.target;
+            changeUs = t.timeUs;
+        }
+        if (commandsAtBelow < 0 && t.lastForce <= static_cast<long>(p::holdThreshold)) {
+            commandsAtBelow = commands;
+            belowUs = t.timeUs;
+        }
+        if (lowest < 0 || t.lastForce < lowest) lowest = t.lastForce;
+        forceAfter = t.lastForce;
+    }
+    // Was the command that changed the target one of classifier 2's wrist windows?
+    std::string changedOn = "";
+    if (seqAtChange > 0) {
+        for (const WinLine& w : readWindows(win2))
+            if (w.kind == 'W' && w.seq == seqAtChange)
+                changedOn = std::string(w.source >= kWristFrom && w.source < kWristTo ? ", a window of the wrist trial" : ", a window after the wrist trial") +
+                            " (source index " + num(static_cast<long>(w.source)) + ", class " + num(w.cls) + ", sent as gesture " + num(w.gesture) + ")";
+    }
+    if (commandsAtChange < 0) {
+        printf("scenario   info  launch-wrist-respawn release: the target did not change after classifier 2 became the producer: still %ld"
+               " after %ld command(s); force at the end %ld, lowest %ld (holdThreshold %ld)\n",
+               targetBefore, commands, forceAfter, lowest, static_cast<long>(p::holdThreshold));
+    } else {
+        printf("scenario   info  launch-wrist-respawn release: target %ld -> %ld at command %ld of classifier 2 (seq %ld%s), %ld ms after"
+               " classifier 2 became the producer; force %s; force at the end %ld, lowest %ld (holdThreshold %ld; supervisor's"
+               " stamps, QEMU guest times)\n",
+               targetBefore, targetAfter, commandsAtChange, seqAtChange, changedOn.c_str(),
+               static_cast<long>((changeUs - replacedUs) / 1000ull),
+               commandsAtBelow < 0 ? "never at or below holdThreshold"
+                                   : ("at or below holdThreshold after " + num(commandsAtBelow) + " command(s), " +
+                                      num(static_cast<long>((belowUs - replacedUs) / 1000ull)) + " ms after")
+                                         .c_str(),
+               forceAfter, lowest, static_cast<long>(p::holdThreshold));
+    }
+    const bool toRest = commandsAtChange >= 0 && targetAfter == 0;
+    check(!toRest || commandsAtChange >= static_cast<long>(p::releaseStreak),
+          "if the target changed to rest, classifier 2 had at least releaseStreak commands answered before (a target that did not change is no failure)",
+          toRest ? "changed to rest at command " + num(commandsAtChange) + " of classifier 2, releaseStreak " +
+                       num(static_cast<long>(p::releaseStreak))
+                 : (commandsAtChange < 0 ? std::string("the target did not change") : "the target changed to " + num(targetAfter) + ", not to rest"));
 }
 
 // A launcher killed with SIGKILL leaves its four children running. The next launcher, given
@@ -4188,6 +4535,7 @@ const Entry kScenarios[] = {
     {"emg-fault", emgFault},
     {"load-alone", loadAlone},
     {"launch-starve", launchStarve},
+    {"launch-wrist-respawn", launchWristRespawn},
 };
 
 }  // namespace

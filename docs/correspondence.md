@@ -197,4 +197,16 @@ for any sequence of commands.
 
 Checks that exist: `make classifier` (`tests/classifier_test.cpp`), `make model-parity` and
 `make model-parity-qnx` for the classifier's own arithmetic. The respawn during wrist
-extension as a scenario in the guest: not checked.
+extension is a scenario in the guest, `launch-wrist-respawn` (in `make check`), on a second
+replay file with one wrist-extension trial after hand close
+(`data/sample/replay_p18_wrist.emg`). Checked there: the first classifier sends its wrist
+windows (class 5) as gesture 2 and the supervisor stays ACTIVE with target 2; after a kill
+inside the trial the respawned classifier's first window is class 5 sent as gesture 0, and so
+is every wrist window after it; run 1 goes on and is ACTIVE again; and if the target then
+changed to rest, at least `releaseStreak` commands of the new classifier came before. Only
+recorded, not required: whether the grip is released, when, and after how many commands. As
+seen on 2026-12-10 in the QEMU guest, three runs of three: the target went from 2 to rest at
+the new classifier's command 8 (its first commands are spent on the recovery to ACTIVE), 568
+to 573 ms after it became the producer, and the force was at or below `holdThreshold` about
+0.1 s later. Not checked: a respawn in the first or last 0.5 s of the trial, other
+participants, the page during the trial.

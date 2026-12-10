@@ -274,7 +274,7 @@ rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pid
 # binaries' directory and the plain files of /dev/shmem (the previous run's logs).
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR; rm -f /dev/shmem/* 2>/dev/null; true" || exit 2
 "${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,faultctl,scenario,cpu-load} \
-    "$ROOT"/data/sample/replay_p18.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
+    "$ROOT"/data/sample/replay_p18.{emg,joins} "$ROOT"/data/sample/replay_p18_wrist.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {
     echo "# steadyhand first-loop transcript"
@@ -387,6 +387,8 @@ if compgen -G "$OUT/*.windows" >/dev/null; then
         case "$(basename "$f")" in
             clf-flatline.*) continue ;;
             launch-sensor-faults.*) continue ;;
+            # The second replay file, with the wrist-extension trial; both classifiers.
+            launch-wrist-respawn.*) flags=(--emg "$ROOT/data/sample/replay_p18_wrist.emg" --sidecar "$ROOT/data/sample/replay_p18_wrist.json") ;;
             clf-replay.*) flags+=(--require-wrap --require-rewind) ;;
         esac
         result="$(python3 "$ROOT/tests/check_classifier_windows.py" "${flags[@]}" "$f" 2>&1)" || rc=1
