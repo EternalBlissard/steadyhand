@@ -320,8 +320,9 @@ On two earlier boots of the same day the same 1000 sleeps were 0.5 to 1.3 ms and
   starvation load are in "Under the starvation load: all quantities" below.
 - Resolution of the stamps: see the clock table. The timer behind the tick and behind
   hand-sim's sleep is as late as the sleep figures show.
-- A freeze of the whole guest (up to 439 ms was seen on Dec 9) shows in these figures only if
-  the guest's clock runs on through it. That was not examined.
+- A freeze of the guest (on Dec 9 one of 214 ms was seen on both CPUs, and pauses of up to
+  439 ms on CPU 0 alone) shows in these figures only if the guest's clock runs on through
+  it. That was not examined.
 - The supervisor's stamp is taken when it handles an input, not when the message or pulse
   arrived. Time an input waited before the supervisor ran is inside force age (the sample
   carries its own timestamp) and outside the command stamps.
@@ -1782,8 +1783,11 @@ Notes to the rows:
   was made in a flood was the record of a refused request: no change of mode fell in a flood.
   What kind of entry a `lost` range held cannot be read from the range, and the page is told of
   every range.
-- **Guest stalls.** The whole guest has been seen to stand still on a host short of memory:
-  up to 439 ms on Dec 9, and 0.1 to 1.5 s is the range `CLAUDE.md` gives. Such a stall is
+- **Guest stalls.** The guest has been seen to stand still on a host short of memory. The
+  Dec 9 probe logs show one freeze of 214 ms on both CPUs at once, and pauses of 204, 271
+  and 439 ms on CPU 0's probe alone, with nothing beside them on CPU 1 (see "The
+  disturbances"). `CLAUDE.md` gives 0.1 to 1.5 s for the whole guest; the logs read here
+  support no whole-guest figure above 214 ms. Such a stall is
   longer than `forceMaxAgeMs` and fails the run. The limit is not raised to cover it: the run
   is kept with its logs, said to be a stall, and run again, and it never counts as a pass.
 
