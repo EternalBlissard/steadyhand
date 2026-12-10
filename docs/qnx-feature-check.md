@@ -20,7 +20,7 @@ under the developer's own SDP install and login.
 | Kernel trace capture | Yes | `tracelogger -n 1 -f t.kev` in the guest wrote a 23 kB file |
 | Trace reading on the host | Yes | host `traceprinter -f t.kev` printed the header and 1,359 lines |
 | Security policy compiler | Yes | host `secpolcompile` compiled a two-line policy to a 240-byte binary |
-| Security policy use in the guest | Not checked | The image was built with `--policy=none`; `libsecpol.so.1` and `secpolmonitor` are present. `secpolgenerate` and `secpolpush` were not found in this image |
+| Security policy use in the guest | Not enforced (probed Dec 10, read-only) | Image built with `--policy=none` and `--secpol=no`: no `/proc/boot/secpol.bin`, no `secpolpush` in the guest, so nothing is pushed to the kernel. `pidin -f an_` shows type `-` for all 22 processes (type id 0 from `DCMD_PROC_INFO`); `on -T classifier_t /proc/boot/echo hello` fails with `on: Unable to open policy file /proc/boot/secpol.bin: No such file or directory`; `secpol_open(NULL, 0)` gives `ENOENT`; `secpolmonitor -apu` reported nothing in 3 s on the idle guest. Present in the guest: `libsecpol.so.1`, `secpolmonitor`, `on` (has `-T`). Present only in the SDP on the host: `secpolpush`, `secpol`, `secpolgenerate`, `secpollaunch`, `pam_secpol.so`. Enforcement needs a policy file and `secpolpush` in the image and a push at boot: an image rebuild, not done (owner's decision) |
 
 ## Observations
 
