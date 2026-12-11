@@ -244,3 +244,93 @@ refuses a second run because the report exists.
   no figure is a hardware or real-time figure, and no latency is reported.
 - Checks for this task: `make check-host` only (host tests). `make check` with the QNX guest
   was not run; nothing the guest runs was changed.
+
+## Addition: the exported weights
+
+Task T3g. Written 2026-12-11, from the owner's decision of 2026-12-10. This section is added
+after the Protocol, the Results and the Limits above; none of their text is changed by it.
+
+### Protocol of the addition (fixed before the second read of session 3)
+
+**This addition departs from the Protocol above in two places, by the owner's decision of
+2026-12-10.** The Protocol says: "Once any session 3 metric has been seen, nothing is changed
+and nothing is rerun", and "Only the new entry point `ml/modal_final_eval.py::final` may read
+session 3". The addition is a second read of session 3 through a second entry point. It is the
+last read. **T3e's session 3 figures were already known when this was written**, among them
+participant 18's: 0.837 in the headline row, 0.869 in the "more data" row. So this is not a
+blind evaluation in the sense the first one was; what is fixed in advance here is the model,
+the windows, the code path and the metrics.
+
+**The commit order is the evidence**, as before: the commit that adds this section contains
+this file and nothing else, and it comes before every commit that adds code able to do this
+read and before the run.
+
+#### What is evaluated
+
+- **One model, no training**: the weights that ship, as they stand in `common/model.h`
+  (participant 18, trained on session 1 by the export job; `kWeightsSha256`
+  `7ab77e38c668f9af90b1d557c07bdc654ceae87649ff528fd4798d6426ed70b7`). `kMean`, `kStd` and the
+  six weight arrays are taken from the header as `export_model.read_header()` returns them.
+  Nothing is trained or fitted; `train.train_mlp` is not called. The job refuses unless the
+  header names participant 18 and training session 1, and unless the SHA-256 of the weight
+  arrays it received equals `kWeightsSha256`. The report records that hash.
+- **The same windows as T3e scored for this person**: participant 18, session 3, the six
+  gestures of `GESTURES` in `ml/train.py` in that class order, all 7 trials, every complete
+  window. **Expected count**: 6 gestures × 7 trials × 97 windows = 4,074. A different count is
+  reported as found, not corrected.
+- **Choice of this task (not worded by the owner): the read is of one stored file**,
+  `final_eval/features/s3_p18.npz` on the Modal Volume `steadyhand`, which T3e's `extract_eval`
+  wrote on 2026-12-10. No other file of session 3 is opened: no `.emg` recording, no other
+  participant, no new feature extraction.
+- **Choice of this task: the scores come from a numpy float32 forward pass**, the one the C++
+  classifier is checked against (`reference_scores` in `tests/check_model_parity.py`):
+  `train.preprocess` with the header's `kMean` and `kStd`, two ReLU layers, softmax; the class
+  is the largest score, the confidence is that score. Row by row, not through torch. A host
+  test holds the new function to `reference_scores` bit for bit on synthetic rows.
+
+#### What is reported
+
+One row, for participant 18: windows, accuracy, balanced accuracy, recall by class, share of
+windows at confidence ≥ 0.6, accuracy there, share of all windows that are wrong and confident,
+and the confusion matrix (`train.summarise`). T3e's three participant-18 rows are quoted next
+to it for comparison only. No interpretation beyond the numbers; the difference to T3e's
+retrained model is stated as two figures and not explained.
+
+#### Dry run first, on session 2 in place of session 3
+
+The same code runs on the stored file `features/s2_p18.npz`. It must give **4,074 windows and
+accuracy 0.9921 (4,042 windows correct)**, the figure in the comment of `common/model.h`. If it
+does not, the task stops there and session 3 is not read.
+
+#### Run once, nothing changed afterwards
+
+- The session 3 read of this addition is run **once**. The new entry point refuses when its own
+  report (`reports/final_evaluation_exported.json`) exists on the Volume; the refusal comes
+  before any file of session 3 is opened. A restart is allowed only for a technical failure
+  before any session 3 metric was produced, and is recorded.
+- This is the **last read of session 3**. No further addition follows this one.
+- Nothing is tuned afterwards, as in the Protocol above: `common/model.h`, `classifier/` and
+  everything the guest runs stay as they are whatever the result.
+- T3e's entry point `final`, its refusal and its report `reports/final_evaluation.json` are not
+  touched. The guard in `ml/dataset.py` is not changed or widened: session 3 is still reachable
+  only as an evaluation session, with the confirmation word, from `ml/final_eval.py` and
+  `ml/modal_final_eval.py`.
+- Before the session 3 command is run, the committed addition and the dry-run line are shown
+  to the owner, and the run waits for the owner's go.
+- The session 3 features, the per-window predictions and the report stay on the Modal Volume.
+  Nothing of session 3 enters this repository; the local copy of the report goes under
+  `build/ml/` (ignored).
+
+#### Commands
+
+From the repository root, in this order:
+
+```
+make check-host
+modal run ml/modal_final_eval.py::exported_dry_run --save build/ml/final_eval_exported_dry_run.json
+modal run ml/modal_final_eval.py::exported_final --confirm session-3-once --save build/ml/final_evaluation_exported.json
+```
+
+Modal, CPU only: one container of 1 CPU and 2 GB per command. No GPU. App ids, start and end
+times and the container size are recorded with the results. `make check` (the QNX guest part)
+is not run for this task: nothing the guest runs is changed.
