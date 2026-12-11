@@ -1861,7 +1861,8 @@ None VOID, none REFUSED, no run Failed. Host swap in use 3 MB at every reading.*
 Every figure in this section is a QEMU guest time on a laptop, taken from the guest's
 `CLOCK_MONOTONIC`. None is a hardware figure, none is a worst case, and no limit is chosen
 here: `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are as they were, both still marked
-PROVISIONAL in `common/params.toml`.
+PROVISIONAL in `common/params.toml`. (That was the state on the day of the series. Both have
+since been set as chosen values: "Limits chosen", "Source receipts".)
 
 ### How it was measured
 
@@ -2024,8 +2025,8 @@ After a load on Dec 11: 50 of the 849 samples are the first window after each lo
 - 3f counts registrations of the one source session. Only one classifier read `/dev/emg` in
   these runs; a second reader with `-R` semantics does not exist.
 - The limits of the baseline and load sections hold here too.
-- No limit is chosen from this section. The two values go to the owner as entries L10 and L11
-  (T5ifa); applying them is T5ifb.
+- No limit is chosen in this section. On the day of the series the two values went to the
+  owner for a decision; what was decided is in "Limits chosen", "Source receipts".
 
 ## Limits chosen (2026-12-10)
 
@@ -2082,7 +2083,59 @@ Not covered by any margin above:
   at another rate, from several senders, or together with the CPU load.
 - Refused requests are not throttled: each costs the supervisor a ring entry and a log line.
 - Why the guest's and the host's clocks move against each other.
-- The first window a classifier sends after a 2000 ms load is about 2 s old when sent.
+- The first window a classifier sends after a 2000 ms load is about 2 s old when sent. Since
+  the window registration is in the pipeline its command is refused as expired (see "Source
+  receipts" below). The classifier still sends it; nothing on the sender's side skips it.
 - The kernel was traced under the CPU load only, not under the event flood.
 - Execution time. Every limit is a limit on elapsed time by the guest's or the host's clock;
   none says anything about a supervisor that is not scheduled.
+
+### Source receipts (2026-12-11)
+
+The project owner set the two source-receipt limits on 2026-12-11, a day after the limits
+above and on other series. Each keeps the value it already had; what is new is that each is
+now a chosen value with its margin written here. What the margins rest on, and no more than
+this: QEMU guest times on one laptop on one day; two series with the window registration in
+the pipeline (baseline and starvation load), five valid runs of 120 s each, one boot of the
+guest per series; 3 MB of host swap in use at every reading. "Largest" is the largest value
+seen in the 21013 admitted commands of those runs, never a worst case, and nothing here is a
+claim about hardware. The figures are those of "Source receipts: age at admission and registry
+depth", tables 3e and 3f.
+
+| Limit, where it lives | Value | Largest figure seen that bears on it (section) | Margin |
+|---|---|---|---|
+| `receiptMaxAgeMs`, `common/params.toml` | 100 ms | Receipt age at admission (3e), admitted commands: 6.59 ms between loads, 5.54 ms baseline, 3.36 ms after a load. On the other side, the ages the limit has to refuse: the first command after each 2000 ms load, 1953.2 to 2002.7 ms, 50 of 50 answered `receipt expired`, none admitted. | Above the admitted ages: 100 / 6.59 = 15.2 times, 93.41 ms to spare. Below the refused ones: 1953.2 - 100 = 1853.2 ms under the youngest, which is 19.5 times the limit. |
+| `receiptCapacity`, `common/params.toml` | 16 receipts | Receipts behind at admission (3f): 0 for every one of the 21013 admitted commands and for the 50 expired ones. `receipt unknown` 0. Registrations not stored 0 in all 10 runs. | No admitted command needed more than the newest receipt. The age limit bounds what can be needed: a window is registered every 50 ms hop, so at most 100 / 50 + 1 = 3 receipts are not yet expired at one moment; 16 / 3 = 5.3 times. 16 receipts are 16 x 50 = 800 ms of windows. |
+
+Notes to the rows:
+
+- **`receiptMaxAgeMs`, the comparison.** It is strict: a receipt is expired when its age is
+  above the limit, so an age of exactly 100 ms is admitted and 1 ns more is not. The host test
+  of the run control has both cases (`tests/run_control_test.cpp`).
+- **What a refusal does.** A command that is not admitted becomes the input `rejected`, the
+  same input as a malformed command; `docs/correspondence.md` says what that input does. The
+  limit fails no run.
+- **The old first window after a load.** The window a classifier held while it was kept off
+  its CPU for 2000 ms is refused by this limit and by nothing else. The classifier still sends
+  it; nothing on the sender's side skips it. The scenarios also saw a first window 0.97 to
+  1.00 s old after a 1000 ms freeze of the classifier (scenario figures, the classifier's own
+  age, seven runs): the limit lies about 870 ms below the youngest of those.
+- **`receiptCapacity`, what it decides.** With more places than receipts that can be
+  unexpired, the capacity does not decide whether a command is admitted. It decides only how
+  an old citation is answered: `receipt expired` while the receipt is still held, `receipt
+  unknown` once it has been evicted. Both are refusals.
+- **What the age is.** It is computed from two readings of the guest's clock in two processes
+  (emg-resmgr when the window's last hop is complete, the supervisor when it handles the
+  command). The time a command waits for the supervisor counts into it.
+
+Not covered by these two margins:
+
+- Ages between 6.59 ms and 1953 ms. None was seen in the two series, so no run shows how a
+  window that is 60 or 150 ms old fares; only the host test stands at the boundary.
+- Any load shape other than 2000 ms at FIFO 15 on CPU 1.
+- The event-request flood, the ladder and the starvation trace: none was run again with the
+  registration in the pipeline.
+- More than one reader of `/dev/emg`. The registry held the receipts of one source session
+  with one classifier reading.
+- Where a command came from. A receipt shows that a fresh window was available to the
+  producer, not that the command was computed from it.

@@ -1,8 +1,8 @@
 # Supervisor parameters: the single source for the Lean model and the C++ twin.
 # Edit here, then run `python3 common/gen_params.py`. Do not edit the generated files.
 #
-# PROVISIONAL: only tickMs, deadlineTicks, recoverN, startupN and forceMaxAgeMs are agreed
-# values. The rest are stand-ins until target measurements exist.
+# PROVISIONAL: only tickMs, deadlineTicks, recoverN, startupN, forceMaxAgeMs, receiptMaxAgeMs
+# and receiptCapacity are agreed values. The rest are stand-ins until target measurements exist.
 #
 # All quantities are natural numbers. Confidence is Q15 (0 .. 32767). Joint angles and
 # forces are fixed-point units defined by the simulator.
@@ -90,9 +90,9 @@ doc = "Wrapper only, not in the model. Largest force value the sensor can report
 [[param]]
 name = "receiptMaxAgeMs"
 value = 100
-doc = "Wrapper only, not in the model. PROVISIONAL, not measured (T5if). A command citing a source receipt whose window ended longer ago than this is rejected. Strict: expired when age > limit."
+doc = "Wrapper only, not in the model. Margin: docs/qemu-timing.md, Limits chosen. A command citing a source receipt whose window ended longer ago than this is rejected. Strict: expired when age > limit."
 
 [[param]]
 name = "receiptCapacity"
 value = 16
-doc = "Wrapper only, not in the model. PROVISIONAL, not measured (T5if). Source receipts the supervisor holds; the oldest is evicted when full."
+doc = "Wrapper only, not in the model. Margin: docs/qemu-timing.md, Limits chosen. Source receipts the supervisor holds; the oldest is evicted when full."

@@ -221,9 +221,10 @@ Outside the replay and the proofs:
     line and status reply say so): the scenario harness passes `-u` for the fixture
     scenarios for good, and in the `clf-*` scenarios emg-resmgr runs without `-R`, so the
     classifier cites id 0 there and admission is not exercised.
-  - `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are stand-ins. What they are compared
-    with was measured on 2026-12-11 (`docs/qemu-timing.md`, "Source receipts: age at admission
-    and registry depth"); no value has been chosen from it yet.
+  - `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are chosen values. What they are
+    compared with was measured on 2026-12-11 (`docs/qemu-timing.md`, "Source receipts: age at
+    admission and registry depth"); the margins are written in the same document, "Limits
+    chosen", under "Source receipts".
   - A receipt shows that a fresh window was available to the producer. It does not show
     that the classifier computed its command from that window: the classifier is handed the
     id with the hop and may cite it for any command.

@@ -53,10 +53,10 @@ inline constexpr std::uint32_t forceMaxAgeMs = 100;
 // Wrapper only, not in the model. Largest force value the sensor can report.
 inline constexpr std::uint32_t forceSensorMax = 1023;
 
-// Wrapper only, not in the model. PROVISIONAL, not measured (T5if). A command citing a source receipt whose window ended longer ago than this is rejected. Strict: expired when age > limit.
+// Wrapper only, not in the model. Margin: docs/qemu-timing.md, Limits chosen. A command citing a source receipt whose window ended longer ago than this is rejected. Strict: expired when age > limit.
 inline constexpr std::uint32_t receiptMaxAgeMs = 100;
 
-// Wrapper only, not in the model. PROVISIONAL, not measured (T5if). Source receipts the supervisor holds; the oldest is evicted when full.
+// Wrapper only, not in the model. Margin: docs/qemu-timing.md, Limits chosen. Source receipts the supervisor holds; the oldest is evicted when full.
 inline constexpr std::uint32_t receiptCapacity = 16;
 
 }  // namespace steadyhand::params
