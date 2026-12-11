@@ -101,9 +101,10 @@ When the state file says every task of the gate is done:
 
 1. Before the gate's check: the laptop was restarted that day, no other agent session or editor
    window is working, and `free -m` shows swap nearly empty and more than 2 GB available. Start
-   the guest fresh (`make guest-down`, `make guest-up`). Reason: with memory exhausted the whole
-   guest was seen to stand still for 0.1 to 1.5 s, which fails runs on `forceMaxAgeMs`
-   (suspected cause, Dec 9; write the `free -m` line into the gate log row).
+   the guest fresh (`make guest-down`, `make guest-up`). Reason: with memory exhausted the guest
+   was seen to stand still, once whole for 214 ms and CPU 0 alone for up to 439 ms (Dec 9 probe
+   logs), which fails runs on `forceMaxAgeMs` (suspected cause; write the `free -m` line into
+   the gate log row).
 2. Run `make check` and keep the report. A red whose supervisor log shows the ticks themselves
    stopping is a guest stall: keep the logs, say so, rerun. It never counts as a pass.
 3. Start one helper agent on Opus 5.5 to build the gate report page (an Artifact). It reads only:
