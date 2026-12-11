@@ -230,7 +230,9 @@ refuses a second run because the report exists.
 - Participant 18's figures are for models trained in this job. The exported weights in
   `common/model.h` were not evaluated on session 3: the export job's output is not kept in the
   repository, and the dry run shows that a retraining can differ from it by one window on
-  session 2. Nothing here was measured on the QNX target or through the C++ classifier.
+  session 2. Nothing here was measured on the QNX target or through the C++ classifier. Added
+  2026-12-11: the exported weights were evaluated on session 3 afterwards, as a named second
+  read; see "Addition: the exported weights" at the end of this file.
 - Session 3 was converted from the raw files on 2026-11-21 together with sessions 1 and 2
   (mechanical conversion; its summary of peak amplitudes and flat channels was written then).
   That the "never read" rule held before this task rests on the code guards and the project's
@@ -334,3 +336,77 @@ modal run ml/modal_final_eval.py::exported_final --confirm session-3-once --save
 Modal, CPU only: one container of 1 CPU and 2 GB per command. No GPU. App ids, start and end
 times and the container size are recorded with the results. `make check` (the QNX guest part)
 is not run for this task: nothing the guest runs is changed.
+
+### Results of the addition
+
+Run once on 2026-12-11 with the commands above, at commit b05cd72 (the protocol of the
+addition is bd61844, before it). The owner saw the committed addition and the dry-run line and
+gave the go before the session 3 command. Nothing was changed between the dry run and the run,
+and nothing after it.
+
+| Row (participant 18) | Windows | Accuracy | Balanced accuracy | rest | hand open | hand close | pinch | point | wrist extension |
+|---|---|---|---|---|---|---|---|---|---|
+| **Exported weights** (`common/model.h`, trained on session 1) → session 3 | 4,074 | 0.838 | 0.838 | 1.000 | 0.826 | 0.872 | 0.532 | 0.907 | 0.892 |
+| Exported weights → session 2 (dry run of the addition) | 4,074 | 0.992 | 0.992 | 1.000 | 1.000 | 0.985 | 0.981 | 0.999 | 0.988 |
+| For comparison, T3e headline (retrained, 1 → 3) | 4,074 | 0.837 | 0.837 | 1.000 | 0.825 | 0.872 | 0.523 | 0.907 | 0.892 |
+| For comparison, T3e more data (retrained, 1 and 2 → 3) | 4,074 | 0.869 | 0.869 | 1.000 | 0.773 | 0.884 | 0.791 | 0.882 | 0.885 |
+| For comparison, T3e dry run (retrained, 1 → 2) | 4,074 | 0.992 | 0.992 | 1.000 | 1.000 | 0.985 | 0.978 | 1.000 | 0.988 |
+
+Exported weights on session 3: 3,415 of 4,074 windows correct, accuracy 0.8382. The window
+count is the expected one. Every class has 679 windows, so balanced accuracy and accuracy are
+the same figure.
+
+| Row | Share of windows at confidence ≥ 0.6 | Accuracy there | Wrong and confident (share of all windows) |
+|---|---|---|---|
+| Exported weights → session 3 | 0.966 | 0.849 | 0.146 |
+| Exported weights → session 2 (dry run) | 0.996 | 0.994 | 0.006 |
+
+Confusion matrix, exported weights on session 3. Rows are the true gesture, columns the
+predicted one, counts are windows.
+
+| true \ predicted | rest | hand open | hand close | pinch | point | wrist extension |
+|---|---|---|---|---|---|---|
+| rest | 679 | 0 | 0 | 0 | 0 | 0 |
+| hand open | 60 | 561 | 4 | 26 | 0 | 28 |
+| hand close | 74 | 0 | 592 | 0 | 13 | 0 |
+| pinch | 38 | 8 | 17 | 361 | 2 | 253 |
+| point | 63 | 0 | 0 | 0 | 616 | 0 |
+| wrist extension | 54 | 2 | 0 | 17 | 0 | 606 |
+
+Dry run of the addition (session 2 in place of session 3), passed before session 3 was read:
+4,074 windows, 4,042 correct, accuracy 0.9921, the figure in the comment of `common/model.h`.
+
+The jobs. All times UTC, 2026-12-11. Modal, CPU only, no GPU; one container of 1 CPU and 2 GB
+each. The times are the function's own; container start-up is not in them, and they are not
+billing figures.
+
+| Job | Modal app | Started | Ended | Evaluation in the container | Task |
+|---|---|---|---|---|---|
+| Dry run | `ap-gKkbq4by9fG7z7ERwYTSfM` | 09:56:36 | 09:56:47 | 09:56:45 to 09:56:45 | `ta-01M9J8H5CN6SVMS8X022Y0J0ER` |
+| Session 3 | `ap-8UOOVb8b1VUytR9Y6c7Lr3` | 10:00:22 | 10:00:35 | 10:00:29 to 10:00:31 | `ta-01M9J8QZCDG212D98TPJ0VMKPR` |
+
+The session 3 job ran once and was not restarted. Software in the container: numpy 2.1.3,
+Python 3.12.6; torch was not imported. File read: `final_eval/features/s3_p18.npz` (features
+stored as float32). The report records `kWeightsSha256`
+`7ab77e38c668f9af90b1d557c07bdc654ceae87649ff528fd4798d6426ed70b7`, equal to the SHA-256 of the
+weight arrays the container received and to the header's (`python3 ml/export_model.py --check`
+exits 0). Reports on the Modal Volume `steadyhand`: `reports/final_evaluation_exported.json`
+and `reports/final_eval_exported_dry_run.json`. None of this is in the repository.
+
+### Limits of the addition
+
+- One model, one person, 4,074 overlapping windows from 42 trials (97 from each 5 s trial).
+  They are far fewer independent observations. No confidence interval was computed.
+- The scores are a numpy forward pass on the host-side arrays of the header, on stored
+  features. This was not scored through the C++ classifier and not on the QNX target.
+- T3e's session 3 figures, participant 18's among them, were known before this addition was
+  written.
+- The difference to T3e's retrained model for this person (0.838 against 0.837) is stated, not
+  examined.
+- The run-once rule rests on the report file on the Volume; removing that file would allow
+  another run. The file is there after the run. The refusal itself was not exercised: a second
+  start of the session 3 command was not made.
+- The order "addition first" is shown by commit order and commit times in this repository and
+  by the job times above, not by a third party.
+- Checks for this task: `make check-host` only (592 host tests passed). `make check` with the
+  QNX guest was not run; nothing the guest runs was changed.
