@@ -2,7 +2,9 @@
 window, a target change, a Failed run, a void run and records that disagree; and a run under
 the starvation load: the three classes at a load window's edges, a gap across a load, and the
 load records that refuse a run; and a run under the event-request flood: the same classes from
-the flooder's own lines, the flood records that refuse a run, table F with a lost range."""
+the flooder's own lines, the flood records that refuse a run, table F with a lost range; and the
+supervisor's `c` lines (receipt age and receipts behind per command): tables 3e and 3f, a record
+without them, and `c` lines that are damaged or do not fit the log."""
 import subprocess
 import sys
 from pathlib import Path
@@ -53,11 +55,18 @@ class Made:
         self.trace.append(trace_line(0, target=self.target))
         self.times.append(f"{us} -1")
 
-    def command(self, us, seq, last_hop, age=700, target=None, event=-1):
+    def command(self, us, seq, last_hop, age=700, target=None, event=-1, c=None):
+        """c: (admission number, receipt ageUs, receipts behind) for a `c` line in .meas; an
+        admission other than 0 and 1 makes the log's input a rejected one."""
         if target is not None:
             self.target = target
         self.generation += 1
-        self.trace.append(trace_line(1, seq=seq, target=self.target, event=event))
+        if c is not None and c[0] not in (0, 1):
+            self.trace.append(trace_line(2, target=self.target))
+        else:
+            self.trace.append(trace_line(1, seq=seq, target=self.target, event=event))
+        if c is not None:
+            self.meas.append(f"c {seq} {c[0]} {c[1]} {c[2]}")
         self.times.append(f"{us} -1")
         self.windows.append(f"W {last_hop - 3} {last_hop} 0 409 0 sent 1 30000 {seq} {age} 1")
         self.sent += [f"S {seq}", f"A {seq} run 1 0"]
@@ -629,6 +638,127 @@ def test_series_report_under_the_flood_has_the_class_tables_and_table_f(tmp_path
     assert "| run1 | in a flood | 1 | 3 | 3 | 1 | 3 | 1 | 1 | 1 | 1 | 1 | 5 | 0 | 1 | 2 | 1 | 0 |" in md
     assert "| all 2 valid runs under the flood | whole run | 2 | 6 | 6 | 2 | 6 | 2 | 4 | 2 | 2 | 4 | 10 | 2 | 6 | 10 | 2 | 2 |" in md
     assert " load" not in md.replace("the load's", "")   # no word of the starvation load in a flood report
+    for t in titles:
+        if "host's memory" not in t:
+            assert "QEMU guest times on a laptop" in t, t
+
+
+# ---------------------------------------------------------------------------------------
+# The supervisor's `c` lines: receipt age at admission (3e) and receipts behind (3f)
+
+def receipt_run():
+    """Six commands: four admitted (ages 900, 1100, 1000, 1200; behind 0, 0, 1, 0), one whose
+    receipt had expired (age 1990000, behind 0) and one whose receipt was not found."""
+    made = Made()
+    made.force(1000, 1, reset=True)
+    made.command(12000, 1, last_hop=4, c=(1, 900, 0))
+    made.command(62000, 2, last_hop=5, c=(1, 1100, 0))
+    made.command(112000, 3, last_hop=6, c=(1, 1000, 1))
+    made.command(162000, 4, last_hop=7, c=(5, 1990000, 0))
+    made.command(212000, 5, last_hop=8, c=(3, 0, 0))
+    made.command(262000, 6, last_hop=9, c=(1, 1200, 0))
+    made.force(271000, 2)
+    return made
+
+
+def test_receipt_ages_and_receipts_behind_of_a_run(tmp_path):
+    run = mr.load_run(receipt_run().write(tmp_path / "run1"), 10000)
+    assert [(x[2], x[3], x[4], x[5]) for x in run.receipts] == [
+        (1, 1, 900, 0), (2, 1, 1100, 0), (3, 1, 1000, 1), (4, 5, 1990000, 0), (5, 3, 0, 0), (6, 1, 1200, 0)]
+    assert [x[0] for x in run.receipts][:2] == [START_NS + 12000 * 1000, START_NS + 62000 * 1000]
+    assert all(x[1] is None for x in run.receipts) and run.receipt_per_load == []
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    md = (tmp_path / "report.md").read_text()
+    titles = [line for line in md.splitlines() if line.startswith("**")]
+    assert sum(t.startswith("**3e Receipt age at admission") for t in titles) == 1
+    assert sum(t.startswith("**3e Answers to every command input") for t in titles) == 1
+    assert sum(t.startswith("**3f Receipts behind at admission") for t in titles) == 1
+    assert not any(t.startswith("**3e Per ") for t in titles)
+    # 3e: the admitted commands only, the expired one's age is not among them.
+    assert "| run1 | 4 | 900 | 1000 | 1200 | 1200 | 1200 |" in md
+    # answers: commands, the eight answers by number, the ages of the expired.
+    assert "| run1 | 6 | 0 | 4 | 0 | 1 | 0 | 1 | 0 | 0 | 1990000 |" in md
+    assert "| all 1 valid runs | 6 | 0 | 4 | 0 | 1 | 0 | 1 | 0 | 0 | 1990000 |" in md
+    # 3f: admitted, behind 0, behind 1, largest, largest among found and not admitted, unknown.
+    assert "| run1 | 4 | 3 | 1 | 1 | 0 | 1 |" in md
+
+
+def test_a_record_without_c_lines_reads_as_before(tmp_path):
+    run = mr.load_run(small_run().write(tmp_path / "run1"), 10000)
+    assert run.receipts is None
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "3e" not in r.stdout and "3f" not in r.stdout and "eceipt" not in (tmp_path / "report.md").read_text()
+    assert mr.read_meas(mr.find_prefix(tmp_path / "run1"))[1][0] == (1, 100)   # tests/stall_cases.py reads this way
+
+
+def c_refused(tmp_path, change):
+    made = receipt_run()
+    change(made)
+    try:
+        mr.load_run(made.write(tmp_path / "run1"), 10000)
+    except mr.Refused as e:
+        return str(e)
+    return None
+
+
+def test_c_lines_that_are_damaged_or_do_not_fit_the_log_are_refused(tmp_path):
+    def at(made, seq):
+        return next(i for i, line in enumerate(made.meas) if line.startswith(f"c {seq} "))
+
+    def damage(text):
+        def change(made):
+            made.meas[at(made, 3)] = text
+        return change
+
+    assert c_refused(tmp_path / "ok", lambda made: None) is None
+    for n, text in enumerate(["c 3 1 1000", "c 3 1 1000 1 7", "c 3 1 -5 1", "c 3 one 1000 1", "c 3 8 1000 1", "c"]):
+        assert "not `c <seq> <admission> <ageUs> <behind>`" in c_refused(tmp_path / f"d{n}", damage(text)), text
+    assert "`c` lines" in c_refused(tmp_path / "less", lambda made: made.meas.pop(at(made, 6)))
+    assert "does not fit command input 3" in c_refused(tmp_path / "seq", damage("c 9 1 1000 1"))
+    # A command the log has as a command cannot have been answered expired, and the other way round.
+    assert "does not fit command input 3" in c_refused(tmp_path / "kind", damage("c 3 5 1000 1"))
+    assert "says admitted" in c_refused(tmp_path / "back", lambda made: made.meas.__setitem__(at(made, 4), "c 4 1 1000 0"))
+
+
+def receipt_loaded_run(first_after=(5, 1995000, 0)):
+    """The load of loaded_run() (30000 to 50000 us); the first command after it cites the window
+    held through the load."""
+    made = Made()
+    made.force(1000, 1, reset=True)
+    made.command(12000, 1, last_hop=4, c=(1, 900, 0))        # between loads
+    made.command(31000, 2, last_hop=5, c=(1, 2500, 1))       # in the load
+    made.force(50001, 2)
+    made.command(51000, 3, last_hop=6, c=first_after)        # after the load
+    made.command(70000, 4, last_hop=7, c=(1, 1000, 2))       # after the load
+    made.force(1050001, 3)
+    made.command(1051000, 5, last_hop=8, c=(1, 1100, 0))     # between loads again
+    return made
+
+
+def test_receipts_under_the_load_go_to_classes_and_each_load_gets_a_row(tmp_path):
+    run = mr.load_run(write_loaded(receipt_loaded_run(), tmp_path / "run1"), 10000)
+    assert [x[1] for x in run.receipts] == ["between", "in", "after", "after", "between"]
+    # load, expired in or after it, their ages, the first command after its end: answer, age, stamp
+    assert run.receipt_per_load == [[1, 1, "1995000", "receipt expired", 1995000, 1000]]
+    write_loaded(receipt_loaded_run(first_after=(1, 1995000, 0)), tmp_path / "run2", name="load2")
+    r = subprocess.run([sys.executable, str(SCRIPT), "--tick-ms", "10", str(tmp_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert ("receipts: 1 of 1 loads with exactly one command answered `receipt expired` in or up to 1000 ms "
+            "after it; first command after a load admitted: none") in r.stdout
+    assert ("receipts: 0 of 1 loads with exactly one command answered `receipt expired` in or up to 1000 ms "
+            "after it (not: load 1); first command after a load admitted: load 1") in r.stdout
+    md = (tmp_path / "report.md").read_text()
+    titles = [line for line in md.splitlines() if line.startswith("**")]
+    for _, text in mr.CLASSES:
+        assert any(t.startswith(f"**{mr.RECEIPT_AGE}; {text}. ") for t in titles), text
+    assert any(t.startswith("**3e Per load: ") for t in titles)
+    assert "| run1 | in a load | 1 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | - |" in md
+    assert "| run1 | after a load (the 1000 ms after its end) | 2 | 0 | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 1995000 |" in md
+    assert "| run1 | 1 | 1 | 1995000 | receipt expired | 1995000 | 1000 |" in md
+    # 3f, run1 after a load: one admitted, 2 behind; the expired one was found, 0 behind.
+    assert "| run1 | after a load (the 1000 ms after its end) | 1 | 0 | 0 | 1 | 2 | 0 | 0 |" in md
     for t in titles:
         if "host's memory" not in t:
             assert "QEMU guest times on a laptop" in t, t

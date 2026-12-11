@@ -43,10 +43,14 @@ void onTick(Lifecycle& lc, Effects& fx, std::uint64_t now) {
 // checks and step() say, and the last cited hop is raised to its window, so a receipt
 // that turns out expired or out of order cannot be tried again and cannot be followed by
 // an earlier window.
-msg::Admission admit(Lifecycle& lc, std::uint64_t receiptId, std::uint64_t now) {
+//
+// fx.receiptAgeNs and fx.receiptsBehind are written for the measurement lines only; no
+// branch here or anywhere else reads them.
+msg::Admission admit(Lifecycle& lc, Effects& fx, std::uint64_t receiptId, std::uint64_t now) {
     if (receiptId == 0) return msg::Admission::Missing;
     ReceiptEntry* const entry = lc.receipts.find(receiptId);
     if (entry == nullptr) return msg::Admission::Unknown;
+    fx.receiptsBehind = lc.receipts.newestId() - entry->id;
     if (entry->used) return msg::Admission::Used;
 
     entry->used = true;
@@ -56,6 +60,7 @@ msg::Admission admit(Lifecycle& lc, std::uint64_t receiptId, std::uint64_t now) 
         lc.lastCitedHop = entry->lastHop;
     }
     if (entry->newestNs > now) return msg::Admission::Future;
+    fx.receiptAgeNs = now - entry->newestNs;
     if (now - entry->newestNs > kReceiptMaxAgeNs) return msg::Admission::Expired;
     if (!later) return msg::Admission::NotIncreasing;
     return msg::Admission::Admitted;
@@ -74,7 +79,7 @@ void onCommand(Lifecycle& lc, Effects& fx, const RunEvent& ev, std::uint64_t now
     Input in{};
     in.kind = InputKind::Rejected;  // authorized sender, unusable message or no admission
     if (ev.msgLen == sizeof m) {
-        if (lc.receiptsRequired) fx.admission = admit(lc, m.receiptId, now);
+        if (lc.receiptsRequired) fx.admission = admit(lc, fx, m.receiptId, now);
         if (fx.admission == msg::Admission::NotChecked || fx.admission == msg::Admission::Admitted) {
             in.kind = InputKind::Command;
             in.seq = m.seq;

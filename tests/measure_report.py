@@ -9,7 +9,11 @@ A run directory holds host.txt (written by qnx/measure.sh: the host's `free -m` 
 and after the run) and the records of one audit run of the launcher under one prefix:
 
     <p>.trace <p>.times        the supervisor's step log (supervisor/wrapper.cpp)
-    <p>.meas                   `start <ns>`, then `<sampleSeq> <ageUs>` per force input
+    <p>.meas                   `start <ns>`, then `<sampleSeq> <ageUs>` per force input and, from a
+                               supervisor that writes them, `c <seq> <admission> <ageUs> <behind>`
+                               per command input, in the order of the step log, wherever in the
+                               file they stand (a .meas with no
+                               `c` line is an earlier series: read as before, no table 3e or 3f)
     <p>.force.1.meas           hand-sim's `M <sampleSeq> <timestampNs> <replyNs> <outcome>
                                <runId> <generation>` lines (hand-sim/main.cpp, -m)
     <p>.producer.<n>.sent      each classifier's send record (S and A lines)
@@ -31,8 +35,10 @@ Verdict of a run:
              started with); the limit of every run is printed. Listed, in no figure.
     REFUSED  the step log is INCOMPLETE or the records do not agree: the force sample numbers
              of .times, .meas and the M lines that say `run`; the command inputs of the log
-             and the windows the classifiers sent and had answered `run`. Listed, in no
-             figure. Nothing is repaired.
+             and the windows the classifiers sent and had answered `run`; the `c` lines of
+             .meas and the command inputs of the log (as many, the same seq on a command, a
+             rejected input never `admitted`, a command never anything but `admitted` or
+             `not checked`). Listed, in no figure. Nothing is repaired.
              A run under the load also when an answer to `faultctl flood` is not `accepted`,
              a load's start line has no end line, or there are not as many loads as the run's
              host.txt says (`loads <n>`).
@@ -62,6 +68,19 @@ Quantities, all from stamps of the target's CLOCK_MONOTONIC, in microseconds:
         run's first tick (also contains any drift between timer and clock)
 For each: count, smallest, median, 99th and 99.9th percentile (nearest rank), largest, per
 run and over all valid runs. No sample is removed.
+
+Only when a run's .meas has `c` lines (what the supervisor's run control recorded when it
+checked the receipt a command cited; supervisor/run_control.h, Effects):
+    3e  receipt age at admission: the age of the cited window as the admission rule computed
+        it, for every admitted command. Beside it a count table of the answers to every
+        command input (msg::Admission) with the ages of the commands answered Expired.
+    3f  receipts behind at admission: how many registrations were stored after the cited one,
+        as a count table (0, 1, 2, ...) over the admitted commands, with the largest among the
+        commands whose receipt was found and that were not admitted, and the number of
+        commands answered `receipt unknown`.
+Under a load or flood both go to the three classes by the supervisor's stamp of the command,
+and a table per load says how many commands answered Expired are stamped in it or in the
+1000 ms after it, with their ages, and how the first command after its end was answered.
 
 A run under the starvation load (qnx/measure.sh load) is one whose host.txt has a `loads` line,
 whose launcher log or status-lines.txt has a cpu-load line or which has a .flood file. Its load windows are the
@@ -141,6 +160,13 @@ AFTER_NS = 1_000_000_000
 CLASSES = [("in", "in a load"), ("after", "after a load (the 1000 ms after its end)"),
            ("between", "between loads")]
 GAP_LOAD = ("gap_load", "3d Command gap across a load")
+RECEIPT_AGE = "3e Receipt age at admission (admitted commands; the age the supervisor's admission rule computed)"
+# msg::Admission (common/messages.h), by number.
+ADMISSIONS = ["not checked", "admitted", "no receipt cited", "receipt unknown", "receipt already used",
+              "receipt expired", "window stamped in the future", "window not later than the last cited"]
+ADMITTED, UNKNOWN, EXPIRED = 1, 3, 5
+FOUND = (1, 4, 5, 6, 7)   # the answers that mean the cited receipt was in the registry
+AGES_LISTED = 12
 FLOOD_CLASSES = [("in", "in a flood"), ("after", "after a flood (the 1000 ms after its end)"),
                  ("between", "between floods")]
 KIND_REFUSED = 5    # msg::EventKind::Refused (common/messages.h)
@@ -278,17 +304,28 @@ def read_log(prefix):
     return runs
 
 
-def read_meas(prefix):
+def read_meas_all(prefix):
+    """(start ns, [(sampleSeq, ageUs)], [(seq, admission, ageUs, behind)]) or Refused."""
     lines = read_lines(f"{prefix}.meas")
     if not lines or not re.fullmatch(r"start \d+", lines[0]):
         raise Refused(".meas: no `start <ns>` line")
-    ages = []
+    ages, commands = [], []
     for n, line in enumerate(lines[1:], 2):
         f = line.split()
+        if f and f[0] == "c":
+            if len(f) != 5 or not all(x.isdigit() for x in f[1:]) or int(f[2]) >= len(ADMISSIONS):
+                raise Refused(f".meas line {n}: not `c <seq> <admission> <ageUs> <behind>`")
+            commands.append(tuple(int(x) for x in f[1:]))
+            continue
         if len(f) != 2 or not all(x.isdigit() for x in f):
             raise Refused(f".meas line {n}: not `<sampleSeq> <ageUs>`")
         ages.append((int(f[0]), int(f[1])))
-    return int(lines[0].split()[1]), ages
+    return int(lines[0].split()[1]), ages, commands
+
+
+def read_meas(prefix):
+    start_ns, ages, _ = read_meas_all(prefix)
+    return start_ns, ages
 
 
 def read_exchanges(prefix):
@@ -604,6 +641,10 @@ class Run:
         self.stamped = {key: [] for key in CLASSIFIED}   # (ending stamp ns, value) of every classed sample
         self.marks = []      # (ns, name of a table F count in MARKED, amount), in the order read
         self.start_ns = None  # the supervisor's start on the target's clock
+        # Only from a .meas with `c` lines: (stamp ns, class or None, seq, admission, ageUs, behind)
+        # of every command input, in the order of the log; and one row of facts per load.
+        self.receipts = None
+        self.receipt_per_load = []
         self.fail_ns = None   # the stamp of the supervisor's first `RUN <n> FAILED` line
 
     def add(self, key, end_ns, value):
@@ -618,7 +659,7 @@ def load_run(run_dir, tick_us, host=None):
     """A Run, or Refused."""
     prefix = find_prefix(run_dir)
     runs = read_log(prefix)
-    start_ns, ages = read_meas(prefix)
+    start_ns, ages, c_lines = read_meas_all(prefix)
     exchanges = read_exchanges(prefix)
     producers = read_producers(prefix)
     out = Run()
@@ -705,6 +746,20 @@ def load_run(run_dir, tick_us, host=None):
             if changed or int(f[EVENT_FIELD]) == EVENT_TARGET_CHANGED:
                 out.add("delay_changed", held[i][1], delay)
 
+    if c_lines:
+        inputs_c = [rec for run in runs for rec in run if rec[0] in (COMMAND, REJECTED)]
+        if len(inputs_c) != len(c_lines):
+            raise Refused(f"commands: the log has {len(inputs_c)} command inputs, .meas has {len(c_lines)} `c` lines")
+        out.receipts = []
+        for n, (rec, (seq, admission, age, behind)) in enumerate(zip(inputs_c, c_lines), 1):
+            if rec[0] == COMMAND and (int(rec[1][1]) != seq or admission not in (0, ADMITTED)):
+                raise Refused(f"`c` line {n} of .meas (seq {seq}, {ADMISSIONS[admission]}) does not fit command "
+                              f"input {n} of the log (seq {rec[1][1]})")
+            if rec[0] == REJECTED and admission == ADMITTED:
+                raise Refused(f"`c` line {n} of .meas says admitted; input {n} of the log is a rejected one")
+            ns = at(rec[2])
+            out.receipts.append((ns, out.loads.cls(ns) if out.loads is not None else None, seq, admission, age, behind))
+
     m = re.search(r"exit: (\d+) inputs logged.*?, (\d+) timer overruns", text)
     inputs = sum(len(run) for run in runs)
     if m and int(m.group(1)) != inputs:
@@ -752,6 +807,15 @@ def load_run(run_dir, tick_us, host=None):
                 inside["force"][i], inside["ticks"][i], age_in[i],
                 round((commands[k - 1] - s) / 1000) if k > 0 else None,
                 round((commands[k] - e) / 1000) if k < len(commands) else None])
+
+        if out.receipts is not None:
+            for i, (s, e) in enumerate(out.loads.windows):
+                expired = [x for x in out.receipts if x[3] == EXPIRED and s <= x[0] <= e + AFTER_NS]
+                first = next((x for x in out.receipts if x[0] > e), None)
+                out.receipt_per_load.append([
+                    i + 1, len(expired), " ".join(str(x[4]) for x in expired) or None,
+                    ADMISSIONS[first[3]] if first else None, first[4] if first else None,
+                    round((first[0] - e) / 1000) if first else None])
 
         def largest(key, cls, add=0):
             return max(c[key][cls]) + add if c[key][cls] else None
@@ -914,6 +978,67 @@ def table_md(title, header, rows):
 STAT_HEADER = ["run", "count", "smallest", "median", "99th", "99.9th", "largest"]
 
 
+def ages_text(ages):
+    ages = sorted(ages)
+    if len(ages) <= AGES_LISTED:
+        return " ".join(str(a) for a in ages) or "-"
+    return f"{len(ages)} ages, {ages[0]} to {ages[-1]}"
+
+
+def receipt_tables(tables, group, label, total, classes, noun):
+    """Tables 3e and 3f for the runs of `group` whose .meas has `c` lines."""
+    group = [(name, run) for name, run in group if run.receipts is not None]
+    if not group:
+        return
+    parts = [(cls, text) for cls, text in classes] if classes else [(None, None)]
+
+    def picked(run, cls):
+        return [x for x in run.receipts if cls is None or x[1] == cls]
+
+    for cls, text in parts:
+        rows = [[label(name, run)] + [fmt(x) for x in stats([x[4] for x in picked(run, cls) if x[3] == ADMITTED])]
+                for name, run in group]
+        rows.append([total] + [fmt(x) for x in stats([x[4] for _, run in group for x in picked(run, cls)
+                                                      if x[3] == ADMITTED])])
+        tables.append((f"{RECEIPT_AGE}{'; ' + text if text else ''}. {LABEL}, microseconds", STAT_HEADER, rows))
+
+    lead = ["run"] + (["class"] if classes else [])
+    rows = []
+    for name, run in group + [(total, None)]:
+        for cls, text in parts:
+            xs = picked(run, cls) if run is not None else [x for _, r in group for x in picked(r, cls)]
+            rows.append([label(name, run) if run is not None else name] + ([text] if classes else [])
+                        + [len(xs)] + [sum(1 for x in xs if x[3] == a) for a in range(len(ADMISSIONS))]
+                        + [ages_text([x[4] for x in xs if x[3] == EXPIRED])])
+    tables.append((f"3e Answers to every command input (the supervisor's admission), and the receipt ages of the "
+                   f"commands answered `receipt expired`. {LABEL}; counts, ages in microseconds",
+                   lead + ["commands"] + ADMISSIONS + ["ages of the expired"], rows))
+
+    admitted = [x[5] for _, run in group for x in run.receipts if x[3] == ADMITTED]
+    top = max(admitted) if admitted else 0
+    rows = []
+    for name, run in group + [(total, None)]:
+        for cls, text in parts:
+            xs = picked(run, cls) if run is not None else [x for _, r in group for x in picked(r, cls)]
+            own = [x[5] for x in xs if x[3] == ADMITTED]
+            others = [x[5] for x in xs if x[3] in FOUND and x[3] != ADMITTED]
+            rows.append([label(name, run) if run is not None else name] + ([text] if classes else [])
+                        + [len(own)] + [own.count(k) for k in range(top + 1)]
+                        + [fmt(max(own) if own else None), fmt(max(others) if others else None),
+                           sum(1 for x in xs if x[3] == UNKNOWN)])
+    tables.append((f"3f Receipts behind at admission: registrations stored after the cited one. {LABEL}; counts of "
+                   "admitted commands per number behind",
+                   lead + ["admitted"] + [str(k) for k in range(top + 1)]
+                   + ["largest", "largest, receipt found and not admitted", "receipt unknown"], rows))
+    if classes:
+        rows = [[label(name, run)] + [fmt(x) for x in row] for name, run in group for row in run.receipt_per_load]
+        tables.append((f"3e Per {noun}: commands answered `receipt expired` stamped in it or in the 1000 ms after "
+                       f"it, and the answer to the first command stamped after its end. {LABEL}; ages in "
+                       f"microseconds, the stamp in microseconds from the {noun}'s end",
+                       ["run", noun, "expired", "their receipt ages", "first command after its end: answer",
+                        "its receipt age", "its stamp"], rows))
+
+
 def build_tables(entries, clock):
     """[(title, header, rows)] from [(name, verdict, reason, Run or None, host)]."""
     tables = []
@@ -943,6 +1068,7 @@ def build_tables(entries, clock):
         if key in OPTIONAL and not any(run.values[key] for _, run in valid):
             continue
         stat_table(title, valid, lambda run, key=key: run.values[key], f"all {len(valid)} valid runs")
+    receipt_tables(tables, valid, label, f"all {len(valid)} valid runs", None, None)
     if valid:
         keys = list(valid[0][1].facts)
         rows = [[label(name, run)] + [fmt(run.facts[k]) for k in keys] for name, run in valid]
@@ -966,6 +1092,7 @@ def build_tables(entries, clock):
             stat_table(f"{title}; gaps that touch no {noun}", loaded, lambda run, key=key: run.values[key], total)
             if key == "gap_dropped":
                 stat_table(GAP_LOAD[1][:-4] + noun, loaded, lambda run: run.values[GAP_LOAD[0]], total)
+        receipt_tables(tables, loaded, label, total, classes_of(noun), noun)
         keys = list(loaded[0][1].facts)
         rows = [[label(name, run)] + [fmt(run.facts[k]) for k in keys] for name, run in loaded]
         tables.append((f"Per run under the {noun}. {LABEL}; force ages{', tick spacings and delays' if noun == 'flood' else ' and tick spacings'} in microseconds; the "
@@ -1061,6 +1188,15 @@ def main(argv):
                                        f"{fmt(run.facts[f'largest tick spacing {text}'])}"
                                        for text in (f"in a {noun}", f"after a {noun}", f"between {noun}s"))
                            + (f"; Failed: {run.failed}" if run.failed else ""))
+            if run.receipts is not None and noun == "load":
+                rows = run.receipt_per_load
+                odd = [str(row[0]) for row in rows if row[1] != 1]
+                let_in = [str(row[0]) for row in rows if row[3] == ADMISSIONS[ADMITTED]]
+                summary.append(f"    receipts: {len(rows) - len(odd)} of {len(rows)} {noun}s with exactly one command "
+                               f"answered `receipt expired` in or up to 1000 ms after it"
+                               + (f" (not: {noun} {', '.join(odd)})" if odd else "")
+                               + f"; first command after a {noun} admitted: "
+                               + (f"{noun} {', '.join(let_in)}" if let_in else "none"))
             if noun == "flood":
                 c = run.flood
                 summary.append(f"    requests sent {c['in']['requests sent']}, refused {c['in']['requests refused']}; "

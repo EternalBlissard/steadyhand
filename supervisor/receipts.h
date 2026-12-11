@@ -41,6 +41,8 @@ public:
     void clear();
 
     std::size_t size() const { return count_; }
+    // The id of the entry stored last, or 0 when nothing is stored. For the log only.
+    std::uint64_t newestId() const { return count_ == 0 ? 0 : nextId_ - 1; }
     bool exhausted() const { return nextId_ == 0; }
 
     // For tests of the counter's end only: the id the next add() hands out.

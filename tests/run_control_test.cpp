@@ -862,12 +862,18 @@ void receiptAdmission() {
         // force stays fresh in these tests only because no tick is handled
         rc::Effects fx = rc::handle(lc, citing(a, 1), kNow + kReceiptMaxAgeNs);
         expectAdmitted(fx, 1, "admit: age exactly receiptMaxAgeMs");
+        expect(fx.receiptAgeNs == kReceiptMaxAgeNs && fx.receiptsBehind == 2,
+               "admit: recorded for the log: the age at the limit, two registrations behind the newest");
         fx = rc::handle(lc, citing(b, 2), kNow + kReceiptMaxAgeNs + 1);
         expectRejected(lc, fx, msg::Admission::Expired, "admit: age 1 ns above receiptMaxAgeMs");
+        expect(fx.receiptAgeNs == kReceiptMaxAgeNs + 1 && fx.receiptsBehind == 1,
+               "admit: recorded for the log: an expired receipt's age and one registration behind");
         expect(lc.receipts.find(b)->used && lc.lastCitedHop == 41,
                "admit: an expired receipt is consumed and its hop becomes the last cited one");
         fx = rc::handle(lc, citing(b, 3), kNow);
         expectRejected(lc, fx, msg::Admission::Used, "admit: an expired receipt cannot be tried again, however the clock reads");
+        expect(fx.receiptAgeNs == 0 && fx.receiptsBehind == 1,
+               "admit: recorded for the log: a used receipt has no age, and is still one behind");
         fx = rc::handle(lc, citing(c, 4), kNow + 5);
         expectAdmitted(fx, 4, "admit: age 0");
     }
@@ -928,8 +934,11 @@ void receiptAdmission() {
         for (std::uint64_t i = 0; i <= p::receiptCapacity; ++i) rc::handle(lc, receipt(40 + i, kNow), kNow);
         rc::Effects fx = rc::handle(lc, citing(1, 1), kNow);
         expectRejected(lc, fx, msg::Admission::Unknown, "admit: the oldest receipt after one registration too many");
+        expect(fx.receiptAgeNs == 0 && fx.receiptsBehind == 0, "admit: recorded for the log: nothing for a receipt not found");
         fx = rc::handle(lc, citing(2, 2), kNow);
         expectAdmitted(fx, 2, "admit: the second oldest is still held");
+        expect(fx.receiptAgeNs == 0 && fx.receiptsBehind == p::receiptCapacity - 1,
+               "admit: recorded for the log: the oldest held receipt is capacity - 1 behind");
     }
     {   // only the producer session consumes
         Lifecycle lc = base;

@@ -221,9 +221,11 @@ serves the classifier's reads at the classifier's priority 10, and its timer pul
 
 Since emg-resmgr registers each window with the supervisor (source receipts, `-R` from the
 launcher), the delivery of a hop that completes a window includes one message round trip to
-the supervisor before the classifier's read is answered; every series in this document was
-measured before that and none was rerun with it, so 3a to 3c and the command delays are
-figures of the pipeline without the registration.
+the supervisor before the classifier's read is answered. The series of 2026-12-10 in this
+document were all measured before that, so their 3a to 3c and command delays are figures of
+the pipeline without the registration. The baseline and the starvation-load series were run
+again with it on 2026-12-11: see "Source receipts: age at admission and registry depth". The
+event-request flood series, the ladder and the starvation trace were not.
 
 **4a Command-to-application delay, every command. QEMU guest times on a laptop, microseconds**
 
@@ -1848,6 +1850,181 @@ neither count.
   and hold 2 events, both in one run.
 - The rule's thresholds (20 ms, 500 ms, 15 ms, 5 ms, 10 ms) were fixed before the count and
   not varied.
+
+## Source receipts: age at admission and registry depth (2026-12-11)
+
+**Status: two full series with the window registration in the pipeline. Baseline: 5 valid runs
+of 5 in 5 attempts. Starvation load: 5 valid runs of 5 in 5 attempts, 50 loads, all accepted.
+None VOID, none REFUSED, no run Failed. Host swap in use 3 MB at every reading.**
+
+Every figure in this section is a QEMU guest time on a laptop, taken from the guest's
+`CLOCK_MONOTONIC`. None is a hardware figure, none is a worst case, and no limit is chosen
+here: `receiptMaxAgeMs` (100) and `receiptCapacity` (16) are as they were, both still marked
+PROVISIONAL in `common/params.toml`.
+
+### How it was measured
+
+- `make measure` and then `make measure-load`, as in the two sections of 2026-12-10 with those
+  names: each restarts the guest, five runs of 120 s; the load series has 10 times `faultctl
+  flood` per run (2000 ms at FIFO 15 on CPU 1). Code at `1eb8917` plus the change described
+  here (the revision line of both `series.txt` says "uncommitted changes").
+- In every one of the 10 runs the supervisor's ready line reads `receipts: required`, and its
+  exit line reads `0 registrations not stored`. emg-resmgr registers each window with the
+  supervisor before it answers the classifier's read; the classifier cites the id it was
+  handed.
+- New in the supervisor, for the record only: when the run control checks the receipt a
+  command cites, it writes down two numbers that no decision reads (`rc::Effects` in
+  `supervisor/run_control.h`): the age of the cited window as the admission rule computes it
+  (`now` minus the window's `newestNs`, the moment emg-resmgr completed the window's last
+  hop), and how many registrations were stored after the cited one. The wrapper keeps them
+  with the step log and writes one line per command input into `<prefix>.meas` at exit.
+  `tests/measure_report.py` reads those lines.
+  (In the binaries of these two series the command lines stood between the force lines; they
+  were moved behind them afterwards, because a scenario's reader walks the force lines. The
+  numbers written are the same; the series were not run again.)
+- **3e Receipt age at admission**: that age, for every admitted command. It is the quantity
+  `receiptMaxAgeMs` is compared with. Beside it: how every command input was answered, and the
+  ages of the commands answered `receipt expired`.
+- **3f Receipts behind at admission**: registrations stored after the cited one. 0 means the
+  command cited the newest receipt in the registry. `receiptCapacity` bears on it: a receipt
+  that is `receiptCapacity` or more behind has been evicted and is answered `receipt unknown`.
+- **3c** as before: the classifier's own `ageUs`, last hop completed to just before the send.
+  3e and 3c of one command start at the same moment (emg-resmgr's `completedNs`); 3e ends
+  later, at the supervisor, after the send has been received.
+- Under the load both go to the three classes by the supervisor's stamp of the command.
+- Reports: `build/measure/baseline/report.md` and `build/measure/load/report.md`, copied as
+  `build/measure/baseline-20261211T043812Z` and `build/measure/load-20261211T044819Z`.
+
+### Environment of the day
+
+Guest `QNX 8.0.0 2026/10/30 x86pc x86_64`; QEMU 8.2.2 with KVM, 2 vCPU, 1G; host Linux
+5.15.167.4 (WSL2). Baseline series started 2026-12-11T04:38:12Z, load series 04:48:19Z, each
+on a fresh boot of the guest. `free -m` on the host, MB:
+
+```
+before the baseline series
+               total        used        free      shared  buff/cache   available
+Mem:            7614        4176         479          15        3265        3437
+Swap:           2048           3        2044
+after it, before the load series
+Mem:            7614        4297         230          15        3394        3316
+Swap:           2048           3        2044
+after the load series
+Mem:            7614        4321         227          15        3373        3292
+Swap:           2048           3        2044
+```
+
+At the readings before and after each run: swap used 3 MB, available 3261 to 3472 MB. The
+void rule was the standing one (swap above 500 MB or less than 1500 MB available). On
+2026-12-10 the same two series ran with 801 to 879 MB of swap in use.
+
+### Figures
+
+**3e Receipt age at admission, admitted commands. QEMU guest times on a laptop, microseconds**
+
+| series, class | count | smallest | median | 99th | 99.9th | largest |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline, all 5 runs | 11615 | 157 | 425 | 822 | 2845 | 5535 |
+| load, in a load | 0 | - | - | - | - | - |
+| load, after a load (the 1000 ms after its end) | 799 | 242 | 429 | 763 | 3355 | 3355 |
+| load, between loads | 8599 | 159 | 408 | 821 | 1507 | 6585 |
+
+Per run, the largest: baseline 5535, 3562, 2671, 3150, 3439; between loads 4158, 2405, 6585,
+1507, 2425; after a load 3355, 820, 730, 880, 1154. Of the 21013 admitted commands of both
+series, 98 had an age above 1 ms, 30 above 2 ms, 2 above 5 ms (5535 and 6585), none above
+10 ms.
+
+**3e How the command inputs were answered. QEMU guest times on a laptop; counts**
+
+| series, class | commands | admitted | receipt expired | every other answer |
+|---|---:|---:|---:|---:|
+| baseline, all 5 runs | 11615 | 11615 | 0 | 0 |
+| load, in a load | 0 | 0 | 0 | 0 |
+| load, after a load | 849 | 799 | 50 | 0 |
+| load, between loads | 8599 | 8599 | 0 | 0 |
+
+"Every other answer": not checked, no receipt cited, receipt unknown, receipt already used,
+window stamped in the future, window not later than the last one cited.
+
+**3e The commands answered `receipt expired`. QEMU guest times on a laptop**
+
+| | value |
+|---|---:|
+| loads | 50 |
+| loads with exactly one command answered `receipt expired`, stamped in the load or in the 1000 ms after it | 50 |
+| loads whose first command after the load's end was answered `receipt expired` | 50 |
+| loads whose first command after the load's end was admitted | 0 |
+| receipt age of those 50 commands, smallest | 1953.2 ms |
+| the same, largest | 2002.7 ms |
+| the same age minus the classifier's own age for that window (3c), smallest, median, largest | 37, 111, 223 microseconds |
+
+**3f Receipts behind at admission. QEMU guest times on a laptop; counts of commands**
+
+| series, class | admitted | 0 behind | 1 or more behind | largest | largest, found and not admitted | `receipt unknown` |
+|---|---:|---:|---:|---:|---:|---:|
+| baseline, all 5 runs | 11615 | 11615 | 0 | 0 | - | 0 |
+| load, after a load | 799 | 799 | 0 | 0 | 0 | 0 |
+| load, between loads | 8599 | 8599 | 0 | 0 | - | 0 |
+
+**3c Window age at the send, with and without the registration. QEMU guest times on a laptop,
+microseconds**
+
+| series, class | day | count | smallest | median | 99th | 99.9th | largest |
+|---|---|---:|---:|---:|---:|---:|---:|
+| baseline | Dec 10, no registration | 11627 | 37 | 71 | 192 | 656 | 1173 |
+| baseline | Dec 11, with registration | 11615 | 114 | 278 | 566 | 2505 | 3442 |
+| load, between loads | Dec 10, no registration | 8748 | 37 | 70 | 160 | 674 | 973 |
+| load, between loads | Dec 11, with registration | 8599 | 118 | 267 | 558 | 1328 | 5770 |
+| load, after a load | Dec 10, no registration | 788 | 39 | 70 | 1992441 | 2002206 | 2002206 |
+| load, after a load | Dec 11, with registration | 849 | 144 | 296 | 1993943 | 2002614 | 2002614 |
+
+After a load on Dec 11: 50 of the 849 samples are the first window after each load, 1953.1 to
+2002.6 ms; the largest of the other 799 is 3249 microseconds (Dec 10: 513).
+
+### What the figures say, as facts
+
+- The age the admission rule sees for a command of a scheduled classifier was at most 6.59 ms
+  in 21013 admitted commands; its median was 0.41 to 0.43 ms. `receiptMaxAgeMs` is 100 ms.
+- Every one of the 50 loads was followed by exactly one command answered `receipt expired`:
+  the first command after the load, citing the window the classifier had held through it,
+  1953 to 2003 ms old at admission. None was admitted. The owner's condition of Dec 10 (sheet
+  D2: the receipts must refuse the 2 s old first window after a load) held in 50 of 50.
+- Nothing else was refused in either series: every other command input was admitted. In the
+  baseline no command was refused at all.
+- Every admitted command, and every expired one, cited the newest receipt in the registry (0
+  behind). No command was answered `receipt unknown`. During a load the classifier does not
+  read, so emg-resmgr registers nothing for it and the window it held is still the newest
+  when it is cited.
+- Between the admitted ages (at most 6.59 ms) and the refused ones (at least 1953 ms) no
+  receipt age was seen in these two series. T5gd saw 0.97 to 1.00 s for the first window
+  after a 1000 ms freeze of the classifier (7 scenario runs, classifier's own age).
+- With the registration the classifier's own window age (3c) is larger than on Dec 10: median
+  278 against 71 microseconds in the baseline, largest 3.44 against 1.17 ms. The two days
+  differ in more than the registration (another boot, 3 MB against 801 to 879 MB of host swap
+  in use, code 21 commits apart), so the difference is not shown to be the round trip alone.
+- For one command, the supervisor's age is the classifier's age plus the send: 20 to 1548
+  microseconds more over the admitted commands of the load series (median 134).
+
+### Limits
+
+- Two series, one laptop, one day, one boot of the guest per series, five valid runs of 120 s
+  each. "Largest" is the largest seen in 21013 admitted commands, nothing more. No worst-case
+  claim and no hardware claim.
+- One load shape only (2000 ms at FIFO 15 on CPU 1). No shorter pause of the classifier was
+  measured here: nothing in these series lies between 6.59 ms and 1953 ms, so they do not show
+  how the rule answers a window that is, say, 60 or 150 ms old.
+- Not rerun with the registration: the event-request flood series (whose 3c went up to
+  3.00 ms without it), the ladder, the starvation trace, the host-arrival figures of the flood.
+- The receipt age is computed from two readings of the guest's clock in two processes
+  (emg-resmgr's `completedNs`, the supervisor's `now` when it handles the command). A freeze
+  of the whole guest shows in it only if the guest's clock runs on through the freeze.
+- The supervisor's `now` is taken when it handles the command, not when the command was sent;
+  time a command waits for the supervisor counts into its receipt age.
+- 3f counts registrations of the one source session. Only one classifier read `/dev/emg` in
+  these runs; a second reader with `-R` semantics does not exist.
+- The limits of the baseline and load sections hold here too.
+- No limit is chosen from this section. The two values go to the owner as entries L10 and L11
+  (T5ifa); applying them is T5ifb.
 
 ## Limits chosen (2026-12-10)
 

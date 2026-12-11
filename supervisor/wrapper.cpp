@@ -45,7 +45,14 @@
 //   <prefix>.meas           for measurement (tests/measure_report.py): first line
 //                           `start <CLOCK_MONOTONIC ns the times count from>`, then one
 //                           line per force input: its sample number and the age in
-//                           microseconds the wrapper computed for it when it handled it
+//                           microseconds the wrapper computed for it when it handled it,
+//                           and after all of those one line per command of the producer
+//                           session that became a step() input (Command or Rejected), in
+//                           the order of the step log: `c <seq> <admission number> <ageUs> <behind>`
+//                           (msg::Admission; the age of the cited window and the number
+//                           of registrations stored after the cited one, as the run
+//                           control recorded them: run_control.h, Effects). Like the
+//                           rest, kept in memory and written at exit
 // Records are kept in memory and written at exit, so logging never blocks the loop.
 // If the step log fills, control continues unchanged; both files end with a line
 // INCOMPLETE, the trace checker rejects the file, and the exit status is a failure.
@@ -113,6 +120,19 @@ struct Record {
     std::uint64_t timeUs;
     long sampleSeq;  // force input: the sender's sample number; otherwise -1. Log only.
     std::uint32_t forceAgeUs;  // force input: the age onForce() computed; otherwise 0. Log only.
+    // A command of the producer session (input Command or Rejected); otherwise 0. Log only.
+    std::uint32_t commandSeq;
+    std::uint32_t receiptAgeUs;  // ends at the largest value the type holds
+    std::uint32_t receiptsBehind;
+    std::uint8_t admission;
+};
+
+// What onCommand() hands to the step log beside the input. Log only.
+struct CommandNote {
+    std::uint32_t seq;
+    std::uint32_t receiptAgeUs;
+    std::uint32_t receiptsBehind;
+    std::uint8_t admission;
 };
 
 struct Supervisor {
@@ -185,7 +205,7 @@ void note(Supervisor& s, msg::EventKind kind, std::uint16_t code, std::uint32_t 
 
 // The only place the state machine advances.
 Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSeq = -1,
-            std::uint32_t forceAgeUs = 0) {
+            std::uint32_t forceAgeUs = 0, const CommandNote& command = CommandNote{}) {
     const Mode before = s.state.mode;
     const StepResult r = step(s.state, input);
     s.state = r.state;
@@ -194,7 +214,8 @@ Output feed(Supervisor& s, const Input& input, bool reset = false, long sampleSe
     ++s.generation;
 
     if (s.records.size() < s.capacity) {
-        s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s), sampleSeq, forceAgeUs});
+        s.records.push_back({reset, input, r.state, r.output, sinceStartUs(s), sampleSeq, forceAgeUs,
+                             command.seq, command.receiptAgeUs, command.receiptsBehind, command.admission});
     } else if (s.capacity != 0) {
         s.recordsFull = true;
     }
@@ -268,7 +289,13 @@ void onCommand(Supervisor& s, rcvid_t rcvid, const _msg_info& info, const msg::C
     if (fx.reply == rc::ReplyKind::NoRun) {
         ++s.commandsNoRun;
     } else if (fx.input) {
-        const Output out = feed(s, *fx.input);
+        // For the measurement lines only: what the run control recorded about the receipt.
+        constexpr std::uint64_t kMax32 = 0xFFFFFFFFull;
+        const std::uint64_t ageUs = fx.receiptAgeNs / 1000;
+        const CommandNote command{m.seq, static_cast<std::uint32_t>(ageUs < kMax32 ? ageUs : kMax32),
+                                  static_cast<std::uint32_t>(fx.receiptsBehind < kMax32 ? fx.receiptsBehind : kMax32),
+                                  static_cast<std::uint8_t>(fx.admission)};
+        const Output out = feed(s, *fx.input, false, -1, 0, command);
         reply.reply = static_cast<std::uint16_t>(out.reply);
     }
     reply.run = s.lc.run;
@@ -499,6 +526,14 @@ bool writeLogs(const Supervisor& s, const std::string& prefix) {
                 o.forceLimit, static_cast<int>(o.reply), static_cast<int>(o.event));
         fprintf(times, "%" PRIu64 " %ld\n", r.timeUs, r.sampleSeq);
         if (i.kind == InputKind::Force) fprintf(meas, "%ld %u\n", r.sampleSeq, r.forceAgeUs);
+    }
+    // The command lines come after every force line: a reader that walks the force lines
+    // beside the step log (fixtures/scenario.cpp) never meets one.
+    for (const Record& r : s.records) {
+        const InputKind kind = r.input.kind;
+        if (kind == InputKind::Command || kind == InputKind::Rejected)
+            fprintf(meas, "c %u %u %u %u\n", r.commandSeq, static_cast<unsigned>(r.admission), r.receiptAgeUs,
+                    r.receiptsBehind);
     }
     if (s.recordsFull) {
         // Later inputs are missing: say so in the files, which stay line-aligned.

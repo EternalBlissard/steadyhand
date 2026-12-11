@@ -111,6 +111,13 @@ struct Effects {
     // Command: what the receipt check found. Anything but Admitted and NotChecked comes
     // with the input Rejected.
     msg::Admission admission = msg::Admission::NotChecked;
+    // Command, for the wrapper's measurement lines only; no decision reads these two.
+    // receiptAgeNs: now minus the cited window's newestNs, when the receipt was found
+    // unused and not stamped in the future (so also for Expired and NotIncreasing);
+    // otherwise 0. receiptsBehind: registrations stored after the cited one (newest id
+    // minus cited id) whenever the receipt was found, used or not; otherwise 0.
+    std::uint64_t receiptAgeNs = 0;
+    std::uint64_t receiptsBehind = 0;
     // Receipt: the answer to a registration, when reply is Ok. receiptId is 0 unless
     // registered is Ok.
     msg::Registered registered = msg::Registered::Ok;
