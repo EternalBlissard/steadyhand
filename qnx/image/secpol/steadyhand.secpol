@@ -1,0 +1,87 @@
+# steadyhand's security policy: one type per program the launcher starts, and the launcher's.
+#
+# Compiled on the host (`secpolcompile -m`) into build/secpol/steadyhand.bin and pushed into
+# the running guest by qnx/secpol-push.sh, which `make guest-up` calls; gone at the next boot.
+# The compiled policy is never committed. How it gets into the guest, and what is not yet
+# shown: docs/security.md. The type names are also in launcher/lifecycle.{h,cpp} (typeFor).
+#
+# Every process is root under this policy. A typed process has only the abilities its type
+# lists; an untyped root process (type `default`) reaches every typed one without a rule.
+#
+# | type            | program     | may do                                            | why                                    |
+# |-----------------|-------------|---------------------------------------------------|----------------------------------------|
+# | default         | every       | what root and non-root processes may do without   | the guest's own services, ssh logins,  |
+# |                 | untyped     | a policy (default_priv, nonroot_priv); attach and | the scenario harness, its fixtures and |
+# |                 | process     | link any path; become sh_launcher_t               | faultctl go on working; the launcher   |
+# |                 |             |                                                   | is started untyped, takes its own type |
+# | sh_launcher_t   | launcher    | start a process under each of the five types      | it starts the pipeline and the load;   |
+# |                 |             | below; name_attach steadyhand/launcher; connect   | control requests; status, events,      |
+# |                 |             | to the supervisor's channel and to emg-resmgr's   | authorize, restart, quit; the sensor   |
+# |                 |             |                                                   | fault devctl on /dev/emg               |
+# | sh_supervisor_t | supervisor  | name_attach steadyhand-supervisor                 | the one name every sender opens        |
+# | sh_handsim_t    | hand-sim    | connect to the supervisor's channel; io-sock's    | force samples, limit replies; the one  |
+# |                 |             | ability network/jailroot                          | outgoing TCP socket of the telemetry   |
+# |                 |             |                                                   | thread (-t): without it connect() is   |
+# |                 |             |                                                   | refused, "Operation not permitted"     |
+# | sh_resmgr_t     | emg-resmgr  | attach the path /dev/emg; connect to the          | the device; window registrations       |
+# |                 |             | supervisor's channel                              | (source receipts)                      |
+# | sh_classifier_t | classifier  | connect to emg-resmgr's channel and to the        | reads /dev/emg, sends commands;        |
+# |                 |             | supervisor's                                      | nothing else                           |
+# | sh_load_t       | cpu-load    | nothing beyond running                            | it only uses its CPU                   |
+#
+# No pipeline type has a rule to connect to the launcher's channel.
+# Files (the records under -o, the replay file) and stdout needed no rule: a typed root
+# process opens them as before. Every rule but network/jailroot was written from the probe's
+# findings before the first run; that one was added after `secpolmonitor -apun` named it.
+
+type default;
+type sh_launcher_t;
+type sh_supervisor_t;
+type sh_handsim_t;
+type sh_resmgr_t;
+type sh_classifier_t;
+type sh_load_t;
+
+# An ability io-sock creates by name; the compiler knows only the kernel's own.
+ability network/jailroot;
+
+allow default self:ability {
+    default_priv
+    nonroot_priv
+    settypeid:sh_launcher_t
+};
+allow_attach default /...;
+allow_link default /...;
+# sshd-auth, once a policy is in force, asks the policy file for the type derived from its
+# own type and the name `privsep`, and ends the login when there is none.
+derive_type default privsep default;
+
+allow sh_launcher_t self:ability {
+    settypeid:sh_supervisor_t,sh_handsim_t,sh_resmgr_t,sh_classifier_t,sh_load_t
+    pathspace
+    public_channel
+};
+allow_attach sh_launcher_t /dev/name/local/steadyhand/launcher;
+allow sh_launcher_t sh_supervisor_t:channel connect;
+allow sh_launcher_t sh_resmgr_t:channel connect;
+
+allow sh_supervisor_t self:ability {
+    pathspace
+    public_channel
+};
+allow_attach sh_supervisor_t /dev/name/local/steadyhand-supervisor;
+
+allow sh_handsim_t sh_supervisor_t:channel connect;
+allow sh_handsim_t self:ability {
+    network/jailroot
+};
+
+allow sh_resmgr_t self:ability {
+    pathspace
+    public_channel
+};
+allow_attach sh_resmgr_t /dev/emg;
+allow sh_resmgr_t sh_supervisor_t:channel connect;
+
+allow sh_classifier_t sh_resmgr_t:channel connect;
+allow sh_classifier_t sh_supervisor_t:channel connect;

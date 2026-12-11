@@ -8,8 +8,9 @@
 // classifier freeze, sensor noise, sensor flatline, CPU load) and when a frozen classifier is continued, the
 // argument list of every child, the text of the record of started children (launcher -k) and
 // what a later launcher does with each line of such a record (orphanVerdict), which row of
-// the scheduling table (common/sched.h) each child is started with, and whether this machine
-// can apply a row at all (schedProblem).
+// the scheduling table (common/sched.h) each child is started with, whether this machine
+// can apply a row at all (schedProblem), and which type of the security policy
+// (qnx/image/secpol/steadyhand.secpol) each child is started under (typeFor).
 // Not done here: spawning, message I/O, signals, waiting and the log (launcher/main.cpp).
 //
 // Rules this code keeps:
@@ -76,6 +77,13 @@ sched::Entry schedFor(Role role);
 // The CPU load's program (under the bin directory, no arguments) and its row.
 inline constexpr char kLoadProgram[] = "cpu-load";
 inline sched::Entry loadSched() { return sched::kLoad; }
+
+// The type of the security policy (qnx/image/secpol/steadyhand.secpol, docs/security.md) a
+// child is started under, the launcher's own, and the CPU load's. The names are the policy's:
+// a name the loaded policy does not have is a failed spawn, never an untyped start.
+const char* typeFor(Role role);
+inline constexpr char kLauncherType[] = "sh_launcher_t";
+inline constexpr char kLoadType[] = "sh_load_t";
 
 // Why a machine with `cpus` CPUs and SCHED_FIFO priorities minPriority..maxPriority cannot
 // apply `e`; empty when it can. The launcher asks this for its own row and for every child's

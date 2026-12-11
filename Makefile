@@ -186,7 +186,7 @@ build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/windo
 build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/status_lines.cpp \
                     launcher/status_lines.h launcher/control.h common/messages.h common/params.h common/emg_stream.h common/sched.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp -lsecpol
 
 build/qnx/faultctl: faultctl/main.cpp launcher/control.h
 	mkdir -p build/qnx
@@ -201,7 +201,7 @@ build/qnx/emg_reader: common/emg_stream.h emg-resmgr/replay.h
 # The scenario runner listens on a TCP port for hand-sim's telemetry.
 build/qnx/scenario: fixtures/scenario.cpp launcher/control.h $(QNX_DEPS)
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket -lsecpol
 
 # The T5h toy-policy probe (docs/qnx-feature-check.md); started by hand, in no scenario.
 build/qnx/secpol_target build/qnx/secpol_actor: build/qnx/%: fixtures/%.cpp
@@ -284,7 +284,7 @@ replay:                                     ## make replay REC=<file>: a recorde
 	@test -n "$(REC)" || { echo "usage: make replay REC=<recording under host/sessions/>" >&2; exit 2; }
 	@python3 host/bridge.py --replay "$(REC)"
 
-guest-up:                                   ## start the guest if needed and wait for it
+guest-up:                                   ## start the guest if needed, wait for it, push the security policy
 	@qnx/check.sh guest-up
 
 guest-down:

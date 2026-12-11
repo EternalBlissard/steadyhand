@@ -766,10 +766,28 @@ void schedulingTable() {
            "sched: the text of a row");
 }
 
+// The names are those of qnx/image/secpol/steadyhand.secpol; a test per role, the launcher's
+// own and the load's, and no two alike.
+void policyTypes() {
+    expect(std::string(typeFor(Role::Supervisor)) == "sh_supervisor_t", "type: the supervisor is started as sh_supervisor_t");
+    expect(std::string(typeFor(Role::HandSim)) == "sh_handsim_t", "type: hand-sim is started as sh_handsim_t");
+    expect(std::string(typeFor(Role::Resmgr)) == "sh_resmgr_t", "type: emg-resmgr is started as sh_resmgr_t");
+    expect(std::string(typeFor(Role::Classifier)) == "sh_classifier_t", "type: the classifier is started as sh_classifier_t");
+    expect(std::string(kLauncherType) == "sh_launcher_t", "type: the launcher's own is sh_launcher_t");
+    expect(std::string(kLoadType) == "sh_load_t", "type: the CPU load is started as sh_load_t");
+    const std::vector<std::string> all = {typeFor(Role::Supervisor), typeFor(Role::HandSim), typeFor(Role::Resmgr),
+                                          typeFor(Role::Classifier), kLauncherType, kLoadType};
+    bool distinct = true;
+    for (std::size_t i = 0; i < all.size(); ++i)
+        for (std::size_t k = i + 1; k < all.size(); ++k) distinct = distinct && all[i] != all[k];
+    expect(distinct, "type: six programs, six different types");
+}
+
 }  // namespace
 
 int main() {
     schedulingTable();
+    policyTypes();
     startOrder();
     startTimeouts();
     failuresDuringStart();

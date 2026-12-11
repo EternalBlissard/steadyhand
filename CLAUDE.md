@@ -22,7 +22,7 @@ supervisor whose step function is modelled and proved in Lean 4.
 | `make check` | Host tests, then the scenarios and model parity in the QNX guest. Short report; full output in `build/check/`. Starts the guest if needed. |
 | `make check-host` | Host tests only. Needs no QNX. |
 | `make status` | Branch, uncommitted files, guest up or down, last check result. |
-| `make guest-up` / `make guest-down` | Start (and wait for) or stop the guest. |
+| `make guest-up` / `make guest-down` | Start (and wait for) the guest and push the security policy into it, or stop the guest. |
 | `make run` | Demo run: guest, `launcher -s -l` in it, bridge on the host; prints the page's address. Ctrl-C stops both ends. Guest log: `/data/home/root/steadyhand-run/run.log`. |
 | `make scenarios SCENARIO=<name>` | One target scenario; output in `build/qnx/run/<name>/`. |
 | `make measure` | Baseline timing series (`qnx/measure.sh baseline`): restarts the guest, five valid runs of 120 s on the unloaded pipeline, void when host memory is short. Report written anew in `build/measure/baseline/`, with `host-gaps.md` (arrival gaps of telemetry and status lines on the host); chooses no limit. Not part of `make check`. About 12 minutes. |
@@ -48,6 +48,8 @@ Neither ever counts as a pass.
 - Target code builds with `-std=gnu++20`. Strict `c++20` hides POSIX and QNX declarations.
 - Guest networking is QEMU user-mode: ssh on host port 2222, guest reaches the host at 10.0.2.2.
   After a fresh boot the guest needs about 15 s before ssh answers; `make guest-up` waits.
+- `make guest-up` also pushes the security policy (`qnx/secpol-push.sh`, `docs/security.md`); it
+  is gone at a guest boot, and the launcher starts nothing without it.
 - The guest has no `nc`. Use `qnx/hello-msg/net_probe` for a TCP check.
 - All timings are QEMU guest times on a laptop. Report them as such, never as hardware figures.
 

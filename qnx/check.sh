@@ -4,7 +4,8 @@
 #   qnx/check.sh          host tests, then the scenarios and model parity in the QNX guest
 #   qnx/check.sh host     host tests only (no SDP or guest needed)
 #   qnx/check.sh status   branch, working tree, guest and last check result; runs nothing
-#   qnx/check.sh guest-up start the guest if it is not answering, and wait for it
+#   qnx/check.sh guest-up start the guest if it is not answering, wait for it, and push the
+#                         security policy into it (qnx/secpol-push.sh)
 #
 # Full output goes to build/check/*.log. Exit status is 0 only if every stage passed.
 set -uo pipefail
@@ -17,11 +18,14 @@ MODE="${1:-all}"
 
 guest_answers() { qnx/run-guest.sh ssh true >/dev/null 2>&1; }
 
+# The guest answers and the project's security policy is in force in it (qnx/secpol-push.sh:
+# pushed after every start, left alone when the same policy is already there). A push that
+# fails is a guest that is not up: the launcher starts nothing without the policy.
 guest_up() {
-    if guest_answers; then echo "guest      up (already running)"; return 0; fi
+    if guest_answers; then echo "guest      up (already running)"; qnx/secpol-push.sh; return $?; fi
     qnx/run-guest.sh start >"$OUT/guest.log" 2>&1
     for _ in $(seq 1 30); do
-        if guest_answers; then echo "guest      up (started)"; return 0; fi
+        if guest_answers; then echo "guest      up (started)"; qnx/secpol-push.sh; return $?; fi
         sleep 2
     done
     echo "guest      DOWN: no answer over ssh after 60 s (see build/check/guest.log)"

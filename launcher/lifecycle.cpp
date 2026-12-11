@@ -250,6 +250,16 @@ sched::Entry schedFor(Role role) {
     return sched::kClassifier;   // not reached: the lowest row of the data path
 }
 
+const char* typeFor(Role role) {
+    switch (role) {
+        case Role::Supervisor: return "sh_supervisor_t";
+        case Role::HandSim: return "sh_handsim_t";
+        case Role::Resmgr: return "sh_resmgr_t";
+        case Role::Classifier: return "sh_classifier_t";
+    }
+    return "";   // not reached; no policy has a type of this name, so the spawn would fail
+}
+
 std::string schedProblem(const sched::Entry& e, int cpus, int minPriority, int maxPriority) {
     if (e.priority < minPriority || e.priority > maxPriority) {
         return "priority " + std::to_string(e.priority) + " is outside FIFO's " + std::to_string(minPriority) + ".." +

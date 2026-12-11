@@ -96,6 +96,13 @@
 // after every pass's receive. The launcher's lines name what was asked for; what the kernel
 // then reports is read by scenario launch-sched, not by the launcher.
 //
+// Security policy (qnx/image/secpol/steadyhand.secpol, docs/security.md). Before it attaches its
+// name or starts anything the launcher takes its own type, sh_launcher_t; with no policy in
+// force, or one that does not let it, it says so in one line and exits 1. Each child gets its
+// type (launch::typeFor, the load launch::kLoadType) as a posix_spawn attribute, like its row:
+// a type that cannot be set is a failed spawn, and no child is ever started untyped. The spawn
+// lines name the type asked for; what the kernel reports is read by scenario launch-types.
+//
 // Only the four fixed programs under -b and, on request, cpu-load are started, with arguments built here; nothing a
 // caller says selects a program or a pid. Only pids this process spawned are authorized or
 // killed, with the one case above: a pid from the record, checked against its start time
@@ -118,6 +125,7 @@
 #include <pthread.h>
 #include <devctl.h>
 #include <sched.h>
+#include <secpol/secpol.h>
 #include <spawn.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
@@ -296,8 +304,9 @@ bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr
     return MsgSend(l.coid, m, size, reply, replySize) != -1;
 }
 
-// posix_spawn of `path` with `row` as attributes. Returns 0 and the pid, or the error.
-int spawnWithRow(const std::string& path, const std::vector<std::string>& args, const sched::Entry& row, pid_t* out) {
+// posix_spawn of `path` with `row` and the policy type `type` as attributes. Returns 0 and the
+// pid, or the error.
+int spawnWithRow(const std::string& path, const std::vector<std::string>& args, const sched::Entry& row, const char* type, pid_t* out) {
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
@@ -327,6 +336,20 @@ int spawnWithRow(const std::string& path, const std::vector<std::string>& args, 
     }
     if (rc == 0) rc = posix_spawnattr_setxflags(&attr, flags);
 
+    // The type, applied by the kernel as part of the spawn like the row. After setxflags, not
+    // before: the library call sets the type-id flag itself and a later setxflags would drop
+    // it. With no policy in force the call does nothing and reports success, so the flag and
+    // the type id are read back: a type that was not set is a failed spawn, never an untyped
+    // start.
+    if (rc == 0 && secpol_posix_spawnattr_settypeid(nullptr, &attr, type, SECPOL_TYPE_NAME) != 0) rc = errno != 0 ? errno : EINVAL;
+    if (rc == 0) {
+        std::uint32_t now = 0, typeId = SECPOL_INVALID_TYPE;
+        if (posix_spawnattr_getxflags(&attr, &now) != 0 || (now & POSIX_SPAWN_SETTYPEID) == 0 || (now & flags) != flags ||
+            posix_spawnattr_gettypeid(&attr, &typeId) != 0 || typeId == SECPOL_INVALID_TYPE) {
+            rc = ENOTSUP;
+        }
+    }
+
     if (rc == 0) rc = posix_spawn(out, path.c_str(), nullptr, &attr, argv.data(), environ);
     posix_spawnattr_destroy(&attr);
     return rc;
@@ -336,14 +359,16 @@ void doSpawn(Launcher& l, Role role, int number) {
     const std::vector<std::string> args = launch::childArgs(l.cfg, role, number);
     const std::string path = l.bin + "/" + launch::program(role);
     const sched::Entry row = launch::schedFor(role);
+    const char* type = launch::typeFor(role);
     pid_t pid = -1;
-    const int rc = spawnWithRow(path, args, row, &pid);
+    const int rc = spawnWithRow(path, args, row, type, &pid);
 
     Child& c = child(l, role);
     c.number = number;
     if (rc != 0) {
         c.pid = -1;
-        say(l, "spawn %s FAILED: %s with %s: %s", label(role, c).c_str(), path.c_str(), launch::schedText(row).c_str(), strerror(rc));
+        say(l, "spawn %s FAILED: %s with %s, type %s: %s", label(role, c).c_str(), path.c_str(), launch::schedText(row).c_str(), type,
+            strerror(rc));
         launch::Event failed;
         failed.kind = launch::EventKind::SpawnFailed;
         failed.nowMs = sinceStart(l);
@@ -363,7 +388,8 @@ void doSpawn(Launcher& l, Role role, int number) {
     }
     std::string line;
     for (std::size_t i = 1; i < args.size(); ++i) line += " " + args[i];
-    say(l, "spawn %s pid %d:%s", label(role, c).c_str(), static_cast<int>(pid), line.empty() ? " (no arguments)" : line.c_str());
+    say(l, "spawn %s pid %d type %s:%s", label(role, c).c_str(), static_cast<int>(pid), type,
+        line.empty() ? " (no arguments)" : line.c_str());
     say(l, "scheduling: %s pid %d started with %s", label(role, c).c_str(), static_cast<int>(pid), launch::schedText(row).c_str());
 }
 
@@ -374,9 +400,9 @@ void doSpawnLoad(Launcher& l) {
     const std::string path = l.bin + "/" + launch::kLoadProgram;
     const sched::Entry row = launch::loadSched();
     pid_t pid = -1;
-    const int rc = spawnWithRow(path, {launch::kLoadProgram}, row, &pid);
+    const int rc = spawnWithRow(path, {launch::kLoadProgram}, row, launch::kLoadType, &pid);
     if (rc != 0) {
-        say(l, "spawn load FAILED: %s with %s: %s", path.c_str(), launch::schedText(row).c_str(), strerror(rc));
+        say(l, "spawn load FAILED: %s with %s, type %s: %s", path.c_str(), launch::schedText(row).c_str(), launch::kLoadType, strerror(rc));
         launch::Event gone;
         gone.kind = launch::EventKind::LoadGone;
         gone.nowMs = sinceStart(l);
@@ -385,8 +411,8 @@ void doSpawnLoad(Launcher& l) {
     }
     l.loadPid = pid;
     l.loadStartMs = sinceStart(l);
-    say(l, "spawn load pid %d: %s (no arguments), ends by itself after %llu ms, its own timer at %llu ms", static_cast<int>(pid),
-        launch::kLoadProgram, static_cast<unsigned long long>(control::kLoadMs), static_cast<unsigned long long>(control::kLoadBoundMs));
+    say(l, "spawn load pid %d type %s: %s (no arguments), ends by itself after %llu ms, its own timer at %llu ms", static_cast<int>(pid),
+        launch::kLoadType, launch::kLoadProgram, static_cast<unsigned long long>(control::kLoadMs), static_cast<unsigned long long>(control::kLoadBoundMs));
     say(l, "scheduling: load pid %d started with %s", static_cast<int>(pid), launch::schedText(row).c_str());
 }
 
@@ -855,6 +881,26 @@ bool applyOwnScheduling(Launcher& l) {
     return true;
 }
 
+// The launcher's own type of the security policy (docs/security.md), taken by the launcher
+// itself before it attaches its name or starts anything. False, after one line that says why:
+// no policy is in force in this guest, or the policy in force does not let this process
+// become launch::kLauncherType. The launcher must not start then.
+bool takeOwnType(Launcher& l) {
+    std::uint32_t policy = SECPOL_POLICY_ID_NO_POLICY;
+    if (secpol_get_policy_id(&policy) != 0 || policy == SECPOL_POLICY_ID_NO_POLICY) {
+        say(l, "policy: no security policy is in force in this guest (make guest-up pushes it): nothing started");
+        return false;
+    }
+    if (secpol_transition_type(nullptr, launch::kLauncherType, SECPOL_TYPE_NAME) != 0) {
+        say(l, "policy: the launcher cannot take the type %s under policy id %u: %s: nothing started", launch::kLauncherType, policy,
+            strerror(errno));
+        return false;
+    }
+    say(l, "policy: launcher pid %d runs as type %s (policy id %u); children get theirs at spawn (launcher/lifecycle.cpp)",
+        static_cast<int>(getpid()), launch::kLauncherType, policy);
+    return true;
+}
+
 int usage() {
     fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-z <ms>] [-t <ipv4>:<port>] "
                     "[-s [-l <file>]] [-k <record>]\n"
@@ -999,6 +1045,7 @@ int main(int argc, char** argv) {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         l.startMs = monotonicMs();
         say(l, "cleanup only (-K), nothing will be started; launcher pid %d", static_cast<int>(getpid()));
+        if (!takeOwnType(l)) leave(l, 1, "no type for the launcher");
         l.control = name_attach(nullptr, control::kLauncherName, 0);
         if (l.control == nullptr) {
             say(l, "control: cannot attach the name %s: %s", control::kLauncherName, strerror(errno));
@@ -1037,6 +1084,7 @@ int main(int argc, char** argv) {
     say(l, "sensor fault %u hops, counted as running for %llu ms", control::kSensorFaultHops,
         static_cast<unsigned long long>(control::kSensorFaultCountedMs));
 
+    if (!takeOwnType(l)) leave(l, 1, "no type for the launcher");
     if (!applyOwnScheduling(l)) leave(l, 1, "the scheduling table cannot be applied: nothing started");
 
     // The control channel, before anything is started: a second launcher cannot take the name.
