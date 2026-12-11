@@ -53,7 +53,19 @@ here: 2026-12-11, commit `0bf3567`, QEMU guest on a laptop.
 `make check`, `make run` and everything else that touches the guest need a local QNX SDP 8.0
 and a guest image built on the same machine; neither is in this repository, and none of it
 runs on a CI or cloud machine (QNX non-commercial licence). `make check-host` needs no QNX.
-Step-by-step instructions for a clean clone are not written yet.
+
+## Build and run
+
+```
+make check-host        # host half: Lean proofs, trace replay, coverage, host tests; needs no QNX
+qnx/build-image.sh     # once, with your own QNX SDP 8.0: the guest image, outside the repository
+make check             # host half, then the scenarios and the model parity in the QEMU guest
+```
+
+What each needs, the lines to expect and what to do with a red are in
+[docs/reproduce.md](docs/reproduce.md). A fresh clone was shown to pass `make check-host` on
+the development laptop (2026-12-11); the guest half is written there but not yet shown from a
+clean clone. `make run` starts the demo and prints the page's address.
 
 ## Architecture
 
