@@ -1534,7 +1534,9 @@ No `lost` range lay across a run change.
 ## The disturbances: whole-guest pause or inside the guest (2026-12-10)
 
 **Status: read from the records on disk only. No new run was made for this section, no kernel
-trace was taken and no process was added to the guest. Host probe series: owed (below).**
+trace was taken and no process was added to the guest. Host probe series: made on 2026-12-11
+(below): one event in five runs, and at it the probe saw neither the host's loop late nor a
+QEMU thread waiting; the 17 events of Dec 10 keep no host record.**
 
 The sections above name short disturbances and leave them unexamined: a flood that was
 disturbed from before its own start, single tick spacings of 16 to 43 ms, stretches in which
@@ -1684,23 +1686,111 @@ event (larger only in two runs with none: 127 and 83 ms). In no event does the o
 the pause: the guest's clock ran on through every one of them. Why the two clocks move
 against each other is not answered here.
 
-### Host probe series: owed
+### Host probe series (2026-12-11)
 
-The records leave open what the host did at those moments, and that is testable: one series
-with the Dec 9 host probe beside it would show whether the host's own loop was late or a
-QEMU thread waited for a CPU when an event occurs. By this task's rule such a series is
-started only with host swap in use at or below the limit in force and 1500 MB available.
-When the reading of the records was done: `Thu Dec 10 17:41:30 UTC 2026`, limit in force
-1000 MB (the project owner's line for Dec 10; standing limit 500 MB),
+History: on Dec 10 this series was owed and not started, because the host had 1101 MB of swap
+in use at the decision (17:41 UTC), above that day's limit of 1000 MB; no run was made with a
+host probe on any day but Dec 9, so none of the 17 events above has a host record.
+
+**How it was made.** One `make measure-events` series (5 runs of 120 s, 10 floods a run at 20
+requests per 10 ms), started 2026-12-11 04:07:13 UTC, 3 min 42 s after a laptop restart
+(`uptime -s`: `2026-12-11 04:03:31`), with a host-side probe running beside it from before the
+series' guest start to after its last run. `SWAP_LIMIT_MB=1000` (the project owner's line for
+Dec 11; standing limit 500 MB). Two other agent sessions were open on the host. `free -m`
+before the series and after it:
 
 ```
                total        used        free      shared  buff/cache   available
-Mem:            7614        4511         450          13        2957        3102
-Swap:           2048        1101         946
+Mem:            7614        3620         529          15        3772        3993
+Swap:           2048           0        2048
+
+Mem:            7614        3786         282          15        3852        3827
+Swap:           2048           0        2048
 ```
 
-1101 MB of swap in use: above the limit. The series was not started. No run was made with a
-host probe on any day but Dec 9, so for none of the 17 events is there a host record.
+Swap in use was 0 MB at both readings of every run. 5 VALID of 5 attempts, none VOID or
+REFUSED, 50 floods, 200000 requests sent and refused, no run Failed.
+
+The probe is the Dec 9 host probe (a loop that sleeps 2 ms; kept outside the repository) with
+five changes: (1) every stamp is the host's `time.monotonic_ns()`, the clock of the series'
+own host stamps; (2) when the QEMU process goes away it reads the pid file again every 200 ms
+and writes `P <ns> <pid>` when it names a live process; (3) `A <ns>` every 10 s; (4) once a
+second, when not all zero, `M`: the growth of QEMU's major faults and of the host's `pswpin`
+and `pswpout`; (5) no load-average line. Unchanged: `S <ns> <late us>` when the loop woke more
+than 10 ms after its last wake; `Q <ns> <wait us> ...` when the run-queue wait of a QEMU thread
+(`/proc/<pid>/task/<tid>/schedstat`, second field) grew by more than 5 ms in one 50 ms sample.
+It reads the pid file and `/proc`, and writes its own log only.
+
+**How it was read** (`tests/stall_cases.py --host-probe`; rules fixed before the series). An
+event's interval, first gap's start to last gap's end, is put on the host clock by the run's
+own telemetry lines (arrival of the last line stamped at or before its start, of the first
+stamped at or after its end; no run-wide offset) and widened by 60 ms on each side: the
+event's host window. An `S` line covers its lateness up to its stamp, a `Q` line the 60 ms up
+to its stamp. Host word: `host late` (an `S` cover overlaps the window), `QEMU thread waited`
+(a `Q` cover does), `both`, `neither seen`, `no probe record` (no probe line within 15 s, or
+the probe was not watching that run's QEMU process).
+
+**The probe's log.** 65 `A` lines, 10.000 to 10.002 s apart, from 26 s before run 1's first
+telemetry line to 9 s after run 5's stop; `P` for the series' QEMU process 24 s before run 1's
+first telemetry line, none after; **0 `S` lines, 0 `Q` lines, 0 `M` lines** in the 599 s of
+the five runs' host intervals. Read from `/proc` 4 minutes after the series (some busy loops
+of the session's own had run on the host in between): since the guest's start the two vCPU
+threads had waited for a CPU 56.0 and 51.4 ms in all, over 435 thousand and 387 thousand
+times on a CPU, and QEMU's main thread 6.7 ms.
+
+**1. Every event against the probe** (QEMU guest times on a laptop; host figures are the laptop's own)
+
+| run | at s | class | verdict | largest gap ms | host window ms | host word | largest S lateness ms | largest Q wait ms | M lines within 1 s |
+|---|---:|---|---|---:|---:|---|---:|---:|---:|
+| run4 | 101.833 | between floods | not decided | 24.68 | 148.1 | neither seen | - | - | - |
+
+The event: one tick spacing of 24.68 ms (101.808 to 101.833 s), 0.20 s before the tenth
+flood's start; hand-sim's samples at most 17.69 ms apart across it ("neither paused nor on
+time"), its wait for the reply 0.16 ms at most; telemetry arrival gap on the host 28.1 ms at
+that line. Checked by hand against the raw files: the window is 705327.8 to 705475.9 ms on the
+host clock, and the probe's only lines within 15 s of it are three `A` lines.
+
+**2. Per class, all five runs** (per run: `build/measure/events/host-probe.md`)
+
+| class | events | seconds | S lines | Q lines | S or Q overlapping no event's window |
+|---|---:|---:|---:|---:|---:|
+| first 2 s of a run | 0 | 10.0 | 0 | 0 | 0 |
+| in a flood | 0 | 99.5 | 0 | 0 | 0 |
+| after a flood (1000 ms) | 0 | 50.0 | 0 | 0 | 0 |
+| between floods | 1 | 435.3 | 0 | 0 | 0 |
+| all classes | 1 | 594.7 | 0 | 0 | 0 |
+
+**3. Verdict word against host word, events**
+
+| verdict | host late | QEMU thread waited | both | neither seen | no probe record | all |
+|---|---:|---:|---:|---:|---:|---:|
+| whole guest | 0 | 0 | 0 | 0 | 0 | 0 |
+| one CPU | 0 | 0 | 0 | 0 | 0 | 0 |
+| one process | 0 | 0 | 0 | 0 | 0 | 0 |
+| not decided | 0 | 0 | 0 | 1 | 0 | 1 |
+| all verdicts | 0 | 0 | 0 | 1 | 0 | 1 |
+
+**Against Dec 10.** This series: 1 event in 594.7 s (0.10 a minute) on a host with 0 MB of
+swap in use; between floods 1 in 435.3 s, in a flood 0 in 99.5 s. The count over all runs of
+Dec 10: 17 in 5772 s (0.18 a minute); in a flood 3 in 426 s, between floods 10 in 1966 s. The
+Dec 10 events series of the same kind, renamed by the series script to
+`build/measure/events-20261210T133118Z`, was made with 875 MB of swap in use. No stop of
+both CPU 0 streams, no slow stretch and no `whole guest` or `one CPU` event occurred in this
+series; the largest tick spacings of the five runs were 14.19, 11.29, 17.81, 24.68 and
+15.55 ms.
+
+**What it is worth.** One series, one day, one event, and that one of the weakest kind. For
+that event the probe saw the Linux host's loop on time and no QEMU thread waiting 5 ms for a
+CPU. The series says nothing about what the host did at stops or slow stretches like those of
+Dec 10, since none occurred; it does not show that such events need a host short of memory
+(one series against one day). `S` sees the WSL2 Linux side standing still, not why, and not
+the Windows host beneath it; `Q` sees waiting for a CPU, not a thread blocked inside the host
+kernel; a pause with neither is below this probe, which is not proof that it began inside the
+guest. That the probe can write an `S` line was checked after the series (stopped for 50 ms
+by a signal: `S` with 53.6 ms); a `Q` line was not provoked (32 busy loops for 5 s on the
+8-CPU host beside an idle guest gave none); the Dec 9 logs made by the same lines of code hold
+`Q` lines. In the log all QEMU threads carry the same name, so a `Q` line would name the
+thread by its id only.
 
 ### Finding
 
@@ -1709,7 +1799,9 @@ and C1, which began before its flooder existed), and not one thing: stops of 20 
 everything stamped on CPU 0, one of them with a message handled in the middle, and slow
 stretches of up to 0.5 s in which the ticks keep coming and everything below them is late on
 both CPUs; in none did the guest's clock stand still; open: whether the host was late or a
-QEMU thread waited at those moments (no host record exists for any of them), what CPU 1 did
+QEMU thread waited at those moments (no host record exists for any of the 17; the probe
+series of Dec 11 had one event, a single tick spacing of 24.68 ms, and at it neither was
+seen; it had no stop and no slow stretch, so for those the question stays open), what CPU 1 did
 during the stops (nothing there has a stamp), and whether the three stops in `max` run1's last
 two floods are the flood's doing.**
 
@@ -1734,6 +1826,13 @@ two floods are the flood's doing.**
   the kernel trace is the tool that says who ran on which CPU; a pause of the whole guest
   shows in it only as a hole. The probe at priority 63 on each CPU would say whether a CPU
   ran at all, and changes what is measured. Neither was run here.
+
+**For D6** (facts of the Dec 11 host probe series; no proposal). Events with host word
+`neither seen` and a verdict of `one CPU`, `one process` or `not decided`, where a kernel
+trace could say who ran: 1 (`not decided`; one tick spacing of 24.68 ms between floods).
+Events with `host late` or `both`, which a guest trace shows only as a hole: 0. Events in a
+flood: 0 in 99.5 s of 50 floods. The 17 events of Dec 10 have no host record and are in
+neither count.
 
 ### Not examined
 

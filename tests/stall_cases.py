@@ -3,6 +3,8 @@
 
     tests/stall_cases.py <measure dir>                 count over every run folder below it
     tests/stall_cases.py --around <run dir> <seconds>  every stream of one run around one moment
+    tests/stall_cases.py --host-probe <probe log> <series dir>
+                                                       each event of one series against a host probe's log
 
 Reads only what qnx/measure.sh and the starvation series left on disk, through the readers of
 tests/measure_report.py and tests/host_gaps.py. Measures and counts; it chooses no limit, names
@@ -64,6 +66,37 @@ clock) moved in the run, and how much of that movement lies across the events.
 Prints the tables and writes them to <measure dir>/stalls/stalls.txt and stalls.md, anew every
 time. Exit status 0 when at least one run was counted, 1 when none, 2 on a usage error. All
 times are whatever clock the target had: for the QEMU guest, guest times on a laptop.
+
+--host-probe (rules fixed before the series existed). The probe log is a host-side record made
+beside the series, every stamp the host's time.monotonic_ns(), the clock of telemetry.stamps
+and stop_host_ns:
+    S <ns> <late us>                    the probe's own 2 ms loop woke that long after its last wake
+    Q <ns> <wait us> tid <tid> <comm>   a QEMU thread's run-queue wait grew that much in one sample
+    P <ns> <pid>                        the probe found the QEMU process (again)
+    A <ns>                              the probe was alive (every 10 s)
+    M <ns> <majflt> <pswpin> <pswpout>  growth in one second of QEMU's major faults and the host's swap counts
+Events, classes and verdicts are the ones above. An event's interval (first gap's start to last
+gap's end) becomes host time by the run's own telemetry lines: its start by the arrival of the
+last line with tNs at or before it, its end by the arrival of the first line with tNs at or
+after it (no run-wide offset: it moves within a run). The event's host window is that interval
+widened by 60 ms on each side. An S line covers [ns - late, ns], a Q line [ns - 60 ms, ns].
+Host word of an event:
+    host late            an S line's cover overlaps the window, no Q line's does
+    QEMU thread waited   a Q line's cover overlaps it, no S line's does
+    both                 both do
+    neither seen         neither does
+    no probe record      no line of the probe within 15 s to each side of the window; or no P line
+                         before the event; or a P line later than the run's first telemetry line
+                         (the process the probe watched is not the one that ran the whole run;
+                         the run's files do not hold the pid, so this is what can be checked);
+                         or the event cannot be placed (no telemetry line on one side of it)
+Per run, over its host interval (first telemetry arrival to stop_host_ns): the S and Q lines,
+each put into the class of the guest time its stamp maps to (by the last telemetry line that
+arrived before it), and how many of them overlap no event's window. VOID and REFUSED runs are
+listed and are in no count. S sees the Linux host's loop standing still, not why; Q sees a wait
+for a CPU, not a thread blocked inside the host kernel. Tables are printed and written to
+<series dir>/host-probe.txt and host-probe.md, anew every time; exit status as above, 1 also
+when the probe log cannot be read.
 """
 import bisect
 import json
@@ -98,6 +131,12 @@ CLASS_TEXT = [
     (UNSTRESSED, "unstressed (no flood, no load)"),
 ]
 VERDICTS = ["whole guest", "one CPU", "one process", "not decided"]
+
+HOST_WIDEN_NS = 60 * MS             # an event's host window: its interval and this much on each side
+Q_COVER_NS = 60 * MS                # a Q line covers this long up to its stamp
+PROBE_NEAR_NS = 15_000_000_000      # no probe line this near the window: no probe record
+M_NEAR_NS = 1_000_000_000           # M lines this near the window are shown with the event
+HOST_WORDS = ["host late", "QEMU thread waited", "both", "neither seen", "no probe record"]
 
 
 class Streams:
@@ -552,8 +591,249 @@ def around(run_dir, at_s, out=sys.stdout):
             print(f"window age {age} us, its command stamped at {seconds(ns, s.start)}", file=out)
 
 
+# ---------------------------------------------------------------------------------------
+# --host-probe
+
+class Probe:
+    """A host probe's log: every list sorted by stamp (host monotonic ns)."""
+
+    def __init__(self):
+        self.S = []     # (ns, late us)
+        self.Q = []     # (ns, wait us, tid, comm)
+        self.P = []     # (ns, pid)
+        self.A = []     # ns
+        self.M = []     # (ns, majflt, pswpin, pswpout)
+        self.bad = 0    # lines of no known kind
+        self.all = []   # every stamp
+
+
+def read_probe(path):
+    probe = Probe()
+    for line in Path(path).read_text(errors="replace").splitlines():
+        f = line.split()
+        if not f:
+            continue
+        try:
+            ns = int(f[1])
+            if f[0] == "S" and len(f) == 3:
+                probe.S.append((ns, int(f[2])))
+            elif f[0] == "Q" and len(f) >= 5 and f[3] == "tid":
+                probe.Q.append((ns, int(f[2]), int(f[4]), " ".join(f[5:])))
+            elif f[0] == "P" and len(f) == 3:
+                probe.P.append((ns, int(f[2])))
+            elif f[0] == "A" and len(f) == 2:
+                probe.A.append(ns)
+            elif f[0] == "M" and len(f) == 5:
+                probe.M.append((ns, int(f[2]), int(f[3]), int(f[4])))
+            else:
+                probe.bad += 1
+                continue
+            probe.all.append(ns)
+        except (IndexError, ValueError):
+            probe.bad += 1
+    for rows in (probe.S, probe.Q, probe.P, probe.A, probe.M, probe.all):
+        rows.sort()
+    return probe
+
+
+def host_window(telemetry, a, b):
+    """The host window of the guest interval [a, b], or None when it cannot be placed.
+    telemetry: [(arrival ns, tNs)]."""
+    before = [ns for ns, t in telemetry if t <= a]
+    after = [ns for ns, t in telemetry if t >= b]
+    if not before or not after:
+        return None
+    return (max(before) - HOST_WIDEN_NS, min(after) + HOST_WIDEN_NS)
+
+
+def s_overlaps(line, window):
+    return line[0] >= window[0] and line[0] - line[1] * 1000 <= window[1]
+
+
+def q_overlaps(line, window):
+    return line[0] >= window[0] and line[0] - Q_COVER_NS <= window[1]
+
+
+def host_word(probe, window, run_from):
+    """{word, s_us, q_us, q_comm, m, pid, note} of one event; run_from: the arrival of the
+    run's first telemetry line."""
+    out = {"word": "no probe record", "s_us": None, "q_us": None, "q_comm": "", "m": [], "pid": None,
+           "note": "", "window": window}
+    if window is None:
+        out["note"] = "the event cannot be placed on the host clock: no telemetry line on one side of it"
+        return out
+    lo, hi = window
+    if bisect.bisect_right(probe.all, hi + PROBE_NEAR_NS) == bisect.bisect_left(probe.all, lo - PROBE_NEAR_NS):
+        out["note"] = f"no line of the probe within {PROBE_NEAR_NS // 1_000_000_000} s of the event"
+        return out
+    found = [p for p in probe.P if p[0] <= hi]
+    if not found:
+        out["note"] = "no P line before the event"
+        return out
+    out["pid"] = found[-1][1]
+    if run_from is not None and found[-1][0] > run_from:
+        out["note"] = f"the probe found QEMU (pid {found[-1][1]}) only after the run's first telemetry line"
+        return out
+    late = [s for s in probe.S if s_overlaps(s, window)]
+    waited = [q for q in probe.Q if q_overlaps(q, window)]
+    if late:
+        out["s_us"] = max(s[1] for s in late)
+    if waited:
+        worst = max(waited, key=lambda q: q[1])
+        out["q_us"], out["q_comm"] = worst[1], worst[3]
+    out["m"] = [m for m in probe.M if lo - M_NEAR_NS <= m[0] <= hi + M_NEAR_NS]
+    out["word"] = ("both" if late and waited else "host late" if late else
+                   "QEMU thread waited" if waited else "neither seen")
+    return out
+
+
+class Probed:
+    """One counted run against the probe: every event's host word, and the probe's S and Q
+    lines inside the run's host interval by class."""
+
+    def __init__(self, s, stop_ns, probe):
+        self.run = Counted(s)
+        telemetry = sorted(s.telemetry)
+        arrivals = [ns for ns, _ in telemetry]
+        self.host_from = arrivals[0] if arrivals else None
+        self.host_to = stop_ns if stop_ns is not None else (arrivals[-1] if arrivals else None)
+        for e in self.run.events:
+            e["host"] = host_word(probe, host_window(telemetry, e["from"], e["to"]), self.host_from)
+        windows = [e["host"]["window"] for e in self.run.events if e["host"]["window"] is not None]
+        self.lines = {}     # class -> {"S": [late us], "Q": [wait us], "S outside": n, "Q outside": n}
+        if self.host_from is None:
+            return
+
+        def cls(ns):
+            i = max(bisect.bisect_right(arrivals, ns) - 1, 0)
+            return class_of(telemetry[i][1] + ns - arrivals[i], s.start, s.loads)
+
+        for kind, rows, overlaps in (("S", probe.S, s_overlaps), ("Q", probe.Q, q_overlaps)):
+            for row in rows:
+                if self.host_from <= row[0] <= self.host_to:
+                    c = self.lines.setdefault(cls(row[0]), {"S": [], "Q": [], "S outside": 0, "Q outside": 0})
+                    c[kind].append(row[1])
+                    if not any(overlaps(row, w) for w in windows):
+                        c[kind + " outside"] += 1
+
+
+def examine_probed(run_dir, tick_us, probe):
+    """examine() with the probe: ('counted', Probed) | (the other kinds, reason)."""
+    run_dir = Path(run_dir)
+    if not any(run_dir.glob("*.trace")) and not (run_dir / "host.txt").is_file():
+        return "not a run", "neither a step log nor a host.txt"
+    verdict, why, _run, host = mr.verdict_of(run_dir, tick_us)
+    if verdict != "VALID":
+        return verdict, why
+    stop = host.get("stop_host_ns", "").strip()
+    try:
+        return "counted", Probed(read_streams(run_dir), int(stop) if stop.isdigit() else None, probe)
+    except mr.Refused as e:
+        return "REFUSED", str(e)
+
+
+def us_ms(us):
+    return "-" if us is None else f"{us / 1000:.1f}"
+
+
+def host_tables(root, results, probe):
+    """[(title, header, rows)] from [(run dir, kind, Probed or reason)]."""
+    root = Path(root)
+    counted = [(p, w) for p, k, w in results if k == "counted"]
+    tables = []
+    rows = []
+    for path, kind, what in results:
+        name = str(path.relative_to(root))
+        if kind != "counted":
+            rows.append([name, kind, what])
+            continue
+        if what.host_from is None:
+            note = "no host stamps: its events cannot be placed, no probe line counted"
+        else:
+            note = (f"{len(what.run.events)} event(s); host interval {(what.host_to - what.host_from) / 1e9:.1f} s, "
+                    f"{sum(len(c['S']) for c in what.lines.values())} S and "
+                    f"{sum(len(c['Q']) for c in what.lines.values())} Q line(s) in it")
+        rows.append([name, "counted", note])
+    tables.append((f"Run folders (probe log: {len(probe.S)} S, {len(probe.Q)} Q, {len(probe.P)} P, {len(probe.A)} A, "
+                   f"{len(probe.M)} M line(s), {probe.bad} of no known kind)",
+                   ["run folder", "", "events and probe lines, or the reason"], rows))
+
+    rows = []
+    for path, w in counted:
+        for e in w.run.events:
+            h = e["host"]
+            rows.append([
+                str(path.relative_to(root)), seconds(e["time"], w.run.start), dict(CLASS_TEXT)[e["class"]],
+                e["verdict"], f"{e['largest_ms']:.2f}", f"{(e['to'] - e['from']) / 1e6:.2f}",
+                "-" if h["window"] is None else f"{(h['window'][1] - h['window'][0]) / 1e6:.1f}",
+                h["word"], us_ms(h["s_us"]), us_ms(h["q_us"]), h["q_comm"] or "-",
+                "; ".join(f"majflt +{m[1]} pswpin +{m[2]} pswpout +{m[3]}" for m in h["m"]) or "-",
+                h["note"] or "-"])
+    tables.append((f"1. Every event against the probe ({LABEL}; host figures are the laptop's own; window = the event's "
+                   f"interval on the host clock and {HOST_WIDEN_NS // MS} ms on each side)",
+                   ["run", "at s", "class", "verdict", "largest gap ms", "first gap's start to last gap's end ms",
+                    "host window ms", "host word", "largest S lateness ms", "largest Q wait ms", "that thread",
+                    f"M lines within {M_NEAR_NS // 1_000_000_000} s", "note"], rows))
+
+    rows = []
+    total = {"events": 0, "s": 0.0, "S": [], "Q": [], "S outside": 0, "Q outside": 0}
+    for path, w in counted:
+        for key, text in CLASS_TEXT:
+            secs = w.run.exposure.get(key, 0)
+            c = w.lines.get(key, {"S": [], "Q": [], "S outside": 0, "Q outside": 0})
+            events = sum(1 for e in w.run.events if e["class"] == key)
+            if not secs and not events and not c["S"] and not c["Q"]:
+                continue
+            rows.append([str(path.relative_to(root)), text, events, f"{secs:.1f}", len(c["S"]),
+                         us_ms(max(c["S"], default=None)), len(c["Q"]), us_ms(max(c["Q"], default=None)),
+                         c["S outside"], c["Q outside"]])
+            total["events"] += events
+            total["s"] += secs
+            for k in ("S", "Q"):
+                total[k] += c[k]
+                total[k + " outside"] += c[k + " outside"]
+    rows.append(["all counted runs", "all classes", total["events"], f"{total['s']:.1f}", len(total["S"]),
+                 us_ms(max(total["S"], default=None)), len(total["Q"]), us_ms(max(total["Q"], default=None)),
+                 total["S outside"], total["Q outside"]])
+    tables.append(("2. Per run and class: events, and the probe's lines in the run's host interval "
+                   "(seconds: guest time from the run's first to its last tick or sample; a line's class: "
+                   "that of the guest time its stamp maps to)",
+                   ["run", "class", "events", "seconds", "S lines", "largest S ms", "Q lines", "largest Q ms",
+                    "S overlapping no event's window", "Q overlapping no event's window"], rows))
+
+    events = [e for _, w in counted for e in w.run.events]
+    rows = [[v] + [sum(1 for e in events if e["verdict"] == v and e["host"]["word"] == h) for h in HOST_WORDS]
+            + [sum(1 for e in events if e["verdict"] == v)] for v in VERDICTS]
+    rows.append(["all verdicts"] + [sum(1 for e in events if e["host"]["word"] == h) for h in HOST_WORDS] + [len(events)])
+    tables.append(("3. Verdict word against host word, events", ["verdict"] + HOST_WORDS + ["all"], rows))
+    return tables
+
+
+def host_probe(log, root):
+    try:
+        probe = read_probe(log)
+    except OSError as e:
+        print(f"stall_cases: {e}", file=sys.stderr)
+        return 1
+    tick_us = mr.default_tick_ms() * 1000
+    results = [(path,) + examine_probed(path, tick_us, probe) for path in run_folders(root)]
+    tables = host_tables(root, results, probe)
+    counted = [w for _, k, w in results if k == "counted"]
+    n = sum(len(w.run.events) for w in counted)
+    secs = sum(sum(w.run.exposure.values()) for w in counted)
+    last = f"{n} event(s) in {secs:.1f} s of {len(counted)} counted run(s); every event has one host word\n"
+    text = "".join(mr.table_text(title, header, rows) for title, header, rows in tables) + last
+    md = "".join(mr.table_md(title, header, rows) for title, header, rows in tables) + "\n" + last
+    sys.stdout.write(text)
+    (Path(root) / "host-probe.txt").write_text(text)
+    (Path(root) / "host-probe.md").write_text(md)
+    return 0 if counted else 1
+
+
 def main(argv):
     args = argv[1:]
+    if len(args) == 3 and args[0] == "--host-probe" and Path(args[2]).is_dir():
+        return host_probe(Path(args[1]), Path(args[2]))
     if len(args) == 3 and args[0] == "--around":
         try:
             around(Path(args[1]), float(args[2]))
