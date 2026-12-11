@@ -102,6 +102,9 @@
 // type (launch::typeFor, the load launch::kLoadType) as a posix_spawn attribute, like its row:
 // a type that cannot be set is a failed spawn, and no child is ever started untyped. The spawn
 // lines name the type asked for; what the kernel reports is read by scenario launch-types.
+// The classifier alone also gets a user id and group id of its own (launch::credFor) the same
+// way, named on its spawn line, and in an audit run its two record files are made here and
+// given to that user first (handOver): ids or files that cannot be set are a failed spawn too.
 //
 // Only the four fixed programs under -b and, on request, cpu-load are started, with arguments built here; nothing a
 // caller says selects a program or a pid. Only pids this process spawned are authorized or
@@ -304,9 +307,10 @@ bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr
     return MsgSend(l.coid, m, size, reply, replySize) != -1;
 }
 
-// posix_spawn of `path` with `row` and the policy type `type` as attributes. Returns 0 and the
-// pid, or the error.
-int spawnWithRow(const std::string& path, const std::vector<std::string>& args, const sched::Entry& row, const char* type, pid_t* out) {
+// posix_spawn of `path` with `row`, the policy type `type` and, when `cred` has them, a user
+// id and group id as attributes. Returns 0 and the pid, or the error.
+int spawnWithRow(const std::string& path, const std::vector<std::string>& args, const sched::Entry& row, const char* type,
+                 const launch::Cred& cred, pid_t* out) {
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
@@ -334,6 +338,12 @@ int spawnWithRow(const std::string& path, const std::vector<std::string>& args, 
         flags |= POSIX_SPAWN_EXPLICIT_CPU;
         rc = row.cpu >= 0 && row.cpu < 64 ? pthread_spawnattr_setrunmask_np(&attr, std::uint64_t{1} << row.cpu) : EINVAL;
     }
+    // The user id and group id, applied by the kernel as part of the spawn like the row. Read
+    // back below with the flags: ids that were not set are a failed spawn, never a start as root.
+    if (rc == 0 && cred.set) {
+        flags |= POSIX_SPAWN_SETCRED;
+        rc = posix_spawnattr_setcred(&attr, static_cast<uid_t>(cred.uid), static_cast<gid_t>(cred.gid));
+    }
     if (rc == 0) rc = posix_spawnattr_setxflags(&attr, flags);
 
     // The type, applied by the kernel as part of the spawn like the row. After setxflags, not
@@ -348,10 +358,29 @@ int spawnWithRow(const std::string& path, const std::vector<std::string>& args, 
             posix_spawnattr_gettypeid(&attr, &typeId) != 0 || typeId == SECPOL_INVALID_TYPE) {
             rc = ENOTSUP;
         }
+        if (rc == 0 && cred.set) {
+            uid_t uid = 0;
+            gid_t gid = 0;
+            if (posix_spawnattr_getcred(&attr, &uid, &gid) != 0 || uid != static_cast<uid_t>(cred.uid) ||
+                gid != static_cast<gid_t>(cred.gid)) {
+                rc = ENOTSUP;
+            }
+        }
     }
 
     if (rc == 0) rc = posix_spawn(out, path.c_str(), nullptr, &attr, argv.data(), environ);
     posix_spawnattr_destroy(&attr);
+    return rc;
+}
+
+// Creates `path` empty, mode 0644, and gives it to `cred`: a record file a non-root child
+// opens for writing in a directory only root may write. Returns 0 or the error.
+int handOver(const std::string& path, const launch::Cred& cred) {
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd == -1) return errno;
+    int rc = 0;
+    if (fchmod(fd, 0644) == -1 || fchown(fd, static_cast<uid_t>(cred.uid), static_cast<gid_t>(cred.gid)) == -1) rc = errno;
+    close(fd);
     return rc;
 }
 
@@ -360,15 +389,30 @@ void doSpawn(Launcher& l, Role role, int number) {
     const std::string path = l.bin + "/" + launch::program(role);
     const sched::Entry row = launch::schedFor(role);
     const char* type = launch::typeFor(role);
+    const launch::Cred cred = launch::credFor(role);
+    const std::string ids = cred.set ? " uid " + std::to_string(cred.uid) : "";
     pid_t pid = -1;
-    const int rc = spawnWithRow(path, args, row, type, &pid);
+    // A child with ids of its own cannot create its record files where root made the
+    // directory: they are made here and handed over. One that cannot be is a failed spawn.
+    int rc = 0;
+    std::string what = path;
+    if (cred.set) {
+        for (const std::string& file : launch::ownedRecordFiles(l.cfg, role, number)) {
+            rc = handOver(file, cred);
+            if (rc != 0) {
+                what = "record file " + file;
+                break;
+            }
+        }
+    }
+    if (rc == 0) rc = spawnWithRow(path, args, row, type, cred, &pid);
 
     Child& c = child(l, role);
     c.number = number;
     if (rc != 0) {
         c.pid = -1;
-        say(l, "spawn %s FAILED: %s with %s, type %s: %s", label(role, c).c_str(), path.c_str(), launch::schedText(row).c_str(), type,
-            strerror(rc));
+        say(l, "spawn %s FAILED: %s with %s, type %s%s: %s", label(role, c).c_str(), what.c_str(), launch::schedText(row).c_str(), type,
+            ids.c_str(), strerror(rc));
         launch::Event failed;
         failed.kind = launch::EventKind::SpawnFailed;
         failed.nowMs = sinceStart(l);
@@ -388,7 +432,7 @@ void doSpawn(Launcher& l, Role role, int number) {
     }
     std::string line;
     for (std::size_t i = 1; i < args.size(); ++i) line += " " + args[i];
-    say(l, "spawn %s pid %d type %s:%s", label(role, c).c_str(), static_cast<int>(pid), type,
+    say(l, "spawn %s pid %d type %s%s:%s", label(role, c).c_str(), static_cast<int>(pid), type, ids.c_str(),
         line.empty() ? " (no arguments)" : line.c_str());
     say(l, "scheduling: %s pid %d started with %s", label(role, c).c_str(), static_cast<int>(pid), launch::schedText(row).c_str());
 }
@@ -400,7 +444,7 @@ void doSpawnLoad(Launcher& l) {
     const std::string path = l.bin + "/" + launch::kLoadProgram;
     const sched::Entry row = launch::loadSched();
     pid_t pid = -1;
-    const int rc = spawnWithRow(path, {launch::kLoadProgram}, row, launch::kLoadType, &pid);
+    const int rc = spawnWithRow(path, {launch::kLoadProgram}, row, launch::kLoadType, launch::Cred{}, &pid);
     if (rc != 0) {
         say(l, "spawn load FAILED: %s with %s, type %s: %s", path.c_str(), launch::schedText(row).c_str(), launch::kLoadType, strerror(rc));
         launch::Event gone;

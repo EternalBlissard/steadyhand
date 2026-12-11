@@ -232,8 +232,8 @@ std::vector<std::string> childArgs(const Config& c, Role role, int number) {
             break;
         case Role::Classifier:
             if (auditRun(c)) {
-                const std::string base = c.prefix + ".producer." + std::to_string(number);
-                args.insert(args.end(), {"-r", base + ".sent", "-w", base + ".windows"});
+                const std::vector<std::string> files = ownedRecordFiles(c, role, number);
+                args.insert(args.end(), {"-r", files[0], "-w", files[1]});
             }
             break;
     }
@@ -258,6 +258,17 @@ const char* typeFor(Role role) {
         case Role::Classifier: return "sh_classifier_t";
     }
     return "";   // not reached; no policy has a type of this name, so the spawn would fail
+}
+
+Cred credFor(Role role) {
+    if (role == Role::Classifier) return {true, kClassifierUid, kClassifierGid};
+    return {};
+}
+
+std::vector<std::string> ownedRecordFiles(const Config& c, Role role, int number) {
+    if (role != Role::Classifier || !auditRun(c)) return {};
+    const std::string base = c.prefix + ".producer." + std::to_string(number);
+    return {base + ".sent", base + ".windows"};
 }
 
 std::string schedProblem(const sched::Entry& e, int cpus, int minPriority, int maxPriority) {

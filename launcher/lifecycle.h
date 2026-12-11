@@ -85,6 +85,24 @@ const char* typeFor(Role role);
 inline constexpr char kLauncherType[] = "sh_launcher_t";
 inline constexpr char kLoadType[] = "sh_load_t";
 
+// The user id and group id a child is started under, as a posix_spawn attribute beside its
+// type and row. Only the classifier has one: the supervisor, hand-sim, emg-resmgr, the load
+// and the launcher stay root. The number has no name in the guest (no /etc/passwd line).
+// Credentials that cannot be set are a failed spawn, never a classifier started as root.
+inline constexpr std::uint32_t kClassifierUid = 2001;
+inline constexpr std::uint32_t kClassifierGid = 2001;
+struct Cred {
+    bool set = false;        // false: the child keeps the launcher's ids (root)
+    std::uint32_t uid = 0;
+    std::uint32_t gid = 0;
+};
+Cred credFor(Role role);
+
+// The record files a child must be able to write under its own user id, and cannot create
+// itself in a directory made by root: the classifier's two in an audit run, nothing else.
+// The launcher creates them empty and gives them to credFor(role) just before the spawn.
+std::vector<std::string> ownedRecordFiles(const Config& c, Role role, int number);
+
 // Why a machine with `cpus` CPUs and SCHED_FIFO priorities minPriority..maxPriority cannot
 // apply `e`; empty when it can. The launcher asks this for its own row and for every child's
 // before it starts anything, and starts nothing on an answer: no fallback to inherited values.

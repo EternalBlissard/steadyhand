@@ -783,11 +783,33 @@ void policyTypes() {
     expect(distinct, "type: six programs, six different types");
 }
 
+// Only the classifier is started under a user id of its own; its two record files of an
+// audit run are the only ones the launcher hands over.
+void credentials() {
+    const Cred c = credFor(Role::Classifier);
+    expect(c.set && c.uid == kClassifierUid && c.gid == kClassifierGid && c.uid == 2001 && c.gid == 2001,
+           "cred: the classifier is started as user 2001, group 2001");
+    expect(!credFor(Role::Supervisor).set && !credFor(Role::HandSim).set && !credFor(Role::Resmgr).set,
+           "cred: the supervisor, hand-sim and emg-resmgr keep the launcher's ids");
+    Config a;
+    a.prefix = "logs/run";
+    const std::vector<std::string> files = ownedRecordFiles(a, Role::Classifier, 3);
+    expect(files.size() == 2 && files[0] == "logs/run.producer.3.sent" && files[1] == "logs/run.producer.3.windows",
+           "cred: an audit run's classifier owns its send record and its window record");
+    const std::vector<std::string> args = childArgs(a, Role::Classifier, 3);
+    expect(args.size() == 5 && args[2] == files[0] && args[4] == files[1], "cred: the owned files are the ones the classifier is told to write");
+    expect(ownedRecordFiles(a, Role::Supervisor, 1).empty() && ownedRecordFiles(a, Role::HandSim, 1).empty() &&
+               ownedRecordFiles(a, Role::Resmgr, 1).empty(),
+           "cred: no other role has a file handed over");
+    expect(ownedRecordFiles(Config{}, Role::Classifier, 1).empty(), "cred: a demo run hands over no file");
+}
+
 }  // namespace
 
 int main() {
     schedulingTable();
     policyTypes();
+    credentials();
     startOrder();
     startTimeouts();
     failuresDuringStart();

@@ -23,7 +23,7 @@ supervisor whose step function is modelled and proved in Lean 4.
 | `make check-host` | Host tests only. Needs no QNX. |
 | `make status` | Branch, uncommitted files, guest up or down, last check result. |
 | `make guest-up` / `make guest-down` | Start (and wait for) the guest and push the security policy into it, or stop the guest. |
-| `make run` | Demo run: guest, `launcher -s -l` in it, bridge on the host; prints the page's address. Ctrl-C stops both ends. Guest log: `/data/home/root/steadyhand-run/run.log`. |
+| `make run` | Demo run: guest, `launcher -s -l` in it, bridge on the host; prints the page's address. Ctrl-C stops both ends. Guest log: `/data/steadyhand-run/run.log`. |
 | `make scenarios SCENARIO=<name>` | One target scenario; output in `build/qnx/run/<name>/`. |
 | `make measure` | Baseline timing series (`qnx/measure.sh baseline`): restarts the guest, five valid runs of 120 s on the unloaded pipeline, void when host memory is short. Report written anew in `build/measure/baseline/`, with `host-gaps.md` (arrival gaps of telemetry and status lines on the host); chooses no limit. Not part of `make check`. About 12 minutes. |
 | `make measure-load` | The same series under the starvation load (`qnx/measure.sh load`): 10 times `faultctl flood` per run; every quantity in a load, after a load and between loads. Report written anew in `build/measure/load/`, with `host-gaps.md` as in `make measure`; chooses no limit. Not part of `make check`. About 12 minutes. |

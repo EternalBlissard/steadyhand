@@ -28,7 +28,7 @@
 #
 # The series:
 #   1. The guest is stopped and started (a fresh guest), the programs are copied to
-#      /data/home/root/steadyhand-measure, and fixtures/clock_probe.cpp runs once with no
+#      /data/steadyhand-measure, and fixtures/clock_probe.cpp runs once with no
 #      pipeline up; its output is kept as clock_probe.txt.
 #   2. Per run <N>: `free -m` on the host (the Mem: and Swap: lines are kept as they are); a
 #      host listener for the telemetry (tests/telemetry_listen.py); in the guest, over one ssh
@@ -119,7 +119,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_DIR="${IMAGE_DIR:-$HOME/qnx-img}"
-GUEST_DIR=/data/home/root/steadyhand-measure
+GUEST_DIR=/data/steadyhand-measure
 RUNS="${RUNS:-5}"
 ATTEMPTS="${ATTEMPTS:-8}"
 DURATION="${DURATION:-120}"
@@ -197,7 +197,7 @@ if guest "pidin -F '%n' | grep -Eq 'supervisor|launcher'"; then
     echo "measure    REFUSED: a supervisor or launcher is running in the freshly started guest" >&2
     exit 1
 fi
-guest "mkdir -p $GUEST_DIR" || exit 1
+guest "mkdir -p $GUEST_DIR && chmod 755 $GUEST_DIR" || exit 1
 "${SCP[@]}" build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,clock_probe} \
     data/sample/replay_p18.{emg,joins} "${EXTRA[@]}" "root@127.0.0.1:$GUEST_DIR/" || { echo "measure    FAILED: copy to the guest" >&2; exit 1; }
 

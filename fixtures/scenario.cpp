@@ -3792,7 +3792,7 @@ struct TypeSeen {
     std::string why;
     std::uint32_t typeId = 0;
     std::string typeName;   // "(no name)" when the policy file has none for the id
-    long uid = -1, euid = -1;
+    long uid = -1, euid = -1, gid = -1, egid = -1;
 };
 
 TypeSeen kernelType(pid_t pid) {
@@ -3815,6 +3815,8 @@ TypeSeen kernelType(pid_t pid) {
     t.typeId = info.type_id;
     t.uid = static_cast<long>(info.uid);
     t.euid = static_cast<long>(info.euid);
+    t.gid = static_cast<long>(info.gid);
+    t.egid = static_cast<long>(info.egid);
     static secpol_file_t* policy = secpol_open(nullptr, 0);   // the default file, opened once
     const char* name = policy != nullptr ? secpol_get_type_name(policy, info.type_id) : nullptr;
     t.typeName = name != nullptr ? name : policy != nullptr ? "(no name)" : "(policy file not opened)";
@@ -3837,16 +3839,30 @@ std::string wordAfter(const std::string& line, const std::string& key) {
     return line.substr(at + key.size(), end - at - key.size());
 }
 
-// One process: the kernel's type for `pid` is `want`, the launcher's line names the same, and
-// the process is root (this part of the policy changes no user id).
-bool checkType(const std::string& who, long pid, const std::string& said, const char* want) {
+// The user id and group id the launcher starts the classifier under (launcher/lifecycle.h,
+// kClassifierUid and kClassifierGid), written here a second time on purpose.
+const long kClassifierId = 2001;
+
+// One process: the kernel's type for `pid` is `want` and the launcher's line names the same;
+// its real and effective user id and group id are `wantId` (0: root, and the launcher's line
+// names no user id; otherwise the line's `uid` names the same number).
+bool checkType(const std::string& who, long pid, const std::string& line, const std::string& key, const char* want, long wantId = 0) {
+    const std::string said = wordAfter(line, key);
+    const std::string saidUid = wordAfter(line, " uid ");
     const TypeSeen t = pid > 0 ? kernelType(static_cast<pid_t>(pid)) : TypeSeen{};
     const std::string seen = !t.ok ? (pid > 0 ? t.why : std::string("no pid in the launcher's log"))
-                                   : kernelTypeText(static_cast<pid_t>(pid)) + "; the launcher's line says " +
-                                         (said.empty() ? std::string("nothing") : said);
-    const bool ok = t.ok && t.typeId != 0 && t.typeName == want && said == want && t.uid == 0 && t.euid == 0;
+                                   : kernelTypeText(static_cast<pid_t>(pid)) + ", gid " + num(t.gid) + ", egid " + num(t.egid) +
+                                         "; the launcher's line says " + (said.empty() ? std::string("nothing") : said) +
+                                         (saidUid.empty() ? std::string(", no user id") : ", uid " + saidUid);
+    const bool ids = t.uid == wantId && t.euid == wantId && t.gid == wantId && t.egid == wantId &&
+                     (wantId == 0 ? saidUid.empty() : saidUid == num(wantId));
+    const bool ok = t.ok && t.typeId != 0 && t.typeName == want && said == want && ids;
     printf("scenario   info  type: %-12s %s\n", who.c_str(), seen.c_str());
-    check(ok, ("kernel: " + who + " runs as type " + want + ", as its spawn line says, and as root").c_str(), seen);
+    check(ok,
+          ("kernel: " + who + " runs as type " + want + ", as its spawn line says, " +
+           (wantId == 0 ? std::string("and as root") : "under user id and group id " + num(wantId) + ", as the line says"))
+              .c_str(),
+          seen);
     return ok;
 }
 
@@ -3882,19 +3898,19 @@ void launchTypes() {
     const long own = numberAfter(ownLine, "policy: launcher pid ");
     check(own == static_cast<long>(l.pid), "the launcher's policy line names its own pid", lineText(ownLine));
     printf("scenario   -- type and user id of each process as the kernel reports them (/proc/<pid>/as)\n");
-    checkType("launcher", l.pid, wordAfter(ownLine, " runs as type "), "sh_launcher_t");
-    checkType("supervisor", numberAfter(supLine, "spawn supervisor pid "), wordAfter(supLine, " type "), "sh_supervisor_t");
-    checkType("hand-sim", numberAfter(simLine, "spawn hand-sim pid "), wordAfter(simLine, " type "), "sh_handsim_t");
-    checkType("emg-resmgr", numberAfter(emgLine, "spawn emg-resmgr pid "), wordAfter(emgLine, " type "), "sh_resmgr_t");
+    checkType("launcher", l.pid, ownLine, " runs as type ", "sh_launcher_t");
+    checkType("supervisor", numberAfter(supLine, "spawn supervisor pid "), supLine, " type ", "sh_supervisor_t");
+    checkType("hand-sim", numberAfter(simLine, "spawn hand-sim pid "), simLine, " type ", "sh_handsim_t");
+    checkType("emg-resmgr", numberAfter(emgLine, "spawn emg-resmgr pid "), emgLine, " type ", "sh_resmgr_t");
     const long clf1 = numberAfter(clfLine, "spawn classifier 1 pid ");
-    checkType("classifier 1", clf1, wordAfter(clfLine, " type "), "sh_classifier_t");
+    checkType("classifier 1", clf1, clfLine, " type ", "sh_classifier_t", kClassifierId);
 
     printf("scenario   -- the CPU load, on request\n");
     const long before = static_cast<long>(readLines(log).size());
     expectFaultctl({"flood", "1"}, "accepted", 0, "the launcher accepts the flood in run 1");
     std::string loadLine, endedLine;
     const long spawned = waitForLine(log, "spawn load pid ", 1000, &loadLine, before);
-    checkType("load", numberAfter(loadLine, "spawn load pid "), wordAfter(loadLine, " type "), "sh_load_t");
+    checkType("load", numberAfter(loadLine, "spawn load pid "), loadLine, " type ", "sh_load_t");
     const long ended = waitForLine(log, "load ended: ", 4000, &endedLine, spawned > 0 ? spawned : before);
     check(ended > 0 && endedLine.find("load ended: exit 0 after ") != std::string::npos,
           "the typed load ran its time and ended by itself with exit 0", ended > 0 ? lineText(endedLine) : "no `load ended` line in 4 s");
@@ -3913,7 +3929,7 @@ void launchTypes() {
     check(spawn2 > 0 && clf2 > 0 && clf2 != clf1 && auth2 > 0 && active2 > 0,
           "classifier 2 is started and authorized, and run 1 is ACTIVE again with it",
           active2 > 0 ? lineText(spawn2Line) + "; " + lineText(active2Line) : "not ACTIVE again with classifier 2");
-    checkType("classifier 2", clf2, wordAfter(spawn2Line, " type "), "sh_classifier_t");
+    checkType("classifier 2", clf2, spawn2Line, " type ", "sh_classifier_t", kClassifierId);
 
     const bool noFail = waitForLine(log, "run=Failed", 0) == -1 && waitForLine(log, "runId=2", 0) == -1;
     check(noFail, "run 1 never failed and no second run was started", noFail ? "run 1 only" : "a failed run or run 2 is in the log");

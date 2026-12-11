@@ -22,7 +22,8 @@
 #   qnx/run.sh stop      SIGTERM to that launcher: it stops the pipeline and exits. No
 #                        launcher is not an error.
 #
-# Guest directory: /data/home/root/steadyhand-run, apart from the scenarios' directory, so a
+# Guest directory: /data/steadyhand-run (not under root's home, which the classifier's user
+# id cannot pass: docs/security.md), apart from the scenarios' directory, so a
 # check and a demo run do not remove each other's files. There the launcher writes its pid to
 # launcher.pid (left in place; `start` asks whether that process is alive) and, with -l, its own
 # lines and everything its children print to run.log. Only "@" lines travel over ssh, so a
@@ -43,7 +44,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_DIR="${IMAGE_DIR:-$HOME/qnx-img}"
-GUEST_DIR=/data/home/root/steadyhand-run
+GUEST_DIR=/data/steadyhand-run
 PID_FILE="$GUEST_DIR/launcher.pid"
 STOP_WAIT_S=10      # the launcher stops three children and waits for the supervisor
 COPY_TRIES=8        # see the copy below
@@ -113,7 +114,7 @@ if guest "pidin -F '%n' | grep -q supervisor"; then
     exit 1
 fi
 
-guest "mkdir -p $GUEST_DIR" || exit 1
+guest "mkdir -p $GUEST_DIR && chmod 755 $GUEST_DIR" || exit 1
 # The guest refuses to write over a program for about a second after its last process ended
 # ("Resource busy", seen after the cleanup above), so the copy is tried again for a while.
 copied=no

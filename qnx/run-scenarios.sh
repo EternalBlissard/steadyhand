@@ -23,7 +23,9 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_DIR="${IMAGE_DIR:-$HOME/qnx-img}"
 WHICH="${1:-all}"
-GUEST_DIR=/data/home/root/steadyhand
+# Not under root's home: the classifier runs under a user id of its own (docs/security.md) and
+# the kernel resolves its program path with that id; /data/home/root lets no other user through.
+GUEST_DIR=/data/steadyhand
 OUT="$ROOT/build/qnx/run/$WHICH"   # one directory per selection, so a single-scenario run keeps the full run
 SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no
      -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -272,7 +274,7 @@ rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pid
 # record before every send, and a write to the guest's emulated disk was measured to take
 # 100 ms and more at times, which made a sender late and failed runs. Deleted in the guest: the
 # binaries' directory and the plain files of /dev/shmem (the previous run's logs).
-"$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR; rm -f /dev/shmem/* 2>/dev/null; true" || exit 2
+"$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR && chmod 755 $GUEST_DIR; rm -f /dev/shmem/* 2>/dev/null; true" || exit 2
 "${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,faultctl,scenario,cpu-load} \
     "$ROOT"/data/sample/replay_p18.{emg,joins} "$ROOT"/data/sample/replay_p18_wrist.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
