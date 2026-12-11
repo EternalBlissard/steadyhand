@@ -1,23 +1,45 @@
 # Toy security policy for the T5h probe (step 1c), not the project's policy.
 #
 # Pushed by hand into the running guest (copied to /tmp, `secpolpush /tmp/toy.bin`); gone at
-# the next boot. Compiled on the host into build/secpol/toy.bin; the binary is never committed.
+# the next boot. Compiled on the host into build/secpol/toy.bin (`secpolcompile -m`); the
+# binary is never committed. Run by qnx/image/secpol/toy-probe.sh.
 # Findings: docs/qnx-feature-check.md, row "Security policy pushed into the running guest".
+#
+# Second version (Dec 11). The first declared a placeholder type and no `default`; after its
+# push no new ssh login was accepted. `default` is the reserved name of type id 0, the type
+# of every process that was given none: sshd, the shells, the scenario harness.
 #
 # | type          | program        | may do                                        | why                        |
 # |---------------|----------------|-----------------------------------------------|----------------------------|
-# | toy_unused_t  | none           | nothing                                       | first type gets id 0, the  |
-# |               |                |                                               | id untyped processes show  |
+# | default       | every untyped  | what root and non-root processes may do       | the guest's own services   |
+# |               | process        | without a policy (default_priv, nonroot_priv);| and ssh logins must go on  |
+# |               |                | attach and link any path; start a process     | working; `on -T` starts    |
+# |               |                | under either toy type; connect to             | the probes; one untyped    |
+# |               |                | toy_target_t's channel                        | reach into a typed process |
 # | toy_target_t  | secpol_target  | name_attach /dev/name/local/toy_target        | the passive side: a name,  |
-# |               |                | (pathspace, public_channel, allow_attach)     | a channel, a pid to signal |
+# |               |                | (pathspace, public_channel, allow_attach),    | a channel, a pid to signal |
+# |               |                | also when not root                            |                            |
 # | toy_actor_t   | secpol_actor   | connect to toy_target_t's channel             | the control: one permitted |
 # |               |                | nothing else (no signal, spawn, pathspace)    | call next to the denials   |
 
-type toy_unused_t;
+type default;
 type toy_target_t;
 type toy_actor_t;
 
+allow default self:ability {
+    default_priv
+    nonroot_priv
+    settypeid:toy_target_t,toy_actor_t
+};
+allow_attach default /...;
+allow_link default /...;
+allow default toy_target_t:channel connect;
+# sshd-auth, once a policy is in force, asks the policy file for the type derived from its
+# own type and the name `privsep`, and ends the login when there is none.
+derive_type default privsep default;
+
 allow toy_target_t self:ability {
+    nonroot
     pathspace
     public_channel
 };

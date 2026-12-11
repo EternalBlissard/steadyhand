@@ -21,7 +21,7 @@ under the developer's own SDP install and login.
 | Trace reading on the host | Yes | host `traceprinter -f t.kev` printed the header and 1,359 lines |
 | Security policy compiler | Yes | host `secpolcompile` compiled a two-line policy to a 240-byte binary |
 | Security policy use in the guest | Not enforced (probed Dec 10, read-only) | Image built with `--policy=none` and `--secpol=no`: no `/proc/boot/secpol.bin`, no `secpolpush` in the guest, so nothing is pushed to the kernel. `pidin -f an_` shows type `-` for all 22 processes (type id 0 from `DCMD_PROC_INFO`); `on -T classifier_t /proc/boot/echo hello` fails with `on: Unable to open policy file /proc/boot/secpol.bin: No such file or directory`; `secpol_open(NULL, 0)` gives `ENOENT`; `secpolmonitor -apu` reported nothing in 3 s on the idle guest. Present in the guest: `libsecpol.so.1`, `secpolmonitor`, `on` (has `-T`). Present only in the SDP on the host: `secpolpush`, `secpol`, `secpolgenerate`, `secpollaunch`, `pam_secpol.so`. Enforcement needs a policy file and `secpolpush` in the image and a push at boot: an image rebuild, not done (owner's decision) |
-| Security policy pushed into the running guest | Pushes; new ssh logins then fail (Dec 10, T5h step 1c) | Toy policy `qnx/image/secpol/toy.secpol` (three types, none in use by any process), compiled on the host with `secpolcompile -m`, copied with the SDP's `secpolpush` to the guest's `/tmp`; `./secpolpush /tmp/toy.bin` returned 0 and that ssh session ended normally. Every new ssh login after it failed: TCP connects, the guest closes before the SSH banner (`kex_exchange_identification: Connection closed by remote host`), twice. Guest restarted (QEMU guest; `/tmp` survives a restart, the policy does not): login works, all 22 processes untyped, probes back to the no-policy result. Cause not examined. Points (a), (b), (d) of the probe and the `make check` under the policy: not reached. Details under Observations |
+| Security policy pushed into the running guest | Enforced; ssh and the whole check survive it when the policy names sshd's derived type and the policy file is linked into `/proc/boot` (Dec 11, T5h step 1c) | Dec 10: a toy policy without `default` pushed, every new ssh login failed. Dec 11: `qnx/image/secpol/toy.secpol` (`default` with `default_priv`, `nonroot_priv`; `derive_type default privsep default;`), `ln -sP /tmp/toy.bin /proc/boot/secpol.bin`, `secpolpush`: new logins work, their commands run as type 0; `make check` PASS with the policy loaded (46 scenarios, all untyped, none changed). Denied by the kernel for a typed process without a rule: `name_attach`, a connect to a typed channel, `kill` across two user ids. Not denied: `kill` between two root processes of different types; `posix_spawn` (no way found to take `spawn` from a type). An untyped root process reaches every typed one. Details under Observations |
 
 ## Observations
 
@@ -71,6 +71,62 @@ under the developer's own SDP install and login.
   children is found first; a push with ssh as the only way in cannot be explored from a
   session. A way that keeps a channel open (the push and the probes in the same ssh command,
   with a guest restart at the end) was not tried: the brief says stop when ssh is lost.
+
+- Toy policy, second day (Dec 11, T5h step 1c; QEMU guest). Three pushes, each as one
+  detached command in the guest (`nohup sh /tmp/toy-probe.sh`, source
+  `qnx/image/secpol/toy-probe.sh`) whose record is read after a guest restart if ssh is lost.
+  Records kept under `build/kept/T5h-run3/` (not committed).
+  - Why ssh was lost. Push 1: the toy with `default` granted `default_priv` and
+    `nonroot_priv`; push 2: the same with `unlock`. New logins failed as on Dec 10. The
+    guest's log names the cause: `sshd-session: fatal: unable to resolve privilege separation
+    type:No such file or directory [preauth]`. With a policy in force, `sshd-auth` asks
+    libsecpol (`secpol_resolve_name`) for the type derived from its own type and the name
+    `privsep`; libsecpol reads names only from `/proc/boot/secpol.bin`, which this image does
+    not have. `secpolmonitor -apun` reported nothing for it.
+  - What keeps ssh. Push 3: `derive_type default privsep default;` in the policy and, before
+    the push, `ln -sP /tmp/toy.bin /proc/boot/secpol.bin` (a path-space link, gone at boot).
+    New logins then work (three in a row, `Accepted publickey` in the log); a command run over
+    ssh shows type 0. Which of the two is needed alone was not separated. A variant deriving
+    to an own type (`toy_sshd_t` with `default_priv`) worked as well. One login that was open
+    across the push returned only after 68 s; not examined.
+  - Rows of the probe under `toy.secpol` (target `secpol_target`, actor `secpol_actor`; the
+    same in all three pushes):
+
+    | target | actor | name_open, MsgSend | kill SIGUSR1 | name_attach | posix_spawn |
+    |---|---|---|---|---|---|
+    | toy_target_t, root | toy_actor_t, root | 0 | 0 (arrived) | Permission denied | 0 |
+    | toy_target_t, root | untyped, root | 0 | 0 (arrived) | 0 | 0 |
+    | untyped, root | toy_actor_t, root | 0 | 0 (arrived) | Permission denied | 0 |
+    | toy_target_t, uid 1000 | toy_actor_t, root | 0 | Operation not permitted | Permission denied | 0 |
+    | toy_target_t, root | toy_actor_t, uid 1001 | 0 | Operation not permitted | Permission denied | 0 |
+    | toy_target_t, uid 1000 | toy_actor_t, uid 1001 | 0 | Operation not permitted | Permission denied | 0 |
+    | toy_target_t, uid 1000 | toy_actor_t, uid 1000 | 0 | 0 (arrived) | Permission denied | 0 |
+    | untyped, root | untyped, uid 1001 | 0 | Operation not permitted | 0 | 0 |
+
+    The target's own `name_attach toy_target` succeeded in every row (its rule); the untyped
+    shell's `kill -TERM` of the target succeeded in every row. `secpolmonitor` lines for the
+    denials: `type toy_actor_t lacks ability SIGNAL(16) as root` (row 4; a root process
+    without a policy may signal any user id), `... as non-root`, and `failed to attach to
+    path /dev/name/local/toy_rogue: no rule`.
+  - (a) `kill` between two root processes of different types is not denied. With different
+    user ids it is, also from a typed root process to a non-root one.
+  - (b) An untyped root process signals, `name_open`s and messages a typed one; a typed one
+    signals (same user id), `name_open`s and messages an untyped one. `make check` with
+    `toy.secpol` loaded: PASS, host 592, 46 scenarios, 0 failed checks, 38 logs agree with the
+    model, parity 2.9e-06; the policy id was the same after the check. No scenario changed.
+  - (c) ssh: as above.
+  - (d) Controls: the typed target attaches its name; the typed actor connects and gets a
+    reply.
+  - A second policy pushed over the first (`qnx/image/secpol/toy-deny.secpol`, ssh kept):
+    a type with no connect rule at all (`toy_closed_t`): `name_open` from `toy_actor_t` and
+    from a second process of `toy_closed_t` itself gives `Operation not permitted`
+    (`lacks ability CHANNEL_CONNECT(3) (toy_closed_t) as root`); from an untyped root process
+    it succeeds, though `default` has no rule for that type. `-spawn` in the actor's rule
+    compiles without a message and changes nothing: the compiled policy still lists `SPAWN
+    allow` for every type and `posix_spawn` succeeds. No way to deny `posix_spawn` to a type
+    was found; the SDP guide names none.
+  - After `make guest-down`, `make guest-up`: no policy, no `/proc/boot/secpol.bin`; the
+    probe files were removed from the guest's `/tmp`.
 
 ## Not established
 
