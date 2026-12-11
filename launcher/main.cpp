@@ -40,12 +40,12 @@
 // everything the children print go to <file>. So a reader of the "@" lines that has stopped
 // reading holds up the writer thread and nobody else, the supervisor's output included.
 //
-// Requests. A restart, a classifier kill, a classifier freeze or a sensor fault (noise,
-// flatline) is asked for with a message on
+// Requests. A restart, a classifier kill, a classifier freeze, a sensor fault (noise,
+// flatline), the CPU load or the rogue is asked for with a message on
 // the launcher's own name (control.h; the client is faultctl). The loop takes at most one such
 // message per pass, never waits for one longer than the pass, and replies before it acts;
 // lifecycle.cpp decides from the supervisor's newest status and the launcher's own record.
-// Until the security policy exists (T5h) any process in the guest may open that name.
+// Who may open that name: control.h.
 //
 // Freeze: the launcher sends SIGSTOP to the classifier it spawned and, -z ms later (default
 // 1000, 100..10000), SIGCONT to the same pid. The loop does not wait in between: the continue
@@ -67,6 +67,16 @@
 // pipeline runs, collects it like any child (`load ended: exit 0 after N ms`) and until then
 // rejects another (`load active`). A stop request ends a load that still runs with the other
 // children. The load is not in the -k record: a killed launcher's load ends by itself (control.h).
+//
+// Rogue: for an accepted `rogue` request the launcher starts rogue (fixtures/rogue.cpp) with
+// the classifier's type, user id, group id and row, and two arguments of its own making:
+// hand-sim's pid and the fixed name control::kRogueName. In an audit run the rogue's output
+// goes to <prefix>.rogue.<n>, a file the launcher opens and hands over as stdout and stderr;
+// in a demo run it goes where the launcher's goes. The launcher does not read it. The rogue
+// ends by itself and is collected like any child (`rogue ended: exit 0 after N ms`); one not
+// collected control::kRogueBoundMs after the request gets SIGKILL once, on a later pass: the
+// loop never waits for it. Until it is collected another is rejected (`rogue active`). A stop
+// request ends a rogue that still runs with the other children. Not in the -k record (control.h).
 //
 // With -k <record>: the launcher keeps a record of the children it started (lifecycle.h): one
 // line after every start, one after every child it collected, and the header alone after a
@@ -109,7 +119,7 @@
 // way, named on its spawn line, and in an audit run its two record files are made here and
 // given to that user first (handOver): ids or files that cannot be set are a failed spawn too.
 //
-// Only the four fixed programs under -b and, on request, cpu-load are started, with arguments built here; nothing a
+// Only the four fixed programs under -b and, on request, cpu-load and rogue are started, with arguments built here; nothing a
 // caller says selects a program or a pid. Only pids this process spawned are authorized or
 // killed, with the one case above: a pid from the record, checked against its start time
 // (orphanVerdict). Every decision is in lifecycle.cpp; this file carries the actions out. The loop
@@ -185,6 +195,8 @@ struct Launcher {
     Child children[4];
     pid_t loadPid = -1;              // the CPU load this launcher started and has not collected
     std::uint64_t loadStartMs = 0;   // sinceStart() at its spawn
+    pid_t roguePid = -1;             // the rogue this launcher started and has not collected
+    std::uint64_t rogueStartMs = 0;  // sinceStart() at its spawn
     int coid = -1;
     launch::Await await = launch::Await::None;
     std::deque<launch::Event> pending;
@@ -311,9 +323,10 @@ bool request(Launcher& l, const void* m, std::size_t size, void* reply = nullptr
 }
 
 // posix_spawn of `path` with `row`, the policy type `type` and, when `cred` has them, a user
-// id and group id as attributes. Returns 0 and the pid, or the error.
+// id and group id as attributes. `outFd` other than -1 becomes the child's stdout and stderr.
+// Returns 0 and the pid, or the error.
 int spawnWithRow(const std::string& path, const std::vector<std::string>& args, const sched::Entry& row, const char* type,
-                 const launch::Cred& cred, pid_t* out) {
+                 const launch::Cred& cred, pid_t* out, int outFd = -1) {
     std::vector<char*> argv;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
@@ -371,7 +384,14 @@ int spawnWithRow(const std::string& path, const std::vector<std::string>& args, 
         }
     }
 
-    if (rc == 0) rc = posix_spawn(out, path.c_str(), nullptr, &attr, argv.data(), environ);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    if (rc == 0 && outFd != -1) {
+        rc = posix_spawn_file_actions_adddup2(&fa, outFd, STDOUT_FILENO);
+        if (rc == 0) rc = posix_spawn_file_actions_adddup2(&fa, outFd, STDERR_FILENO);
+    }
+    if (rc == 0) rc = posix_spawn(out, path.c_str(), outFd != -1 ? &fa : nullptr, &attr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     return rc;
 }
@@ -463,6 +483,54 @@ void doSpawnLoad(Launcher& l) {
     say(l, "scheduling: load pid %d started with %s", static_cast<int>(pid), launch::schedText(row).c_str());
 }
 
+// The rogue: the one fixed program, started as a process of the classifier's kind, with
+// hand-sim's pid from this launcher's own spawn and the fixed name. Not written to the record.
+// Nothing here reads what it prints.
+void doSpawnRogue(Launcher& l, int number) {
+    const auto gone = [&l] {
+        launch::Event ev;
+        ev.kind = launch::EventKind::RogueGone;
+        ev.nowMs = sinceStart(l);
+        l.pending.push_back(ev);
+    };
+    const Child& hand = child(l, Role::HandSim);
+    if (hand.pid == -1) {
+        say(l, "rogue %d not started: hand-sim is not running, no pid to give it", number);
+        gone();
+        return;
+    }
+    const std::string path = l.bin + "/" + launch::kRogueProgram;
+    const sched::Entry row = launch::schedFor(Role::Classifier);
+    const char* type = launch::typeFor(Role::Classifier);
+    const launch::Cred cred = launch::credFor(Role::Classifier);
+    const std::vector<std::string> args = launch::rogueArgs(static_cast<std::int32_t>(hand.pid));
+    const std::string file = launch::rogueOutputFile(l.cfg, number);
+    int outFd = -1;
+    if (!file.empty()) {
+        outFd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (outFd == -1) {
+            say(l, "spawn rogue %d FAILED: output file %s: %s", number, file.c_str(), strerror(errno));
+            gone();
+            return;
+        }
+    }
+    pid_t pid = -1;
+    const int rc = spawnWithRow(path, args, row, type, cred, &pid, outFd);
+    if (outFd != -1) close(outFd);
+    if (rc != 0) {
+        say(l, "spawn rogue %d FAILED: %s with %s, type %s uid %u: %s", number, path.c_str(), launch::schedText(row).c_str(), type, cred.uid,
+            strerror(rc));
+        gone();
+        return;
+    }
+    l.roguePid = pid;
+    l.rogueStartMs = sinceStart(l);
+    say(l, "spawn rogue %d pid %d type %s uid %u: %s %s, output %s; not authorized; killed if not collected after %llu ms", number,
+        static_cast<int>(pid), type, cred.uid, args[1].c_str(), args[2].c_str(), file.empty() ? "with the launcher's" : file.c_str(),
+        static_cast<unsigned long long>(control::kRogueBoundMs));
+    say(l, "scheduling: rogue pid %d started with %s", static_cast<int>(pid), launch::schedText(row).c_str());
+}
+
 void doAuthorize(Launcher& l, Role role) {
     const Child& c = child(l, role);
     const msg::Role sender = role == Role::Classifier ? msg::Role::Producer
@@ -514,6 +582,24 @@ void doStopLoad(Launcher& l) {
     l.loadPid = -1;
 }
 
+// The bound has passed: one SIGKILL. The loop collects it (reap) and says how it ended.
+void doKillRogue(Launcher& l) {
+    if (l.roguePid == -1) return;
+    kill(l.roguePid, SIGKILL);
+    say(l, "kill rogue pid %d: not collected %llu ms after the request: SIGKILL sent", static_cast<int>(l.roguePid),
+        static_cast<unsigned long long>(control::kRogueBoundMs));
+}
+
+// Only in a stop: the rogue that still runs is ended with the other children.
+void doStopRogue(Launcher& l) {
+    if (l.roguePid == -1) return;
+    kill(l.roguePid, SIGKILL);
+    int st = 0;
+    const bool gone = collect(l.roguePid, kStopLimitMs, &st);
+    say(l, "stop rogue pid %d: SIGKILL sent: %s", static_cast<int>(l.roguePid), gone ? "ended" : "NOT collected after the limit");
+    l.roguePid = -1;
+}
+
 [[noreturn]] void leave(Launcher& l, int code, const char* why) {
     say(l, "exit %d (%s)", code, why);
     if (l.log != nullptr) fclose(l.log);
@@ -548,7 +634,8 @@ void doReply(Launcher& l, control::Reason reason) {
     if (!control::knownAction(l.request.action)) {
         snprintf(what, sizeof what, "action %u run %u", static_cast<unsigned>(l.request.action), l.request.runId);
     } else if (const control::Action action = static_cast<control::Action>(l.request.action);
-               action == control::Action::Restart || control::sensorAction(action) || action == control::Action::CpuLoad) {
+               action == control::Action::Restart || control::sensorAction(action) || action == control::Action::CpuLoad ||
+               action == control::Action::Rogue) {
         snprintf(what, sizeof what, "%s run %u", control::actionName(action), l.request.runId);   // the run only
     } else {
         snprintf(what, sizeof what, "%s run %u classifier %u", control::actionName(action), l.request.runId, l.request.classifier);
@@ -640,6 +727,9 @@ void execute(Launcher& l, const launch::Action& a) {
         case ActionKind::SensorFault: doSensorFault(l, static_cast<std::uint32_t>(a.number)); break;
         case ActionKind::SpawnLoad: doSpawnLoad(l); break;
         case ActionKind::StopLoad: doStopLoad(l); break;
+        case ActionKind::SpawnRogue: doSpawnRogue(l, a.number); break;
+        case ActionKind::KillRogue: doKillRogue(l); break;
+        case ActionKind::StopRogue: doStopRogue(l); break;
     }
 }
 
@@ -727,6 +817,14 @@ void reap(Launcher& l) {
             else say(l, "load ended: exit %d after %llu ms (pid %d)", WEXITSTATUS(st), ran, static_cast<int>(pid));
             l.loadPid = -1;
             feed(l, launch::EventKind::LoadGone, Role::Supervisor);
+            continue;
+        }
+        if (pid == l.roguePid) {
+            const unsigned long long ran = sinceStart(l) - l.rogueStartMs;
+            if (WIFSIGNALED(st)) say(l, "rogue ended: signal %d after %llu ms (pid %d)", WTERMSIG(st), ran, static_cast<int>(pid));
+            else say(l, "rogue ended: exit %d after %llu ms (pid %d)", WEXITSTATUS(st), ran, static_cast<int>(pid));
+            l.roguePid = -1;
+            feed(l, launch::EventKind::RogueGone, Role::Supervisor);
             continue;
         }
         for (int i = 0; i < 4; ++i) {

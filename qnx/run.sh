@@ -17,7 +17,7 @@
 #                        `faultctl <action> <runId> [<classifier>]` in the guest: one fault
 #                        request. This is the bridge's --fault-command. <action> is one of
 #                        kill-classifier, freeze-classifier (both with the classifier's
-#                        number), noise, flatline (both without); the numbers 1 to 10 digits;
+#                        number), noise, flatline, rogue (all three without); the numbers 1 to 10 digits;
 #                        else exit 2 and nothing is sent. Output and exit status as restart.
 #   qnx/run.sh stop      SIGTERM to that launcher: it stops the pipeline and exits. No
 #                        launcher is not an error.
@@ -63,13 +63,14 @@ restart)
     exit $?
     ;;
 fault)
-    # The action is matched here against the four names and written again from this script's
+    # The action is matched here against the five names and written again from this script's
     # own text; the numbers are digits only. Nothing else reaches the guest's shell.
     case "${2:-}" in
     kill-classifier) action=kill-classifier; words=4 ;;
     freeze-classifier) action=freeze-classifier; words=4 ;;
     noise) action=noise; words=3 ;;
     flatline) action=flatline; words=3 ;;
+    rogue) action=rogue; words=3 ;;
     *) usage ;;
     esac
     [ $# -eq $words ] || usage
@@ -121,7 +122,7 @@ copied=no
 for _ in $(seq 1 $COPY_TRIES); do
     if said="$(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl,cpu-load} data/sample/replay_p18.{emg,joins} \
+        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl,cpu-load,rogue} data/sample/replay_p18.{emg,joins} \
         "root@127.0.0.1:$GUEST_DIR/" 2>&1)"; then
         copied=yes
         break

@@ -62,6 +62,9 @@ std::string show(const std::vector<Action>& actions) {
             case ActionKind::SensorFault: one = "sensor fault " + std::to_string(a.number); break;
             case ActionKind::SpawnLoad: one = "spawn load"; break;
             case ActionKind::StopLoad: one = "stop load"; break;
+            case ActionKind::SpawnRogue: one = "spawn rogue " + std::to_string(a.number); break;
+            case ActionKind::KillRogue: one = "kill rogue"; break;
+            case ActionKind::StopRogue: one = "stop rogue"; break;
         }
         s += (s.empty() ? "" : "; ") + one;
     }
@@ -534,16 +537,119 @@ void loadRequests() {
         expect(react(fatal, c, at(EventKind::ChildExited, 1200, Role::Supervisor)) == std::string("stop load; ") + kStopAllExit1,
                "the supervisor ends during a load: the load is stopped with the others");
     }
-    expect(ctl::knownAction(6) && !ctl::knownAction(7) && !ctl::knownAction(0) && std::string(ctl::actionName(flood)) == "flood" &&
+    expect(ctl::knownAction(6) && !ctl::knownAction(0) && std::string(ctl::actionName(flood)) == "flood" &&
                static_cast<int>(flood) == 6 && static_cast<int>(ctl::Reason::LoadActive) == 11 &&
                std::string(ctl::reasonText(ctl::Reason::LoadActive)) == "load active" && !ctl::sensorAction(flood) &&
                ctl::sensorMode(flood) == 0 && ctl::kLoadMs == 2000 && ctl::kLoadBoundMs == 2500 && ctl::kLoadBoundMs > ctl::kLoadMs,
-           "control.h: action 6 is flood, 7 unknown, reason 11 is load active; the load is 2000 ms with its own bound at 2500 ms");
+           "control.h: action 6 is flood, reason 11 is load active; the load is 2000 ms with its own bound at 2500 ms");
     expect(std::string(kLoadProgram) == "cpu-load" && loadSched().priority == 15 && loadSched().cpu == 1 &&
                loadSched().priority > schedFor(Role::Classifier).priority && loadSched().cpu == schedFor(Role::Classifier).cpu &&
                loadSched().priority < schedFor(Role::HandSim).priority && loadSched().priority < schedFor(Role::Resmgr).priority &&
                schedProblem(loadSched(), 2, 1, 255).empty() && !schedProblem(loadSched(), 1, 1, 255).empty(),
            "the load: program cpu-load, FIFO 15 on CPU 1: above the classifier on its CPU, below hand-sim, emg-resmgr and the supervisor");
+}
+
+// The rogue (`rogue`): one at a time, started only for a request that names the current run,
+// killed once if not collected by the bound, and in a stop.
+void rogueRequests() {
+    namespace ctl = steadyhand::control;
+    const ctl::Action rogue = ctl::Action::Rogue;
+    const Config c = audit();
+    {
+        Lifecycle idle;
+        expect(react(idle, c, sensorOf(rogue, 1, 10, running(1))) == "rejected: start not complete", "rogue before the start is complete");
+        Lifecycle lc = up(c);
+        expect(react(lc, c, sensorOf(rogue, 1, 1000, StatusView{})) == "rejected: no fresh status", "rogue: no status, rejected");
+        expect(react(lc, c, sensorOf(rogue, 1, 1000, running(1, 501))) == "rejected: no fresh status", "rogue: status 501 ms old");
+        expect(react(lc, c, sensorOf(rogue, 2, 1000, running(1))) == "rejected: not the current run", "rogue: another run id");
+        expect(!lc.rogueAlive && lc.rogues == 0, "a rejected rogue changes nothing");
+        expect(react(lc, c, sensorOf(rogue, 1, 1000, running(1, 500))) == "accepted; spawn rogue 1", "rogue in run 1: reply first, then the one spawn");
+        expect(lc.rogueAlive && lc.rogueKillAtMs == 1000 + ctl::kRogueBoundMs, "the rogue counts as alive from the request, its bound from there");
+        expect(react(lc, c, sensorOf(rogue, 1, 1010, running(1))) == "rejected: rogue active", "a second rogue at once: rogue active");
+        expect(react(lc, c, sensorOf(rogue, 2, 1020, running(1))) == "rejected: not the current run", "the run rule comes before the rogue rule");
+        expect(react(lc, c, at(EventKind::Tick, 1500)).empty() && react(lc, c, at(EventKind::Tick, 1999)).empty(),
+               "before the bound: no action on a tick");
+        expect(react(lc, c, at(EventKind::RogueGone, 1100)).empty() && !lc.rogueAlive, "the rogue was collected: nothing to do, none alive");
+        expect(react(lc, c, at(EventKind::Tick, 2000)).empty() && react(lc, c, at(EventKind::Tick, 9000)).empty(),
+               "a collected rogue is never killed, whatever the time");
+        expect(react(lc, c, sensorOf(rogue, 1, 3000, running(1))) == "accepted; spawn rogue 2", "then the next rogue is accepted, number 2");
+        // The bound: one kill, and the rogue stays alive for the launcher until it is collected.
+        expect(react(lc, c, at(EventKind::Tick, 3999)).empty(), "999 ms after the request: nothing");
+        expect(react(lc, c, at(EventKind::Tick, 4000)) == "kill rogue", "1000 ms after the request and not collected: kill rogue");
+        expect(react(lc, c, at(EventKind::Tick, 4010)).empty() && react(lc, c, at(EventKind::Tick, 9000)).empty(), "the kill is given once");
+        expect(lc.rogueAlive && react(lc, c, sensorOf(rogue, 1, 4020, running(1))) == "rejected: rogue active",
+               "killed but not collected: still rogue active");
+        react(lc, c, at(EventKind::RogueGone, 4030));
+        expect(!lc.rogueAlive && react(lc, c, sensorOf(rogue, 1, 4040, running(1))) == "accepted; spawn rogue 3", "collected: the next is accepted");
+        expect(!lc.rogueKillSent && react(lc, c, at(EventKind::Tick, 5039)).empty() && react(lc, c, at(EventKind::Tick, 5040)) == "kill rogue",
+               "the next rogue has its own bound and its own one kill");
+        react(lc, c, at(EventKind::RogueGone, 5050));
+        react(lc, c, sensorOf(rogue, 1, 5060, running(1)));
+        react(lc, c, at(EventKind::RogueGone, 5060));
+        expect(!lc.rogueAlive && react(lc, c, sensorOf(rogue, 1, 5070, running(1))) == "accepted; spawn rogue 5",
+               "a rogue that could not be started (RogueGone at once) does not block the next");
+        react(lc, c, at(EventKind::RogueGone, 5100));
+        // The run's state is not a rule.
+        expect(react(lc, c, sensorOf(rogue, 1, 6000, failed(1))) == "accepted; spawn rogue 6", "rogue in a Failed run");
+        expect(lc.classifiers == 1 && !lc.respawnPending && !lc.frozen && !lc.restartSent && lc.sensorFaultUntilMs == 0 && !lc.loadAlive,
+               "a rogue touches no classifier, sends no restart, is no sensor fault and no load");
+    }
+    {   // A freeze, a sensor fault, a load and a pending respawn are not rules, and the rogue is none for them.
+        Lifecycle lc = up(c);
+        react(lc, c, freezeOf(1, 1, 1000, running(1)));
+        react(lc, c, sensorOf(ctl::Action::SensorNoise, 1, 1050, running(1)));
+        react(lc, c, sensorOf(ctl::Action::CpuLoad, 1, 1060, running(1)));
+        expect(react(lc, c, sensorOf(rogue, 1, 1100, running(1))) == "accepted; spawn rogue 1", "rogue during a freeze, a sensor fault and a load");
+        expect(lc.frozen && react(lc, c, at(EventKind::Tick, 2000)) == "thaw classifier", "the freeze goes on and ends as always");
+        expect(react(lc, c, at(EventKind::Tick, 2100)) == "kill rogue", "the rogue's bound is kept beside it");
+        expect(react(lc, c, killOf(1, 1, 2110, running(1))) == "accepted; kill classifier" &&
+                   react(lc, c, sensorOf(ctl::Action::CpuLoad, 1, 2110, running(1))) == "rejected: load active",
+               "a kill is accepted and the load rule is the load's own while a rogue is alive");
+        react(lc, c, at(EventKind::ChildExited, 2120, Role::Classifier));
+        react(lc, c, at(EventKind::RogueGone, 2130));
+        Event withNumber = sensorOf(rogue, 1, 2140, running(1));
+        withNumber.classifier = 77;
+        expect(lc.respawnPending && react(lc, c, withNumber) == "accepted; spawn rogue 2",
+               "rogue during a pending respawn; a classifier number in the request is ignored");
+        expect(react(lc, c, at(EventKind::Tick, 2420)) == "spawn classifier 2; authorize classifier", "the respawn happens while a rogue is alive");
+        expect(lc.loadAlive && react(lc, c, at(EventKind::LoadGone, 3100)).empty() && lc.rogueAlive, "the load's end is not the rogue's");
+    }
+    {   // A stop ends a rogue that still runs, after a load and before the classifier.
+        Lifecycle lc = up(c);
+        react(lc, c, sensorOf(rogue, 1, 1000, running(1)));
+        expect(react(lc, c, at(EventKind::StopRequest, 1500)) == std::string("stop rogue; ") + kCleanStop, "stop with a rogue alive: the rogue first");
+        expect(!lc.rogueAlive && react(lc, c, sensorOf(rogue, 1, 1600, running(1))) == "rejected: start not complete",
+               "after stop: rogue answered, rejected");
+        expect(react(lc, c, at(EventKind::RogueGone, 1700)).empty() && react(lc, c, at(EventKind::Tick, 2100)).empty(),
+               "after stop: a late RogueGone does nothing and no kill comes at the bound");
+        Lifecycle done = up(c);
+        react(done, c, sensorOf(rogue, 1, 1000, running(1)));
+        react(done, c, at(EventKind::RogueGone, 1100));
+        expect(react(done, c, at(EventKind::StopRequest, 4000)) == kCleanStop, "stop after the rogue ended: no stop rogue");
+        Lifecycle both = up(c);
+        react(both, c, sensorOf(ctl::Action::CpuLoad, 1, 1000, running(1)));
+        react(both, c, sensorOf(rogue, 1, 1000, running(1)));
+        expect(react(both, c, at(EventKind::StopRequest, 1200)) == std::string("stop load; stop rogue; ") + kCleanStop,
+               "stop with a load and a rogue alive: both, then the children");
+        Lifecycle fatal = up(c);
+        react(fatal, c, sensorOf(rogue, 1, 1000, running(1)));
+        expect(react(fatal, c, at(EventKind::ChildExited, 1200, Role::Supervisor)) == std::string("stop rogue; ") + kStopAllExit1,
+               "the supervisor ends with a rogue alive: the rogue is stopped with the others");
+        Lifecycle killed = up(c);
+        react(killed, c, sensorOf(rogue, 1, 1000, running(1)));
+        react(killed, c, at(EventKind::Tick, 2000));
+        expect(react(killed, c, at(EventKind::StopRequest, 2005)) == std::string("stop rogue; ") + kCleanStop,
+               "stop after the bound's kill and before the collection: stop rogue all the same");
+    }
+    expect(ctl::knownAction(7) && !ctl::knownAction(8) && !ctl::knownAction(0) && std::string(ctl::actionName(rogue)) == "rogue" &&
+               static_cast<int>(rogue) == 7 && static_cast<int>(ctl::Reason::RogueActive) == 12 &&
+               std::string(ctl::reasonText(ctl::Reason::RogueActive)) == "rogue active" && !ctl::sensorAction(rogue) &&
+               ctl::sensorMode(rogue) == 0 && ctl::kRogueBoundMs == 1000 && std::string(ctl::kRogueName) == "steadyhand/rogue-attempt" &&
+               std::string(ctl::kRogueName) != ctl::kLauncherName,
+           "control.h: action 7 is rogue, 8 unknown, reason 12 is rogue active; bound 1000 ms; the fixed name is not the launcher's");
+    expect(std::string(kRogueProgram) == "rogue" && join(rogueArgs(4711)) == "rogue 4711 steadyhand/rogue-attempt" &&
+               rogueOutputFile(c, 3) == "logs/run.rogue.3" && rogueOutputFile(Config{}, 3).empty(),
+           "the rogue: program rogue, arguments hand-sim's pid and the fixed name; output <prefix>.rogue.<n> in an audit run, none in a demo run");
 }
 
 void stopRequests() {
@@ -820,6 +926,7 @@ int main() {
     freezeRequests();
     sensorRequests();
     loadRequests();
+    rogueRequests();
     stopRequests();
     argumentLists();
     orphanRecords();

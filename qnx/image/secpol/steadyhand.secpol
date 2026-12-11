@@ -16,10 +16,11 @@
 # |                 | untyped     | a policy (default_priv, nonroot_priv); attach and | the scenario harness, its fixtures and |
 # |                 | process     | link any path; become sh_launcher_t               | faultctl go on working; the launcher   |
 # |                 |             |                                                   | is started untyped, takes its own type |
-# | sh_launcher_t   | launcher    | start a process under each of the five types      | it starts the pipeline and the load;   |
-# |                 |             | below; name_attach steadyhand/launcher; connect   | control requests; status, events,      |
-# |                 |             | to the supervisor's channel and to emg-resmgr's   | authorize, restart, quit; the sensor   |
-# |                 |             |                                                   | fault devctl on /dev/emg               |
+# | sh_launcher_t   | launcher    | start a process under each of the five types      | it starts the pipeline, the load and,  |
+# |                 |             | below; name_attach steadyhand/launcher; connect   | on a request, the rogue; control       |
+# |                 |             | to the supervisor's channel and to emg-resmgr's   | requests; status, events, authorize,   |
+# |                 |             |                                                   | restart, quit; the sensor fault devctl |
+# |                 |             |                                                   | on /dev/emg                            |
 # |                 |             | start a process under user id 2001 and group id   | the classifier's ids, as spawn         |
 # |                 |             | 2001, no other (spawn_setuid, spawn_setgid)       | attributes; SPAWN_SETUID(2001), then   |
 # |                 |             |                                                   | SPAWN_SETGID(2001) were named          |
@@ -41,8 +42,9 @@
 # |                 |             |                                                   | refused, "Operation not permitted"     |
 # | sh_resmgr_t     | emg-resmgr  | attach the path /dev/emg; connect to the          | the device; window registrations       |
 # |                 |             | supervisor's channel                              | (source receipts)                      |
-# | sh_classifier_t | classifier  | connect to emg-resmgr's channel and to the        | reads /dev/emg, sends commands;        |
-# |                 |             | supervisor's                                      | nothing else                           |
+# | sh_classifier_t | classifier; | connect to emg-resmgr's channel and to the        | reads /dev/emg, sends commands;        |
+# |                 | rogue, on a | supervisor's                                      | nothing else. The rogue (`faultctl     |
+# |                 | request     |                                                   | rogue`) shows what the type is refused |
 # | sh_load_t       | cpu-load    | nothing beyond running                            | it only uses its CPU                   |
 #
 # The devctls of /dev/emg that change what readers get. Not rules of this file's language:

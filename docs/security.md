@@ -135,6 +135,53 @@ and checks the calls' results only.
 The whole check passes with the policy in force: every `launch-*` scenario and `policy-denied`
 run the typed pipeline; the other scenarios start their fixtures untyped, as before.
 
+## Fault requests
+
+Every fault is asked for with `faultctl <word> <runId> [<classifier>]`, a client of the
+launcher's control name (`launcher/control.h`). The launcher checks the request against the
+supervisor's newest status and its own record, answers `accepted` or `rejected: <reason>`,
+and only then acts; the caller names no program, pid, signal, length or seed. The six fault
+names of the plan, and what stands for each:
+
+| plan's name | `faultctl` word | launcher action (`control.h`) | what the launcher does | scenario of its own | in `launch-all-faults` |
+|---|---|---|---|---|---|
+| kill | `kill-classifier <runId> <n>` | `KillClassifier` (2) | SIGKILL to the classifier it spawned; starts and authorizes the next one | `launch-kill-recover`, `launch-wrist-respawn` | first, in the middle of a grip: hand-close trial, supervisor ACTIVE with target hand close and a force above `holdThreshold` |
+| hang | `freeze-classifier <runId> <n>` | `FreezeClassifier` (3) | SIGSTOP to that classifier, SIGCONT by itself after its fixed time (1000 ms) | `launch-freeze-recover` | second |
+| flood | `flood <runId>` | `CpuLoad` (6) | starts `cpu-load` above the classifier on the classifier's CPU; the load ends itself after 2000 ms | `launch-starve`, `load-alone` | third |
+| noise | `noise <runId>` | `SensorNoise` (4) | one devctl to emg-resmgr: 40 hops of noise with a fixed seed | `launch-sensor-faults`, `emg-fault` | fourth; what the supervisor does under it is recorded, not judged |
+| flatline | `flatline <runId>` | `SensorFlatline` (5) | one devctl to emg-resmgr: 40 flat hops | `launch-sensor-faults`, `emg-fault` | fifth |
+| rogue | `rogue <runId>` | `Rogue` (7) | starts `rogue` (`fixtures/rogue.cpp`) with the classifier's type, user id, group id and scheduling row, hand-sim's pid and a fixed name as its only arguments; SIGKILL if it is not collected after 1000 ms | `policy-denied` (there the scenario runner starts `rogue`, with the `posix_spawn` probe) | sixth |
+| dropout | — | — | **not built**: no request, no launcher action, no emg-resmgr mode. `faultctl dropout 1` is a usage error (exit 2; checked in `launch-kill-recover`) | — | — |
+
+`faultctl restart <runId>` (action 1) is not a fault: it asks for a new run after a Failed
+one (`launch-kill-recover`). There is no `hang` or `kill` word: the plan's names are the
+words in the table.
+
+Scenario `launch-all-faults` (`make scenarios SCENARIO=launch-all-faults`) sends the six
+requests in the table's order in one launcher run on the demo replay, each once, the
+classifier's number taken from the launcher's `@status` line. Each request is placed 1.0 s
+to 1.5 s into a trial of the replay, after the supervisor is ACTIVE again in run 1, so that
+the replay's join every 5 s (which by itself makes the pipeline leave ACTIVE for about 0.3 s)
+is not taken for the fault's effect. Required, by the rules of each fault's own scenario and
+with no limit of its own: after the kill HOLD_SAFE, then classifier 2 authorized and ACTIVE;
+under the freeze, the load and the flatline a safe mode (within the deadline plus 150 ms of
+the load's start; between stop and continue; inside the flat hops) and ACTIVE again with the
+same classifier; after the rogue the mode and the supervisor's refused count as before.
+Throughout: six request lines and no other, each accepted; run 1 never Failed; hand-sim
+alive; the launcher's exit 0 and none of the seven started processes left.
+
+The rogue as a request. The launcher is the one that starts it, so the request shows the
+same refusals as `policy-denied` from inside a demo or audit run, without the scenario
+runner: `rogue`'s lines (`<prefix>.rogue.<n>` in an audit run,
+`build/qnx/run/launch-all-faults/launch-all-faults.rogue.1` for the scenario) must show the
+permitted read of `/dev/emg` and four refusals: `kill` of hand-sim (`Operation not
+permitted`, the kernel, by user id), `name_attach("steadyhand/rogue-attempt")` (`Permission
+denied`, the kernel, by type), `name_open("steadyhand/launcher")` (`Operation not
+permitted`, the kernel, by type) and the rewind (`EPERM`, emg-resmgr's own, with its one
+`rewind refused` line naming the rogue's pid). The launcher neither reads nor judges those
+lines: its own outcome line is `rogue ended: exit 0 after <N> ms`. The launcher needed no
+new policy rule: it already starts a process of that type and user id (the classifier).
+
 ## Not shown, and limits
 
 - **One type's denials are shown, the classifier's.** `policy-denied` tries four things as
@@ -144,6 +191,17 @@ run the typed pipeline; the other scenarios start their fixtures untyped, as bef
   tries anything as another type.
 - **Any untyped process may open the launcher's control name** and send requests, as before
   the policy (`launcher/control.h`). `faultctl` is untyped (no type decided for it).
+- **The rogue request** starts a real process of the classifier's kind beside the pipeline. It
+  is one more reader of `/dev/emg` for one hop, at the classifier's priority on the
+  classifier's CPU; in `launch-all-faults` the mode did not change. It is not written to the
+  launcher's record of started children: a launcher killed in the rogue's lifetime (about
+  0.1 s as seen, at most 1000 ms by the launcher's bound) leaves it to end by itself. The pid
+  it is given is hand-sim's at the moment of the request. Repeated requests are not throttled.
+  The launcher's SIGKILL at its bound was seen once, by hand, with emg-resmgr stopped by an
+  ssh login so that the rogue hung: the signal was sent at 1000 ms and did not end the rogue
+  while emg-resmgr stood still (it ended with emg-resmgr, at the launcher's stop; nothing was
+  left). A rogue ended by the bound was not seen; `make check` shows only one that ends itself.
+  The page has no button for it and the bridge no route. `dropout` is not built.
 - **The kill is refused because of the user id.** A root process of the classifier's type
   would not be refused it. Whether an untyped process of user 2001 would be refused the
   `name_attach` and the connect was not tried: the monitor names the type's missing rule.

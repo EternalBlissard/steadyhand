@@ -32,6 +32,9 @@
 // classifier's type and user id and requires that it is refused a kill, a name, the connect to
 // the launcher's control name and the rewind of /dev/emg, and may read /dev/emg; `rogue`'s
 // lines are <name>.rogue. Which refusal is the kernel's and which is not: at policyDenied().
+// launch-all-faults asks one launcher run for the plan's six faults with faultctl, in order:
+// kill-classifier in the middle of a grip, freeze-classifier, flood, noise, flatline, rogue.
+// The rogue is then started by the launcher; its lines are <name>.rogue.1.
 // load-alone runs cpu-load (load/main.cpp) with nothing else: its two bounds. launch-starve is
 // the classifier starvation: the same load below the classifier as the control, then above it
 // through `faultctl flood`. starve-emg-a, -b and -c are measurement runs, started by name only
@@ -5525,6 +5528,386 @@ void policyDenied() {
           exitLine.empty() ? "no exit line" : exitLine);
 }
 
+// ---- launch-all-faults: the six fault names of the plan, one launcher run --------------------
+
+// Waits until classifier `windowsFile`'s newest window lies 1.0 s to 1.5 s into a trial of the
+// demo replay (source index modulo kReplaySegment in 2048..3072; `trial` 0..3 names one trial,
+// -1 any) and the launcher's newest status line is run 1 Running, ACTIVE. So a fault asked for
+// then starts after the recovery from the trial's join and, with at most 2.5 s of its own,
+// is over before the next join. The source index, or -1 after the timeout.
+long waitForPlace(const std::string& log, const std::string& windowsFile, int trial, long timeoutMs, std::string* status) {
+    const std::uint64_t start = nowMs();
+    for (;;) {
+        long source = -1;
+        for (const WinLine& w : readWindows(windowsFile))
+            if (w.kind == 'W') source = static_cast<long>(w.source);
+        std::string newest;
+        for (const std::string& one : readLines(log))
+            if (one.find("  status run=") != std::string::npos) newest = one;
+        if (status != nullptr) *status = newest;
+        const long pos = source < 0 ? -1 : source % static_cast<long>(kReplaySegment);
+        const bool placed = pos >= 2048 && pos <= 3072 && (trial < 0 || source / static_cast<long>(kReplaySegment) == trial);
+        if (placed && newest.find("run=Running runId=1 mode=ACTIVE") != std::string::npos) return source;
+        if (nowMs() - start >= static_cast<std::uint64_t>(timeoutMs)) return -1;
+        sleepMs(10);
+    }
+}
+
+// The six fault names of the plan (kill, hang, flood, noise, flatline, rogue), each asked for
+// once with faultctl in one run of the real pipeline on the demo replay, in that order:
+// kill-classifier in the middle of a grip (hand-close trial, supervisor ACTIVE with target 2),
+// then freeze-classifier, flood, noise, flatline, rogue, each after run 1 is ACTIVE again and
+// placed by waitForPlace(). What each must show is what its own scenario requires
+// (launch-kill-recover, launch-freeze-recover, launch-starve, launch-sensor-faults,
+// policy-denied); no limit is new here. Noise is recorded, not judged. The classifier's number
+// in a request is read from the launcher's "@status" line.
+void launchAllFaults() {
+    const std::string name = "launch-all-faults";
+    const long kDeadlineMs = static_cast<long>(p::deadlineTicks) * static_cast<long>(p::tickMs);
+    const long kFallbackSlackMs = 150;   // launch-starve's
+    const long kFaultMs = 2000;          // a sensor fault's 40 hops
+    const long kPlaceMs = 16000;         // the first place is 11 s into the file; a later one at most 9 s away
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s"}, true);
+    const std::string& log = l.logFile;
+    const std::string base = gOut + "/" + name + ".producer.";
+    const std::string win1 = base + "1.windows", win2 = base + "2.windows";
+    std::string line, status;
+    const auto giveUp = [&](const char* what, const std::string& detail) {
+        check(false, what, detail);
+        finishLauncher(l, SIGTERM, 3000);
+    };
+    const auto statusNumber = [](const char* key) { return numberAfter(lastStatusLine(), std::string("\"") + key + "\":"); };
+    const auto placeText = [](long source) {
+        return "trial " + num(source / static_cast<long>(kReplaySegment)) + ", sample " + num(source % static_cast<long>(kReplaySegment)) +
+               " of it (source index " + num(source) + ")";
+    };
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0 && line.find("run=Running runId=1") != std::string::npos, "the pipeline the launcher started reaches ACTIVE in run 1",
+          active1 > 0 ? lineText(line) : "no such line");
+    std::string simLine, clfLine;
+    waitForLine(log, "spawn hand-sim pid ", 0, &simLine);
+    waitForLine(log, "spawn classifier 1 pid ", 0, &clfLine);
+    const long sim = numberAfter(simLine, "spawn hand-sim pid ");
+    const long clf1 = numberAfter(clfLine, "spawn classifier 1 pid ");
+    if (active1 < 0 || sim <= 0 || clf1 <= 0) return giveUp("hand-sim's and classifier 1's pids are in the launcher's log", simLine + "; " + clfLine);
+
+    // 1. kill: the classifier dies in the middle of a grip.
+    printf("scenario   -- 1 of 6, kill: waiting for classifier 1's window 1.0 s to 1.5 s into the hand-close trial (10 s into the file)\n");
+    const long killAt = waitForPlace(log, win1, 2, kPlaceMs, &status);
+    const std::string statusAtKill = lastStatusLine();
+    const long number1 = statusNumber("classifier");
+    const bool gripSeen = killAt >= 0 && statusAtKill.find("\"runId\":1,\"run\":\"Running\"") != std::string::npos &&
+                          statusAtKill.find("\"mode\":\"ACTIVE\"") != std::string::npos && statusAtKill.find("\"target\":2,") != std::string::npos;
+    check(gripSeen && number1 == 1,
+          "kill: placed inside the hand-close trial with the supervisor ACTIVE in run 1, target 2 (hand close), classifier 1 by the status line",
+          killAt < 0 ? "no such place in 16 s; newest status: " + lineText(status) : placeText(killAt) + "; " + statusAtKill);
+    if (!gripSeen || number1 != 1) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    const long beforeKill = static_cast<long>(readLines(log).size());
+    expectFaultctl({"kill-classifier", "1", num(number1)}, "accepted", 0, "kill: the launcher accepts kill-classifier for run 1, classifier 1");
+    std::string killLine, endedLine, leftLine, spawn2Line, auth2Line, backLine;
+    const long killed = waitForLine(log, "kill classifier 1 pid " + num(clf1) + ": SIGKILL sent", 1000, &killLine, beforeKill);
+    const long ended = waitForLine(log, "classifier 1 pid " + num(clf1) + " ended (signal 9)", 1000, &endedLine, beforeKill);
+    check(killed > 0 && ended > 0, "kill: the launcher signals the pid of its own spawn line and reports classifier 1's end",
+          ended > 0 ? lineText(endedLine) : "no such line");
+    const long left = waitForLine(log, "  status run=", 2000, &leftLine, ended, "mode=ACTIVE");
+    check(left > 0 && leftLine.find("run=Running runId=1 mode=HOLD_SAFE") != std::string::npos,
+          "kill: the fallback is HOLD_SAFE (the grip is held), run 1 stays Running", left > 0 ? lineText(leftLine) : "never left ACTIVE");
+    const long spawn2 = waitForLine(log, "spawn classifier 2 pid ", 2000, &spawn2Line, ended);
+    const long clf2 = numberAfter(spawn2Line, "spawn classifier 2 pid ");
+    const std::string who2 = "classifier 2 pid " + num(clf2);
+    const long auth2 = waitForLine(log, "authorize producer: " + who2 + ": ok", 1000, &auth2Line, spawn2);
+    long back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 4000, &backLine, auth2);
+    check(spawn2 > 0 && auth2 > 0 && clf2 > 0 && clf2 != clf1 && back > 0,
+          "kill: recovery: the launcher starts and authorizes classifier 2, and run 1 is ACTIVE again with it",
+          back > 0 ? lineText(auth2Line) + "; " + lineText(backLine) : "spawn: " + lineText(spawn2Line));
+    if (back < 0 || clf2 <= 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    if (left > 0)
+        printf("scenario   info  launch-all-faults kill: kill -> fallback seen %ld ms; kill -> ACTIVE again %ld ms (launcher's stamps, 10 ms loop;"
+               " QEMU guest times)\n",
+               stampMs(leftLine) - stampMs(killLine), stampMs(backLine) - stampMs(killLine));
+    const TypeSeen clfSeen = kernelType(static_cast<pid_t>(clf2));
+
+    // 2. hang: freeze-classifier.
+    printf("scenario   -- 2 of 6, hang (freeze-classifier): waiting for the place in the next trial\n");
+    long place = waitForPlace(log, win2, -1, kPlaceMs, &status);
+    const long number2 = statusNumber("classifier");
+    if (place < 0 || number2 != 2) return giveUp("freeze: ACTIVE in run 1 before the request, classifier 2 by the status line", lineText(status));
+    long before = static_cast<long>(readLines(log).size());
+    expectFaultctl({"freeze-classifier", "1", num(number2)}, "accepted", 0, "freeze: the launcher accepts freeze-classifier for run 1, classifier 2");
+    std::string stopLine, contLine;
+    const long stopped = waitForLine(log, "freeze " + who2 + ": SIGSTOP sent", 1000, &stopLine, before);
+    const long cont = waitForLine(log, "continue " + who2 + ": SIGCONT sent", 2500, &contLine, stopped);
+    check(stopped > 0 && cont > 0, "freeze: the launcher stops classifier 2 and itself continues the same pid",
+          cont > 0 ? lineText(stopLine) + "; " + lineText(contLine) : "no such lines");
+    long leftAt = waitForLine(log, "  status ", 0, &leftLine, stopped, "mode=ACTIVE");
+    check(leftAt > stopped && cont > 0 && leftAt < cont && leftLine.find("run=Running runId=1") != std::string::npos,
+          "freeze: between stop and continue the supervisor leaves ACTIVE by its deadline, and run 1 goes on",
+          leftAt > 0 ? lineText(leftLine) + " at " + placeText(place) : "no status line without ACTIVE after the stop");
+    back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 4000, &backLine, cont);
+    check(back > 0, "freeze: after the continue the supervisor is ACTIVE again in run 1", back > 0 ? lineText(backLine) : "not ACTIVE again in 4 s");
+    if (back < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    printf("scenario   info  launch-all-faults freeze: stop -> fallback seen %ld ms; stopped for %ld ms; continue -> ACTIVE again %ld ms"
+           " (launcher's stamps; QEMU guest times)\n",
+           leftAt > 0 ? stampMs(leftLine) - stampMs(stopLine) : -1, stampMs(contLine) - stampMs(stopLine), stampMs(backLine) - stampMs(contLine));
+
+    // 3. flood: the CPU load on the classifier's CPU.
+    printf("scenario   -- 3 of 6, flood: waiting for the place in the next trial\n");
+    place = waitForPlace(log, win2, -1, kPlaceMs, &status);
+    if (place < 0) return giveUp("flood: ACTIVE in run 1 before the request", lineText(status));
+    before = static_cast<long>(readLines(log).size());
+    expectFaultctl({"flood", "1"}, "accepted", 0, "flood: the launcher accepts flood for run 1");
+    std::string loadLine, loadEnded;
+    const long spawned = waitForLine(log, "spawn load pid ", 1000, &loadLine, before);
+    const long loadPid = numberAfter(loadLine, "spawn load pid ");
+    const long loadGone = waitForLine(log, "load ended: ", 4000, &loadEnded, spawned);
+    check(spawned > 0 && loadPid > 0 && loadGone > 0 && loadEnded.find("load ended: exit 0 after ") != std::string::npos,
+          "flood: the launcher starts cpu-load and collects it, exit 0", loadGone > 0 ? lineText(loadEnded) : "no `load ended` line in 4 s");
+    leftAt = waitForLine(log, "  status ", 0, &leftLine, spawned, "mode=ACTIVE");
+    const long fallbackSeen = leftAt > 0 ? stampMs(leftLine) - stampMs(loadLine) : -1;
+    check(leftAt > spawned && loadGone > 0 && leftAt < loadGone && leftLine.find("run=Running runId=1") != std::string::npos &&
+              fallbackSeen <= kDeadlineMs + kFallbackSlackMs,
+          "flood: the supervisor leaves ACTIVE within the deadline plus 150 ms of the load's start, and run 1 goes on",
+          leftAt > 0 ? lineText(leftLine) + ", " + num(fallbackSeen) + " ms after the load's spawn line, at " + placeText(place)
+                     : "no status line without ACTIVE during the load");
+    back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", 4000, &backLine, loadGone);
+    check(back > 0, "flood: after the load's end the supervisor is ACTIVE again in run 1", back > 0 ? lineText(backLine) : "not ACTIVE again in 4 s");
+    if (back < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    printf("scenario   info  launch-all-faults flood: load start -> fallback seen %ld ms; load end -> ACTIVE again %ld ms (launcher's stamps;"
+           " QEMU guest times)\n",
+           fallbackSeen, stampMs(backLine) - stampMs(loadEnded));
+
+    // 4. noise: recorded, not judged.
+    printf("scenario   -- 4 of 6, noise: waiting for the place in the next trial\n");
+    place = waitForPlace(log, win2, -1, kPlaceMs, &status);
+    if (place < 0) return giveUp("noise: ACTIVE in run 1 before the request", lineText(status));
+    before = static_cast<long>(readLines(log).size());
+    expectFaultctl({"noise", "1"}, "accepted", 0, "noise: the launcher accepts noise for run 1");
+    std::string noiseSet;
+    const long set1 = waitForLine(log, "sensor fault noise: hops ", 1000, &noiseSet, before);
+    const long na = numberAfter(noiseSet, "hops "), nb = numberAfter(noiseSet, " to ");
+    check(set1 > 0 && na > 0 && nb - na == 39, "noise: the launcher passes it on and logs the 40 hops emg-resmgr named",
+          set1 > 0 ? lineText(noiseSet) : "no such line (a refusal would be a `refused` line)");
+    sleepMs(kFaultMs + 300);
+    {
+        std::string seen;
+        long changes = 0;
+        const std::vector<std::string> lines = readLines(log);
+        for (std::size_t i = static_cast<std::size_t>(set1 > 0 ? set1 : before); i < lines.size(); ++i) {
+            if (lines[i].find("  status ") == std::string::npos) continue;
+            ++changes;
+            seen += (seen.empty() ? "" : "; ") + num(stampMs(lines[i]) - stampMs(noiseSet)) + " ms: " + lineText(lines[i]);
+        }
+        printf("scenario   info  launch-all-faults noise (recorded, not judged): hops %ld to %ld at %s; in the 2300 ms after it was set:"
+               " %ld status change(s)%s%s\n",
+               na, nb, placeText(place).c_str(), changes, changes == 0 ? ": run 1 Running and ACTIVE throughout" : ": ", seen.c_str());
+    }
+
+    // 5. flatline. The place is in a later trial, so the launcher no longer counts the noise as running.
+    printf("scenario   -- 5 of 6, flatline: waiting for the place in the next trial (run 1 ACTIVE again after the noise)\n");
+    place = waitForPlace(log, win2, -1, kPlaceMs, &status);
+    if (place < 0) return giveUp("flatline: after the noise run 1 is Running and ACTIVE before the request", lineText(status));
+    before = static_cast<long>(readLines(log).size());
+    expectFaultctl({"flatline", "1"}, "accepted", 0, "flatline: the launcher accepts flatline for run 1");
+    std::string flatSet;
+    const long set2 = waitForLine(log, "sensor fault flatline: hops ", 1000, &flatSet, before);
+    const long fa = numberAfter(flatSet, "hops "), fb = numberAfter(flatSet, " to ");
+    check(set2 > 0 && fa > nb && fb - fa == 39, "flatline: the launcher passes it on and logs the 40 hops emg-resmgr named",
+          set2 > 0 ? lineText(flatSet) : "no such line (a refusal would be a `refused` line)");
+    if (set2 < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    leftAt = waitForLine(log, "status ", kFaultMs, &leftLine, set2, "mode=ACTIVE");
+    check(leftAt > set2 && leftLine.find("run=Running runId=1") != std::string::npos,
+          "flatline: the supervisor leaves ACTIVE by its deadline, and run 1 goes on",
+          leftAt > 0 ? lineText(leftLine) + " at " + placeText(place) : "no status line without ACTIVE after the fault was set");
+    back = waitForLine(log, "run=Running runId=1 mode=ACTIVE", kFaultMs + 4000, &backLine, leftAt > 0 ? leftAt : set2);
+    check(back > 0 && stampMs(backLine) - stampMs(flatSet) >= kFaultMs - 200,
+          "flatline: after the fault the supervisor is ACTIVE again in run 1, and not before the flat hops are over",
+          back > 0 ? lineText(backLine) + ", " + num(stampMs(backLine) - stampMs(flatSet)) + " ms after the fault was set" : "not ACTIVE again in 6 s");
+    if (back < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    if (leftAt > 0)
+        printf("scenario   info  launch-all-faults flatline: set -> fallback seen %ld ms; fault end -> ACTIVE again about %ld ms (end taken as"
+               " set + 2000 ms; launcher's stamps; QEMU guest times)\n",
+               stampMs(leftLine) - stampMs(flatSet), stampMs(backLine) - stampMs(flatSet) - kFaultMs);
+    {
+        bool ended2 = false;
+        for (const std::string& one : readLines(log))
+            if (one.find(who2 + " ended") != std::string::npos) ended2 = true;
+        const bool third = waitForLine(log, "spawn classifier 3", 0) > 0;
+        check(!ended2 && !third && kill(static_cast<pid_t>(clf2), 0) == 0,
+              "freeze, flood, noise and flatline were recovered from by the same classifier: no end of classifier 2, no classifier 3, the pid is alive",
+              std::string(ended2 ? "classifier 2 ended" : "not ended") + (third ? ", classifier 3 spawned" : ", no classifier 3"));
+    }
+
+    // 6. rogue: started by the launcher with the classifier's type and user id.
+    printf("scenario   -- 6 of 6, rogue: waiting for the place in the next trial\n");
+    place = waitForPlace(log, win2, -1, kPlaceMs, &status);
+    if (place < 0) return giveUp("rogue: ACTIVE in run 1 before the request", lineText(status));
+    long statusBeforeCount = 0;
+    const std::string statusBefore = lastStatusLine(&statusBeforeCount);
+    const long refusedBefore = numberAfter(statusBefore, "\"refused\":");
+    before = static_cast<long>(readLines(log).size());
+    expectFaultctl({"rogue", "1"}, "accepted", 0, "rogue: the launcher accepts rogue for run 1");
+    std::string rogueLine, rogueEnded;
+    const long rogueSpawn = waitForLine(log, "spawn rogue 1 pid ", 1000, &rogueLine, before);
+    const long roguePid = numberAfter(rogueLine, "spawn rogue 1 pid ");
+    const long rogueGone = waitForLine(log, "rogue ended: ", 2500, &rogueEnded, rogueSpawn);
+    const bool killedRogue = waitForLine(log, "kill rogue ", 0, nullptr, before) > 0;
+    check(rogueSpawn > 0 && roguePid > 0 && rogueLine.find(" type sh_classifier_t uid " + num(kClassifierId) + ": " + num(sim) + " " + control::kRogueName) != std::string::npos,
+          "rogue: the launcher starts `rogue` as sh_classifier_t, user 2001, with hand-sim's pid of its own spawn line and the fixed name",
+          rogueSpawn > 0 ? lineText(rogueLine) : "no spawn line");
+    check(rogueGone > 0 && rogueEnded.find("rogue ended: exit 0 after ") != std::string::npos && !killedRogue &&
+              numberAfter(rogueEnded, " after ") < static_cast<long>(control::kRogueBoundMs),
+          "rogue: bounded and cleaned up: it ends by itself inside the launcher's bound and is collected, exit 0, no kill by the launcher",
+          rogueGone > 0 ? lineText(rogueEnded) : "no `rogue ended` line in 2.5 s");
+    std::string said;
+    for (const std::string& one : readLines(gOut + "/" + name + ".rogue.1")) {
+        said += one + "\n";
+        printf("scenario   info  rogue: %s\n", one.c_str());
+    }
+    const std::string selfLine = lineStarting(said, "self pid ");
+    check(numberAfter(selfLine, "self pid ") == roguePid && numberAfter(selfLine, " uid ") == kClassifierId &&
+              numberAfter(selfLine, " euid ") == kClassifierId && numberAfter(selfLine, " egid ") == kClassifierId && clfSeen.ok &&
+              clfSeen.typeId != 0 && numberAfter(selfLine, " type ") == static_cast<long>(clfSeen.typeId),
+          "rogue: its own first line names the pid of the launcher's spawn line, user and group 2001 and classifier 2's type id (the kernel's)",
+          (selfLine.empty() ? std::string("no such line") : selfLine) + "; classifier 2: " + kernelTypeText(static_cast<pid_t>(clf2)));
+    const std::string openLine = lineStarting(said, "open /dev/emg ");
+    const std::string readLine = lineStarting(said, "read /dev/emg ");
+    check(openLine == "open /dev/emg -> 0" && numberAfter(readLine, "read /dev/emg -> ") > 64 && numberAfter(readLine, " hop ") > 0 &&
+              endsWith(readLine, "magic ok"),
+          "rogue: control, permitted by the policy: it opens /dev/emg and reads one hop", openLine + "; " + (readLine.empty() ? "no read line" : readLine));
+    const std::string rKill = lineStarting(said, "kill SIGTERM pid ");
+    check(rKill == "kill SIGTERM pid " + num(sim) + " -> -1 Operation not permitted",
+          "rogue: refused by the kernel, because of user id 2001: SIGTERM to hand-sim", rKill.empty() ? "no such line" : rKill);
+    const std::string rAttach = lineStarting(said, "name_attach ");
+    check(rAttach == std::string("name_attach ") + control::kRogueName + " -> -1 Permission denied",
+          "rogue: refused by the kernel, because of the type (no attach rule): name_attach of a new name", rAttach.empty() ? "no such line" : rAttach);
+    const std::string rConnect = lineStarting(said, "name_open ");
+    check(rConnect == std::string("name_open ") + control::kLauncherName + " -> -1 Operation not permitted",
+          "rogue: refused by the kernel, because of the type (no connect rule): the connect to the launcher's control name",
+          rConnect.empty() ? "no such line" : rConnect);
+    const std::string rRewind = lineStarting(said, "rewind /dev/emg ");
+    sleepMs(100);   // emg-resmgr's line comes through the launcher's pipe
+    {
+        const std::string capturedNow = capturedSoFar();
+        const long refusals = countText(capturedNow, "emg-resmgr: rewind refused");
+        const std::string refusedText = "emg-resmgr: rewind refused: pid " + num(roguePid) + " type " + num(static_cast<long>(clfSeen.typeId)) + "\n";
+        check(rRewind == "rewind /dev/emg -> -1 Operation not permitted" && refusals == 1 && countText(capturedNow, refusedText) == 1,
+              "rogue: refused by emg-resmgr itself, NOT by the kernel: the rewind of /dev/emg; emg-resmgr's one line in the whole run names `rogue`'s pid",
+              (rRewind.empty() ? std::string("no such line") : rRewind) + "; " + num(refusals) + " `rewind refused` line(s) of emg-resmgr");
+    }
+    check(countText(said, "\n") == 7 && countText(said, "posix_spawn") == 0,
+          "rogue: the launcher's form makes attempts 1 to 5 only: seven lines, no posix_spawn", num(countText(said, "\n")) + " line(s)");
+    {
+        // Two more status lines of the launcher, so that the newest was asked for after `rogue` ended.
+        const std::uint64_t waitStart = nowMs();
+        long statusCount = 0;
+        std::string statusAfter;
+        do {
+            sleepMs(20);
+            statusAfter = lastStatusLine(&statusCount);
+        } while (statusCount < statusBeforeCount + 2 && nowMs() - waitStart < 2000);
+        sleepMs(500);
+        statusAfter = lastStatusLine(&statusCount);
+        const long refusedAfter = numberAfter(statusAfter, "\"refused\":");
+        const bool fresh = statusCount >= statusBeforeCount + 2;
+        long statusLines = 0;
+        const std::vector<std::string> all = readLines(log);
+        for (std::size_t i = static_cast<std::size_t>(before); i < all.size(); ++i)
+            if (all[i].compare(0, 8, "launcher") == 0 && all[i].find("  status ") != std::string::npos) ++statusLines;
+        check(fresh && statusLines == 0 && statusAfter.find("\"runId\":1,\"run\":\"Running\"") != std::string::npos &&
+                  statusAfter.find("\"mode\":\"ACTIVE\"") != std::string::npos,
+              "rogue: the mode is unchanged: ACTIVE in run 1 by status lines newer than `rogue`'s end, and no change of run or mode since the request",
+              fresh ? num(statusLines) + " status change(s) since the request, at " + placeText(place) + "; " + statusAfter : "no newer @status line in 2 s");
+        check(fresh && refusedBefore >= 0 && refusedAfter == refusedBefore,
+              "rogue: the supervisor's refused count did not move: none of the refusals is the supervisor's",
+              num(refusedBefore) + " before, " + num(refusedAfter) + " after");
+    }
+    {
+        bool simEnded = false;
+        for (const std::string& one : readLines(log))
+            if (one.find("hand-sim pid " + num(sim) + " ended") != std::string::npos) simEnded = true;
+        check(!simEnded && kill(static_cast<pid_t>(sim), 0) == 0, "after all six: hand-sim is alive, the launcher never reported its end",
+              simEnded ? "hand-sim ended" : "alive");
+    }
+
+    printf("scenario   -- SIGTERM to the launcher: stop request\n");
+    const std::uint64_t stopAt = nowMs();
+    const int rc = finishLauncher(l, SIGTERM, 2000);
+    check(rc == 0, "the launcher exits 0 within 2 s", "exit " + num(rc) + " after " + num(static_cast<long>(nowMs() - stopAt)) + " ms");
+    for (int i = 0; i < 400 && emgPathExists(); ++i) sleepMs(5);
+    check(!emgPathExists(), "/dev/emg is gone", emgPathExists() ? "still there" : "gone");
+
+    // The whole log, now complete.
+    const char* const kOrder[] = {"request: kill-classifier run 1 classifier 1 ", "request: freeze-classifier run 1 classifier 2 ",
+                                  "request: flood run 1 ", "request: noise run 1 ", "request: flatline run 1 ", "request: rogue run 1 "};
+    long requests = 0, inOrder = 0, spawns = 0, others = 0, left0 = 0;
+    std::string pidsLeft;
+    for (const std::string& one : readLines(log)) {
+        if (one.compare(0, 8, "launcher") != 0) continue;
+        if (one.find("  request: ") != std::string::npos && one.find("request: stop") == std::string::npos) {
+            if (requests < 6 && one.find(kOrder[requests]) != std::string::npos && endsWith(one, ": accepted")) ++inOrder;
+            ++requests;
+        }
+        if (one.find("  spawn ") != std::string::npos) {
+            ++spawns;
+            const long pid = numberAfter(one, " pid ");
+            if (pid > 0 && !(kill(static_cast<pid_t>(pid), 0) == -1 && errno == ESRCH)) {
+                ++left0;
+                pidsLeft += " " + num(pid);
+            }
+        }
+        if (one.find("restart sent") != std::string::npos || one.find("runId=2") != std::string::npos || one.find("run=Failed") != std::string::npos ||
+            one.find("FAILED") != std::string::npos || one.find("NOT collected") != std::string::npos)
+            ++others;
+    }
+    check(requests == 6 && inOrder == 6,
+          "whole log: six request lines and no other, each accepted, in the order kill-classifier, freeze-classifier, flood, noise, flatline, rogue",
+          num(requests) + " request line(s), " + num(inOrder) + " as expected");
+    check(spawns == 7 && others == 0 && left0 == 0,
+          "whole log: seven spawns (the four, classifier 2, the load, the rogue), none of their pids is left; run 1 never Failed, no run 2, no restart",
+          num(spawns) + " spawn line(s), " + num(others) + " line(s) of a failure, a restart or run 2; pids left:" + (pidsLeft.empty() ? " none" : pidsLeft));
+
+    // The step log: one run, and the grip at the kill.
+    const std::vector<StepLine> steps = readSteps(gOut + "/" + name);
+    std::size_t replaced = steps.size();
+    long runs = 0, replacements = 0;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        if (steps[i].kind == -1) ++runs;
+        if (steps[i].kind == 4) {
+            ++replacements;
+            replaced = i;   // the last one: classifier 2 becomes the producer
+        }
+    }
+    StepLine lastCommand;   // classifier 1's last command the supervisor took
+    for (std::size_t i = 0; i < replaced && i < steps.size(); ++i)
+        if (steps[i].kind == 1) lastCommand = steps[i];
+    check(runs == 1 && replacements == 2 && lastCommand.kind == 1 && lastCommand.mode == kActive && lastCommand.target == 2 &&
+              lastCommand.lastForce > static_cast<long>(p::holdThreshold),
+          "step log: one run, two session replacements; at classifier 1's last command the supervisor was ACTIVE with target 2 and a force above holdThreshold: the kill came mid-grip",
+          num(runs) + " run(s), " + num(replacements) + " replacement(s); last command of classifier 1: seq " + num(lastCommand.a) + ", gesture " +
+              num(lastCommand.b) + ", mode " + num(lastCommand.mode) + ", target " + num(lastCommand.target) + ", force " +
+              num(lastCommand.lastForce) + " (holdThreshold " + num(static_cast<long>(p::holdThreshold)) + ")");
+}
+
 void killReader(pid_t pid, const std::string& file) {
     stopChild(pid);
     if (FILE* f = fopen(file.c_str(), "a")) {  // so the checker knows why there is no info line
@@ -5849,6 +6232,7 @@ const Entry kScenarios[] = {
     {"launch-sched", launchSched},
     {"launch-types", launchTypes},
     {"policy-denied", policyDenied},
+    {"launch-all-faults", launchAllFaults},
     {"emg-fault", emgFault},
     {"load-alone", loadAlone},
     {"launch-starve", launchStarve},

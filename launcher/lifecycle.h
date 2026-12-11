@@ -5,7 +5,8 @@
 // Decided here: the start order and when each sender is authorized, what a start step that
 // does not complete leads to, which child is started again after it ends and when, what a
 // stop request becomes, the verdict on every control request (restart, classifier kill,
-// classifier freeze, sensor noise, sensor flatline, CPU load) and when a frozen classifier is continued, the
+// classifier freeze, sensor noise, sensor flatline, CPU load, rogue), when a frozen classifier is continued
+// and when a rogue that has not ended is killed, the
 // argument list of every child, the text of the record of started children (launcher -k) and
 // what a later launcher does with each line of such a record (orphanVerdict), which row of
 // the scheduling table (common/sched.h) each child is started with, whether this machine
@@ -29,6 +30,10 @@
 //   - the CPU load (cpu-load, not one of the four roles) is started only for an accepted
 //     request that names the current run, one at a time: none while a load this launcher
 //     started has not been collected. It gets a signal only in a stop (StopLoad);
+//   - the rogue (rogue, not one of the four roles) is started only for an accepted request
+//     that names the current run, one at a time: none while a rogue this launcher started has
+//     not been collected. It gets SIGKILL once if it is still not collected
+//     control::kRogueBoundMs after the request (KillRogue), and in a stop (StopRogue);
 //   - only the classifier is started again. hand-sim, emg-resmgr and the supervisor are not;
 //   - after a stop request nothing is started;
 //   - a signal goes only to a pid this launcher spawned, with one more case: a pid that an
@@ -77,6 +82,14 @@ sched::Entry schedFor(Role role);
 // The CPU load's program (under the bin directory, no arguments) and its row.
 inline constexpr char kLoadProgram[] = "cpu-load";
 inline sched::Entry loadSched() { return sched::kLoad; }
+
+// The rogue's program (under the bin directory). It is started as a process of the
+// classifier's kind: schedFor, typeFor and credFor of Role::Classifier. Its arguments are
+// hand-sim's pid, as this launcher's spawn returned it, and control::kRogueName; `number`
+// counts rogues from 1 and names its output file in an audit run ("" in a demo run).
+inline constexpr char kRogueProgram[] = "rogue";
+std::vector<std::string> rogueArgs(std::int32_t handSimPid);
+std::string rogueOutputFile(const Config& c, int number);
 
 // The type of the security policy (qnx/image/secpol/steadyhand.secpol, docs/security.md) a
 // child is started under, the launcher's own, and the CPU load's. The names are the policy's:
@@ -128,6 +141,7 @@ enum class EventKind : std::uint8_t {
     ControlRequest,  // action, runId, classifier and the status view
     StopRequest,
     LoadGone,        // the CPU load was collected, or could not be started
+    RogueGone,       // the rogue was collected, or could not be started
 };
 
 // What the launcher knows of the supervisor's run when a control request arrives.
@@ -171,6 +185,11 @@ enum class ActionKind : std::uint8_t {
                      // devctl to /dev/emg for control::kSensorFaultHops hops; emg-resmgr ends it.
     SpawnLoad,       // start cpu-load with sched::kLoad. Its end is reported as LoadGone.
     StopLoad,        // SIGKILL to the load this launcher started and collect it; only in a stop
+    SpawnRogue,      // number: start rogue as a process of the classifier's kind. Its end is
+                     // reported as RogueGone.
+    KillRogue,       // SIGKILL to the rogue this launcher started: the bound has passed. Its end
+                     // is then collected and reported like any other (RogueGone).
+    StopRogue,       // SIGKILL to that rogue and collect it; only in a stop
 };
 
 struct Action {
@@ -202,6 +221,10 @@ struct Lifecycle {
     std::uint64_t thawAtMs = 0;
     std::uint64_t sensorFaultUntilMs = 0;  // a sensor fault counts as running before this time; 0: none yet
     bool loadAlive = false;            // a CPU load was started and LoadGone has not come
+    bool rogueAlive = false;           // a rogue was started and RogueGone has not come
+    bool rogueKillSent = false;        // KillRogue was given for it
+    std::uint64_t rogueKillAtMs = 0;   // when KillRogue is due for it
+    int rogues = 0;                    // rogues started so far
     bool restartSent = false;          // a restart was sent for run id restartSentFor
     std::uint32_t restartSentFor = 0;
 };

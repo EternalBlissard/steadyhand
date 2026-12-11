@@ -48,10 +48,12 @@ Action say(const std::string& text) {
     return a;
 }
 
-// A load that still runs first, then readers of /dev/emg, the stream, the force source.
+// A load and a rogue that still run first, then readers of /dev/emg, the stream, the force source.
 void stopSenders(Lifecycle& lc, std::vector<Action>& out) {
     if (lc.loadAlive) out.push_back(plain(ActionKind::StopLoad));
     lc.loadAlive = false;
+    if (lc.rogueAlive) out.push_back(plain(ActionKind::StopRogue));
+    lc.rogueAlive = false;
     out.push_back(stop(Role::Classifier));
     out.push_back(stop(Role::Resmgr));
     out.push_back(stop(Role::HandSim));
@@ -122,6 +124,9 @@ control::Reason verdict(const Lifecycle& lc, const Event& ev) {
             return Reason::None;
         case control::Action::CpuLoad:
             if (lc.loadAlive) return Reason::LoadActive;
+            return Reason::None;
+        case control::Action::Rogue:
+            if (lc.rogueAlive) return Reason::RogueActive;
             return Reason::None;
     }
     return Reason::UnknownAction;
@@ -260,6 +265,14 @@ const char* typeFor(Role role) {
     return "";   // not reached; no policy has a type of this name, so the spawn would fail
 }
 
+std::vector<std::string> rogueArgs(std::int32_t handSimPid) {
+    return {kRogueProgram, std::to_string(handSimPid), control::kRogueName};
+}
+
+std::string rogueOutputFile(const Config& c, int number) {
+    return auditRun(c) ? c.prefix + ".rogue." + std::to_string(number) : std::string();
+}
+
 Cred credFor(Role role) {
     if (role == Role::Classifier) return {true, kClassifierUid, kClassifierGid};
     return {};
@@ -339,6 +352,10 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
                 lc.frozen = false;
                 out.push_back(onClassifier(ActionKind::Thaw));
             }
+            if (lc.phase == Phase::Up && lc.rogueAlive && !lc.rogueKillSent && ev.nowMs >= lc.rogueKillAtMs) {
+                lc.rogueKillSent = true;   // once; it stays alive for the launcher until collected
+                out.push_back(plain(ActionKind::KillRogue));
+            }
             break;
 
         case EventKind::ChildExited:
@@ -376,6 +393,13 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
             } else if (ev.action == control::Action::CpuLoad) {
                 lc.loadAlive = true;
                 out.push_back(plain(ActionKind::SpawnLoad));
+            } else if (ev.action == control::Action::Rogue) {
+                lc.rogueAlive = true;
+                lc.rogueKillSent = false;
+                lc.rogueKillAtMs = ev.nowMs + control::kRogueBoundMs;
+                Action rogue = plain(ActionKind::SpawnRogue);
+                rogue.number = ++lc.rogues;
+                out.push_back(rogue);
             } else if (control::sensorAction(ev.action)) {
                 lc.sensorFaultUntilMs = ev.nowMs + control::kSensorFaultCountedMs;
                 Action fault = plain(ActionKind::SensorFault);
@@ -392,6 +416,10 @@ std::vector<Action> handle(Lifecycle& lc, const Config& cfg, const Event& ev) {
 
         case EventKind::LoadGone:
             lc.loadAlive = false;
+            break;
+
+        case EventKind::RogueGone:
+            lc.rogueAlive = false;
             break;
 
         case EventKind::StopRequest:

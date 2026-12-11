@@ -2,7 +2,7 @@
 //
 // The launcher attaches kLauncherName (name_attach) and takes at most one request per pass of
 // its loop. A request names an action, the run it is meant for and, for a classifier kill or
-// freeze, the classifier's number (a sensor fault and the CPU load name the run only). The launcher checks it against the supervisor's newest
+// freeze, the classifier's number (a sensor fault, the CPU load and the rogue name the run only). The launcher checks it against the supervisor's newest
 // status and its own record (launcher/lifecycle.cpp), replies, and only then acts. A caller
 // never names a program, a pid, a signal, a duration, a seed or an amplitude. faultctl (faultctl/main.cpp) is the
 // client.
@@ -48,6 +48,33 @@
 // most kLoadBoundMs from the load's start; then it ends by itself. A launcher started in that
 // time does not know of it and would accept another load.
 //
+// Rogue (`rogue`). The launcher starts the fixed program rogue (fixtures/rogue.cpp) as a process
+// of the classifier's kind: the classifier's type (sh_classifier_t), the classifier's user id
+// and group id, the classifier's row of common/sched.h. It is not authorized as a producer.
+// Its two arguments are the launcher's own: the pid of the hand-sim this launcher spawned and
+// the fixed name kRogueName. The program reads /dev/emg once (permitted) and then tries to
+// signal hand-sim, attach that name, open the launcher's name and rewind /dev/emg, prints one
+// line per attempt and exits 0. The launcher does not read or judge those lines: what refuses
+// the attempts is the kernel (policy, user id) and emg-resmgr, not the launcher; the scenario
+// (launch-all-faults) reads the lines. In an audit run they go to <prefix>.rogue.<n>, else to
+// the launcher's output. The rogue ends by itself; if the launcher has not collected it
+// kRogueBoundMs after the request, it sends SIGKILL, once, and collects it like any child. The
+// outcome is one line: `rogue ended: exit 0 after N ms`, or `rogue ended: signal 9 after N ms`
+// after the line that names the kill. One rogue at a time (`rogue active` until the launcher
+// has collected it). The run's state, a freeze, a pending respawn, a sensor fault and a load
+// are not rules. With no hand-sim running nothing is started (one line). A stop request or a
+// fatal end of the launcher's run ends a rogue that still runs with SIGKILL, with the other
+// children. KNOWN LIMIT: the rogue is not written to the record of started children (-k). A
+// launcher that is killed leaves its rogue to end by itself; one that hangs (its read of
+// /dev/emg waits for a hop that never comes) then stays until the guest is restarted, and a
+// launcher started later does not know of it. KNOWN LIMIT: the pid given to the rogue is read
+// when the request is accepted; nothing here guards against that pid being another process's
+// by the time the rogue signals it. KNOWN LIMIT, seen by hand (QEMU guest): a rogue that
+// waits for an emg-resmgr some other process has stopped is not ended by the bound's SIGKILL
+// (the line `kill rogue ...: SIGKILL sent` comes at the bound, the end does not) and stays
+// `rogue active`; it ended when emg-resmgr was ended, at the launcher's stop, which then took
+// two of its 1000 ms collection limits longer. Nothing in this pipeline stops emg-resmgr.
+//
 // Who can open this name. Under the security policy (qnx/image/secpol/steadyhand.secpol) no
 // pipeline type has a rule to connect to the launcher's channel: the kernel refuses the
 // connect to a process of the classifier's type (scenario policy-denied: name_open fails,
@@ -62,7 +89,9 @@
 // caller that asks again and again can keep the classifier stopped most of the time), and one
 // sensor fault at a time of the fixed length below (asked again and again: altered samples
 // for 2000 ms of every 2500 ms), and one CPU load at a time of the fixed length below (asked
-// again and again: the classifier gets its CPU only between two loads).
+// again and again: the classifier gets its CPU only between two loads), and one rogue at a
+// time (asked again and again: one more reader of /dev/emg at the classifier's priority on the
+// classifier's CPU, and one refused rewind in emg-resmgr's log, per request).
 //
 // A message of another size or type, or with an action not listed here, is rejected: one log
 // line, nothing done.
@@ -98,6 +127,11 @@ inline constexpr std::uint32_t kSensorModeFlatline = 2;  // emg::kFaultFlatline
 inline constexpr std::uint64_t kLoadMs = 2000;
 inline constexpr std::uint64_t kLoadBoundMs = 2500;
 
+// The rogue (fixtures/rogue.cpp): the name it tries to attach, and how long after the request
+// the launcher ends it if it has not collected it. Launcher-side, so not in common/params.toml.
+inline constexpr char kRogueName[] = "steadyhand/rogue-attempt";
+inline constexpr std::uint64_t kRogueBoundMs = 1000;
+
 enum class Action : std::uint16_t {
     Restart = 1,         // runId
     KillClassifier = 2,  // runId, classifier
@@ -105,9 +139,10 @@ enum class Action : std::uint16_t {
     SensorNoise = 4,     // runId
     SensorFlatline = 5,  // runId
     CpuLoad = 6,         // runId; faultctl's word for it is `flood`
+    Rogue = 7,           // runId
 };
 
-inline bool knownAction(std::uint16_t a) { return a >= 1 && a <= 6; }
+inline bool knownAction(std::uint16_t a) { return a >= 1 && a <= 7; }
 
 inline bool sensorAction(Action a) { return a == Action::SensorNoise || a == Action::SensorFlatline; }
 
@@ -124,6 +159,7 @@ inline const char* actionName(Action a) {
         case Action::SensorNoise: return "noise";
         case Action::SensorFlatline: return "flatline";
         case Action::CpuLoad: return "flood";
+        case Action::Rogue: return "rogue";
     }
     return "?";
 }
@@ -148,6 +184,7 @@ enum class Reason : std::uint16_t {
     AlreadyFrozen = 9,
     SensorFaultActive = 10,
     LoadActive = 11,
+    RogueActive = 12,
 };
 
 inline const char* reasonText(Reason r) {
@@ -164,6 +201,7 @@ inline const char* reasonText(Reason r) {
         case Reason::AlreadyFrozen: return "already frozen";
         case Reason::SensorFaultActive: return "sensor fault active";
         case Reason::LoadActive: return "load active";
+        case Reason::RogueActive: return "rogue active";
     }
     return "?";
 }

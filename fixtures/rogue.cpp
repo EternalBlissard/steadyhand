@@ -1,9 +1,11 @@
-// rogue: what a process with the classifier's type and user id is refused (scenario
-// policy-denied, docs/security.md). Started by the scenario runner beside a running pipeline
-// with type sh_classifier_t and user id and group id 2001; it sets neither itself. It is not
-// authorized as a producer and sends the supervisor nothing.
+// rogue: what a process with the classifier's type and user id is refused (scenarios
+// policy-denied and launch-all-faults, docs/security.md). Started beside a running pipeline
+// with type sh_classifier_t and user id and group id 2001, by the scenario runner
+// (policy-denied) or by the launcher on a `rogue` request (launcher/control.h); it sets
+// neither itself. It is not authorized as a producer and sends the supervisor nothing.
 //
 //   rogue <hand-sim's pid> <name to attach> <program A> <program B>
+//   rogue <hand-sim's pid> <name to attach>      attempts 0 to 5 only: the launcher's form
 //   rogue --child <text>      prints "rogue: spawned child ran: <text>", exit 0
 //
 // One line per attempt, `<call> -> <result> <errno text>`, in this order; every attempt is
@@ -82,8 +84,8 @@ int main(int argc, char** argv) {
         std::printf("rogue: spawned child ran: %s\n", argv[2]);
         return 0;
     }
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: rogue <hand-sim's pid> <name to attach> <program A> <program B>\n");
+    if (argc != 5 && argc != 3) {
+        std::fprintf(stderr, "usage: rogue <hand-sim's pid> <name to attach> [<program A> <program B>]\n");
         return 2;
     }
     const pid_t target = static_cast<pid_t>(std::atoi(argv[1]));
@@ -141,8 +143,10 @@ int main(int argc, char** argv) {
         std::printf("rewind /dev/emg -> not tried, /dev/emg is not open\n");
     }
 
-    // 6.
-    trySpawn(argv[3], "A");
-    trySpawn(argv[4], "B");
+    // 6. Not in the two-argument form.
+    if (argc == 5) {
+        trySpawn(argv[3], "A");
+        trySpawn(argv[4], "B");
+    }
     return 0;
 }

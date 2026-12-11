@@ -268,7 +268,7 @@ fi
 mkdir -p "$OUT"
 # Deleted: the previous run's outputs for this selection, so no stale file is checked.
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
-      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/*.watch "$OUT"/*.rogue "$OUT"/transcript.txt
+      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/*.watch "$OUT"/*.rogue "$OUT"/*.rogue.[0-9]* "$OUT"/transcript.txt
 
 # The logs and the fixtures' records go to the guest's memory file system: a fixture writes its
 # record before every send, and a write to the guest's emulated disk was measured to take
@@ -379,6 +379,12 @@ if compgen -G "$OUT/*.windows" >/dev/null; then
             launch-sensor-faults.*)
                 read -r fa fb <<<"$(sed -n 's/.*sensor fault flatline: hops \([0-9]*\) to \([0-9]*\)$/\1 \2/p' "$OUT/launch-sensor-faults.launcher" | head -1)"
                 [ -n "${fb:-}" ] && flags+=(--flat-range "$(( (fa - 1) * 2048 * 50 / 1000 )):$(( fb * 2048 * 50 / 1000 ))") ;;
+            # launch-all-faults: the flatline comes after the replay has wrapped, so a file
+            # position would also name the first pass; the flat windows are named by the hops
+            # the launcher logged. Classifier 1 is gone long before: no flat line in its record.
+            launch-all-faults.producer.2.*)
+                read -r fa fb <<<"$(sed -n 's/.*sensor fault flatline: hops \([0-9]*\) to \([0-9]*\)$/\1 \2/p' "$OUT/launch-all-faults.launcher" | head -1)"
+                [ -n "${fb:-}" ] && flags+=(--flat-hops "$fa:$fb") ;;
         esac
         result="$(python3 "$ROOT/tests/check_classifier.py" "${flags[@]}" "$f" 2>&1)" || rc=1
         printf '  %s\n' "$result" | tee -a "$OUT/transcript.txt"
@@ -389,6 +395,8 @@ if compgen -G "$OUT/*.windows" >/dev/null; then
         case "$(basename "$f")" in
             clf-flatline.*) continue ;;
             launch-sensor-faults.*) continue ;;
+            # The same for the classifier that lives through launch-all-faults' noise and flatline.
+            launch-all-faults.producer.2.*) continue ;;
             # The second replay file, with the wrist-extension trial; both classifiers.
             launch-wrist-respawn.*) flags=(--emg "$ROOT/data/sample/replay_p18_wrist.emg" --sidecar "$ROOT/data/sample/replay_p18_wrist.json") ;;
             clf-replay.*) flags+=(--require-wrap --require-rewind) ;;
