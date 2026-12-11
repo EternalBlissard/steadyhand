@@ -47,7 +47,15 @@
 // noisy or flat samples in place of the file's. The hop is altered when it is handed to a
 // reader, into one buffer made at the start; a hop without a fault still goes out straight
 // from the file. The fault ends by itself; one line on stderr when it is set, one when its
-// last hop is complete. Until T5h any process that can open /dev/emg can send the devctl.
+// last hop is complete.
+//
+// Who may send the two devctls that change what readers get (common/emg_stream.h; the lists
+// are in qnx/image/secpol/steadyhand.secpol): the rewind only a process of type `default`
+// (untyped), the fault a process of type `default` or the launcher's type. The sender's type
+// id is the one the kernel puts into each message (ctp->info.type_id), compared at each
+// devctl with ids found by name once at the start; another sender gets EPERM, nothing is
+// changed, one line on stderr. With no policy file every process has type id 0 and both are
+// served as before. Reads and DCMD_EMG_INFO are not checked.
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +66,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <secpol/secpol.h>
 #include <sys/dispatch.h>
 #include <sys/iofunc.h>
 #include <sys/neutrino.h>
@@ -386,12 +395,39 @@ int onRegistered(message_context_t*, int, unsigned, void*) {
     return 0;
 }
 
+// Type ids of the senders the two checked devctls are served to, found by name in the policy
+// file at the start (findSenderTypes). An id is not looked up again: a policy pushed while
+// this program runs that numbers its types differently is not noticed.
+std::uint32_t gDefaultType = 0;                     // untyped processes; 0 also when there is no policy file
+std::uint32_t gLauncherType = SECPOL_INVALID_TYPE;  // no such type: only `default` may send the fault
+
+void findSenderTypes() {
+    secpol_file_t* policy = secpol_open(nullptr, 0);  // the default file, /proc/boot/secpol.bin
+    if (policy == nullptr) return;
+    const std::uint32_t def = secpol_get_type_id(policy, emg::kTypeDefault);
+    if (def != SECPOL_INVALID_TYPE) gDefaultType = def;
+    gLauncherType = secpol_get_type_id(policy, emg::kTypeFaultSender);
+    secpol_close(policy);
+}
+
+bool mayRewind(std::uint32_t type) { return type == gDefaultType; }
+bool mayFault(std::uint32_t type) {
+    return type == gDefaultType || (gLauncherType != SECPOL_INVALID_TYPE && type == gLauncherType);
+}
+
+int refuse(resmgr_context_t* ctp, const char* what) {
+    fprintf(stderr, "emg-resmgr: %s refused: pid %d type %u\n", what, static_cast<int>(ctp->info.pid),
+            static_cast<unsigned>(ctp->info.type_id));
+    return EPERM;
+}
+
 int ioDevctl(resmgr_context_t* ctp, io_devctl_t* msg, void* vocb) {
     EmgOcb* ocb = static_cast<EmgOcb*>(vocb);
     const int status = iofunc_devctl_default(ctp, msg, &ocb->hdr);
     if (status != _RESMGR_DEFAULT) return status;
     switch (msg->i.dcmd) {
         case DCMD_EMG_REWIND:
+            if (!mayRewind(ctp->info.type_id)) return refuse(ctp, "rewind");
             produce();
             emg::rewind(gReplay);
             std::memset(&msg->o, 0, sizeof msg->o);
@@ -406,6 +442,7 @@ int ioDevctl(resmgr_context_t* ctp, io_devctl_t* msg, void* vocb) {
             return _RESMGR_PTR(ctp, &msg->o, sizeof msg->o + sizeof info);
         }
         case DCMD_EMG_FAULT: {
+            if (!mayFault(ctp->info.type_id)) return refuse(ctp, "sensor fault");
             if (static_cast<std::size_t>(msg->i.nbytes) < sizeof(emg::FaultIo)) return EINVAL;
             emg::FaultRequest want;
             std::memcpy(&want, _DEVCTL_DATA(msg->i), sizeof want);
@@ -496,6 +533,8 @@ int main(int argc, char** argv) {
     if (!(err = emg::init(gReplay, header, std::move(joins), ringHops)).empty()) die(file + ": " + err);
     gFaulted.assign(static_cast<std::size_t>(emg::maxHopSamples(header.rate)) * header.nChannels, 0);
     if (recordPath != nullptr && (gRecord = fopen(recordPath, "w")) == nullptr) die(std::string(recordPath) + ": " + strerror(errno));
+
+    findSenderTypes();
 
     dispatch_t* dpp = dispatch_create();
     if (dpp == nullptr) die(std::string("dispatch_create: ") + strerror(errno));

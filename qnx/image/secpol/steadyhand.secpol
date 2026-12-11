@@ -45,6 +45,24 @@
 # |                 |             | supervisor's                                      | nothing else                           |
 # | sh_load_t       | cpu-load    | nothing beyond running                            | it only uses its CPU                   |
 #
+# The devctls of /dev/emg that change what readers get. Not rules of this file's language:
+# the kernel has no rule per devctl code, and an ability named here would have to be created
+# by emg-resmgr, for which sh_resmgr_t would need able_create (no range: any ability). So
+# emg-resmgr compares the sender's type id, which the kernel puts into every message, with the
+# ids of the names below, found in this policy when it starts (emg-resmgr/main.cpp,
+# common/emg_stream.h). Any other type: EPERM, nothing changed. Reads and DCMD_EMG_INFO:
+# every opener.
+#
+# | devctl          | served to                | why                                             |
+# |-----------------|--------------------------|-------------------------------------------------|
+# | DCMD_EMG_REWIND | default                  | the scenario harness's reader (clf-replay); no  |
+# |                 |                          | pipeline process may rewind, the launcher       |
+# |                 |                          | included (owner, Dec 10)                        |
+# | DCMD_EMG_FAULT  | default, sh_launcher_t   | the harness's reader (emg-fault); the           |
+# |                 |                          | launcher's sensor fault request. `default`      |
+# |                 |                          | reaches every typed process without a rule      |
+# |                 |                          | anyway, so refusing it here would close nothing |
+#
 # No pipeline type has a rule to connect to the launcher's channel.
 # Files (the records under -o, the replay file) and stdout needed no rule: a typed root
 # process opens them as before. Every rule but network/jailroot was written from the probe's

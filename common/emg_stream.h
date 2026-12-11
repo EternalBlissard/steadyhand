@@ -106,8 +106,16 @@ static_assert(sizeof(Info) == 48, "Info layout");
 // fault's last hop has left the ring (so a reader that lags inside the ring never sees a hop
 // change between two faults).
 //
-// KNOWN LIMIT until the security policy exists (task T5h): any process that can open /dev/emg
-// can send this devctl, and so alter what every reader gets, one bounded fault after another.
+// Who may send it, and the rewind: emg-resmgr compares the type id the kernel gives for the
+// sender of each devctl (security policy, qnx/image/secpol/steadyhand.secpol) and answers
+// EPERM, changing nothing, to any other. The fault: type `default` (an untyped process) and
+// kTypeFaultSender, the launcher's. The rewind: type `default` only; no pipeline process.
+// With no policy every process has type `default`. Reads and DCMD_EMG_INFO are not checked.
+// KNOWN LIMIT: an untyped root process (the scenario harness, its fixtures, faultctl, an ssh
+// login) can still send both, and so alter what every reader gets, one bounded fault after
+// another.
+inline constexpr char kTypeDefault[] = "default";
+inline constexpr char kTypeFaultSender[] = "sh_launcher_t";  // launch::kLauncherType
 inline constexpr std::uint32_t kFaultNoise = 1;
 inline constexpr std::uint32_t kFaultFlatline = 2;
 inline constexpr std::uint32_t kFaultMaxHops = 200;

@@ -176,7 +176,7 @@ build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h hand-s
 
 build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h common/messages.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp -lsecpol
 
 build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/window.h classifier/features.h \
                       classifier/model_eval.h classifier/hold.h common/model.h common/emg_stream.h common/messages.h

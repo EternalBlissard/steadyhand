@@ -21,6 +21,27 @@ type, what the type may do and why. In short:
 The type names are also in `launcher/lifecycle.cpp` (`typeFor`, `kLauncherType`, `kLoadType`),
 with a host test per name.
 
+## Who may send the devctls of `/dev/emg`
+
+The kernel's policy has no rule per devctl code: a type that may connect to emg-resmgr's
+channel may send any devctl. So emg-resmgr decides, at each devctl, from the type id the
+kernel puts into the message (`ctp->info.type_id`), compared with ids it found by name in the
+policy file when it started. The two lists are a table in `steadyhand.secpol`, not rules the
+kernel enforces:
+
+| devctl | served to | refused (`EPERM`, nothing changed, one line `emg-resmgr: <what> refused: pid <n> type <id>`) |
+|---|---|---|
+| `DCMD_EMG_REWIND` | `default` | every pipeline type, the launcher's included |
+| `DCMD_EMG_FAULT` | `default`, `sh_launcher_t` | `sh_supervisor_t`, `sh_handsim_t`, `sh_resmgr_t`, `sh_classifier_t`, `sh_load_t` |
+| `DCMD_EMG_INFO`, `read` | every opener | — |
+
+With no policy file every process has type id 0 and both devctls are served as before.
+Shown by hand on Dec 11 (`docs/qnx-feature-check.md`), not by a scenario; the scenario is
+T5hd. Named abilities (`steadyhand/emg_rewind`, `steadyhand/emg_fault`, checked with
+`ConnectClientInfoAble`) were tried first and not built: an ability a policy names must
+still be created by a process, and for that `sh_resmgr_t` would need `able_create`, which has
+no range and lets it create any ability.
+
 ## User ids
 
 Every process is root except the classifier. The launcher starts it under user id 2001 and
@@ -104,7 +125,11 @@ pipeline; the other scenarios start their fixtures untyped, as before.
   user id is the later task T5hd.
 - An untyped root process reaches every typed one (signal, connect) without a rule. `kill`
   between two root processes is not denied by types. `posix_spawn` cannot be taken from a type.
-- Who may send the devctls of `/dev/emg` (rewind, fault) is not decided by this policy (T5hc).
+- The rewind and the fault devctl of `/dev/emg` are refused by emg-resmgr's own comparison of
+  type ids, not by the kernel. An untyped root process (the scenario runner, its fixtures,
+  `faultctl`, an ssh login) sends both. emg-resmgr looks the two type ids up once, at its
+  start: a policy pushed while it runs that numbers the types differently is not noticed.
+  The refusals are not yet a check in `make check` (T5hd).
 - The policy is pushed at run time, so a process started between boot and the push is untyped,
   and a guest that was restarted by hand has no policy until `make guest-up`.
 - The classifier's user id is shown to be set and to leave the pipeline working. Nothing
