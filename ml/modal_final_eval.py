@@ -1,7 +1,9 @@
 """The final evaluation on session 3, and its dry run on session 2 (Modal, CPU only).
 
 Protocol and results: docs/ml-final-evaluation.md. This is the only file that may read
-session 3, and only through `final`. It is run once; `final` refuses when its report exists.
+session 3, and only through `final` and, for the addition (the exported weights of
+common/model.h, no training), `exported_final`. Each is run once and refuses when its report
+exists.
 
 Reads `emg/s<session>_p<n>.emg` of the evaluation session and the stored training features
 (`features/`, sessions 1 and 2) from the Volume `steadyhand`. Writes the evaluation session's
@@ -11,6 +13,11 @@ Run from the repository root:
     modal run ml/modal_final_eval.py::dry_run --save build/ml/final_eval_dry_run.json
     modal run ml/modal_final_eval.py::final --confirm session-3-once \
         --save build/ml/final_evaluation.json
+The addition:
+    modal run ml/modal_final_eval.py::exported_dry_run \
+        --save build/ml/final_eval_exported_dry_run.json
+    modal run ml/modal_final_eval.py::exported_final --confirm session-3-once \
+        --save build/ml/final_evaluation_exported.json
 """
 
 import json
@@ -36,6 +43,14 @@ DRY_RUN_WINDOWS = 175182
 DRY_RUN_ACCURACY = "0.828"
 EXTRACT_CPU, EXTRACT_MB = 1.0, 2048
 EVAL_CPU, EVAL_MB = 8.0, 8192
+# The addition: common/model.h on the named participant. Its dry run must give the figure in
+# the header's comment.
+EXPORTED_TRAIN_SESSION = dataset.SESSIONS[0]
+EXPORTED_DRY_RUN_WINDOWS = 4074
+EXPORTED_DRY_RUN_CORRECT = 4042
+EXPORTED_DRY_RUN_ACCURACY = "0.9921"
+EXPORTED_CPU, EXPORTED_MB = 1.0, 2048
+EXPORTED_ARRAYS = ("kMean", "kStd", "kW1", "kB1", "kW2", "kB2", "kW3", "kB3")
 
 app = modal.App("steadyhand-final-eval")
 volume = modal.Volume.from_name("steadyhand")
@@ -229,3 +244,171 @@ def final(confirm: str = "", save: str = ""):
         raise SystemExit(f"refused: this reads session 3, once. Pass --confirm "
                          f"{dataset.FINAL_CONFIRM} after the dry run has passed.")
     _run(dataset.FINAL_SESSION, confirm, save)
+
+
+# --- the addition: the exported weights, no training ------------------------------------------
+
+def _exported_features_path(session) -> str:
+    """The one evaluation file of the addition: what T3e's `extract_eval` wrote for the final
+    session, the stored training-job features for the dry run."""
+    name = f"s{session}_p{NAMED_PARTICIPANT}.npz"
+    return f"{_folder(session)}/{name}" if _is_final(session) else f"{VOL}/features/{name}"
+
+
+def _exported_report_path(session) -> str:
+    return f"{VOL}/reports/" + ("final_evaluation_exported.json" if _is_final(session)
+                                else "final_eval_exported_dry_run.json")
+
+
+def _refuse_second_exported_run(session) -> None:
+    if _is_final(session) and os.path.exists(_exported_report_path(session)):
+        raise RuntimeError("the exported weights have been evaluated on the final session: the "
+                           "report exists; it is run once")
+
+
+def _pack_header(header: dict) -> dict:
+    """A header as `export_model.read_header()` gives it, in a form that does not depend on the
+    numpy version at either end: arrays as little-endian bytes with type and shape."""
+    out = {k: header[k] for k in ("kParticipant", "kTrainSession", "kClassNames",
+                                  "kClassGrabmyo", "kWeightsSha256")}
+    for k in EXPORTED_ARRAYS:
+        a = header[k]
+        dtype = {"float32": "<f4", "float64": "<f8"}[str(a.dtype)]
+        out[k] = {"dtype": dtype, "shape": list(a.shape), "data": a.astype(dtype).tobytes()}
+    return out
+
+
+def _unpack_header(packed: dict) -> dict:
+    import numpy as np
+
+    out = dict(packed)
+    for k in EXPORTED_ARRAYS:
+        a = packed[k]
+        out[k] = np.frombuffer(a["data"], dtype=a["dtype"]).reshape(a["shape"]).copy()
+    return out
+
+
+@app.function(image=image, volumes={VOL: volume}, cpu=EXPORTED_CPU, memory=EXPORTED_MB,
+              timeout=900)
+def exported_job(session: int, packed: dict, confirm: str = "") -> dict:
+    """The header's model on the named participant's windows of `session`. No training. Opens
+    one evaluation file."""
+    import numpy as np
+
+    import export_model
+    import final_eval
+    import train
+
+    dataset.require_evaluation_session(session, confirm)
+    start = _now()
+    volume.reload()
+    _refuse_second_exported_run(session)
+    model = _unpack_header(packed)
+    if model["kParticipant"] != NAMED_PARTICIPANT or \
+            model["kTrainSession"] != EXPORTED_TRAIN_SESSION:
+        raise RuntimeError(f"the header is for participant {model['kParticipant']}, training "
+                           f"session {model['kTrainSession']}; expected {NAMED_PARTICIPANT} "
+                           f"and {EXPORTED_TRAIN_SESSION}")
+    sha = export_model.weights_sha256(model)
+    if sha != model["kWeightsSha256"]:
+        raise RuntimeError(f"the weights received hash to {sha}, the header says "
+                           f"{model['kWeightsSha256']}")
+    names = list(train.GESTURES)
+    gestures = list(train.GESTURES.values())
+    d = np.load(_exported_features_path(session))
+    data = {(session, NAMED_PARTICIPANT): (d["x"], d["gesture"], d["trial"])}
+    row = final_eval.exported_row(model, data, gestures, session, NAMED_PARTICIPANT, confirm)
+    report = {
+        "note": ("Addition: the exported weights on session 3, the evaluation session; one "
+                 "stored feature file read; nothing trained."
+                 if _is_final(session) else
+                 "Addition, dry run: the exported weights on session 2 in place of session 3. "
+                 "Session 3 was not read."),
+        "eval_session": session,
+        "dry_run": not _is_final(session),
+        "participant": NAMED_PARTICIPANT,
+        "features_file": _exported_features_path(session)[len(VOL) + 1:],
+        "features_dtype": str(d["x"].dtype),
+        "gesture_names": names,
+        "gesture_numbers": gestures,
+        "header": {"kParticipant": model["kParticipant"],
+                   "kTrainSession": model["kTrainSession"],
+                   "kWeightsSha256": model["kWeightsSha256"],
+                   "weights_sha256_of_received_arrays": sha},
+        "forward_pass": "numpy float32, row by row (final_eval.exported_scores); no torch",
+        "versions": {"numpy": np.__version__, "python": sys.version.split()[0]},
+        "row": row,
+        "evaluation": {"cpu": EXPORTED_CPU, "memory_mb": EXPORTED_MB, "start": start,
+                       "end": _now(), "task": os.environ.get("MODAL_TASK_ID", "")},
+    }
+    os.makedirs(f"{VOL}/reports", exist_ok=True)
+    with open(_exported_report_path(session), "w") as f:
+        json.dump(report, f, indent=1)
+    volume.commit()
+    return report
+
+
+def _run_exported(session: int, confirm: str, save: str) -> dict:
+    import export_model
+
+    dataset.require_evaluation_session(session, confirm)
+    started = _now()
+    # The header is read here, on the host: the image carries ml/ only.
+    r = exported_job.remote(session, _pack_header(export_model.read_header()), confirm)
+    r["local"] = {"start": started, "end": _now(), "app_id": app.app_id or ""}
+    # Saved before anything is printed: the figures exist once, whatever the printing does.
+    if save:
+        os.makedirs(os.path.dirname(save) or ".", exist_ok=True)
+        with open(save, "w") as f:
+            json.dump(r, f, indent=1)
+    v, e = r["row"], r["evaluation"]
+    above = "none" if v["accuracy_above_floor"] is None else f"{v['accuracy_above_floor']:.3f}"
+    print(r["note"])
+    print(f"app {r['local']['app_id']}  started {started}  ended {r['local']['end']} (UTC)")
+    print(f"evaluation: {e['start']} to {e['end']}, {_seconds(e['start'], e['end']):.0f} s at "
+          f"{EXPORTED_CPU:g} CPU / {EXPORTED_MB} MB, task {e['task']}")
+    print(f"numpy {r['versions']['numpy']}, python {r['versions']['python']}; "
+          f"{r['forward_pass']}")
+    print(f"header: participant {r['header']['kParticipant']}, training session "
+          f"{r['header']['kTrainSession']}, kWeightsSha256 {r['header']['kWeightsSha256']}")
+    print(f"file {r['features_file']} ({r['features_dtype']}): participant {r['participant']}, "
+          f"session {r['eval_session']}, windows {v['n_windows']}")
+    print(f"  accuracy {v['accuracy']:.4f} ({sum(c[i] for i, c in enumerate(v['confusion']))} "
+          f"correct)  balanced accuracy {v['balanced_accuracy']:.4f}")
+    print(f"  confidence >= {v['confidence_floor']}: {v['share_above_floor']:.3f} of windows, "
+          f"accuracy there {above}, wrong and confident {v['wrong_and_above_floor']:.3f} of "
+          "all windows")
+    print("  recall: " + ", ".join(f"{n} {x:.3f}"
+                                   for n, x in zip(r["gesture_names"], v["recall_per_class"])))
+    print("  confusion (rows true, columns predicted):")
+    for n, row in zip(r["gesture_names"], v["confusion"]):
+        print(f"    {n:16s} {row}")
+    if save:
+        print("saved", save)
+    return r
+
+
+@app.local_entrypoint()
+def exported_dry_run(save: str = ""):
+    """modal run ml/modal_final_eval.py::exported_dry_run [--save ...]
+    Session 2 in place of session 3. Must give the figure in the comment of common/model.h."""
+    v = _run_exported(DRY_RUN_SESSION, "", save)["row"]
+    correct = sum(c[i] for i, c in enumerate(v["confusion"]))
+    ok = (v["n_windows"] == EXPORTED_DRY_RUN_WINDOWS and correct == EXPORTED_DRY_RUN_CORRECT
+          and f"{v['accuracy']:.4f}" == EXPORTED_DRY_RUN_ACCURACY)
+    print(f"\nEXPORTED DRY RUN {'PASS' if ok else 'FAIL'}: windows {v['n_windows']} (expected "
+          f"{EXPORTED_DRY_RUN_WINDOWS}), correct {correct} (expected "
+          f"{EXPORTED_DRY_RUN_CORRECT}), accuracy {v['accuracy']:.4f} (expected "
+          f"{EXPORTED_DRY_RUN_ACCURACY})")
+    if not ok:
+        raise SystemExit(1)
+
+
+@app.local_entrypoint()
+def exported_final(confirm: str = "", save: str = ""):
+    """modal run ml/modal_final_eval.py::exported_final --confirm session-3-once [--save ...]
+    The addition's one read of session 3: one stored feature file. Run once."""
+    if confirm != dataset.FINAL_CONFIRM:
+        raise SystemExit(f"refused: this reads session 3 a second and last time. Pass --confirm "
+                         f"{dataset.FINAL_CONFIRM} after the exported dry run has passed.")
+    _run_exported(dataset.FINAL_SESSION, confirm, save)

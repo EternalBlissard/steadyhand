@@ -103,3 +103,45 @@ def format_rows(rows: dict, names, named_participant: int) -> list:
         out.append(f"  below 0.8: {len(low)} of {len(each)}: "
                    + ", ".join(f"{p}: {each[p]['accuracy']:.3f}" for p in low))
     return out
+
+
+# --- the addition of docs/ml-final-evaluation.md: the exported weights, no training -----------
+
+def exported_scores(model, x):
+    """Class and confidence per row of `x` (features, shape (n, 40)) from the arrays of a model
+    header as `export_model.read_header()` returns them. Row by row the forward pass of
+    `reference_scores` in tests/check_model_parity.py, which the C++ classifier is checked
+    against: `train.preprocess` with kMean and kStd, two ReLU layers and softmax in float32.
+    numpy only, no torch."""
+    pred = np.empty(len(x), dtype=np.int64)
+    conf = np.empty(len(x), dtype=np.float32)
+    for i in range(len(x)):
+        v = train.preprocess(x[i][None, :], model["kMean"], model["kStd"])[0]
+        h = np.maximum(model["kW1"] @ v + model["kB1"], np.float32(0))
+        h = np.maximum(model["kW2"] @ h + model["kB2"], np.float32(0))
+        z = model["kW3"] @ h + model["kB3"]
+        e = np.exp(z - z.max())
+        p = e / e.sum()
+        if p.dtype != np.float32:
+            raise ValueError(f"scores are {p.dtype}, not float32: the header's arrays are not "
+                             "the types read_header() gives")
+        pred[i] = int(np.argmax(p))
+        conf[i] = p[pred[i]]
+    return pred, conf
+
+
+def exported_row(model, data, gestures, eval_session, participant, confirm=None) -> dict:
+    """The one row of the addition: the header's model on one person's windows of
+    `eval_session`. Nothing is trained. `data` and `gestures` as in `per_person_row`; the
+    gestures must be the header's classes in the header's order."""
+    dataset.require_evaluation_session(eval_session, confirm)
+    if [int(g) for g in gestures] != [int(g) for g in model["kClassGrabmyo"]]:
+        raise ValueError(f"gestures {list(gestures)} are not the header's classes "
+                         f"{list(model['kClassGrabmyo'])}")
+    x, y = dataset.subset(data, (eval_session, participant), gestures)
+    pred, conf = exported_scores(model, x)
+    out = train.summarise(y, pred, conf, np.full(len(y), participant), len(gestures))
+    out["eval_session"] = eval_session
+    out["participant"] = int(participant)
+    out["trained"] = False
+    return out

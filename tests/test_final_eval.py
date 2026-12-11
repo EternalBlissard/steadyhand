@@ -230,3 +230,193 @@ def test_printed_form_survives_json():
     # A missing named participant is an error, not an empty line.
     with pytest.raises(KeyError):
         final_eval.format_rows(rows, names, 7)
+
+
+# --- the addition: the exported weights, no training ------------------------------------------
+
+def header():
+    import export_model
+    return export_model.read_header()
+
+
+def reference_scores():
+    sys.path.insert(0, os.path.dirname(__file__))
+    import check_model_parity
+    return check_model_parity.reference_scores
+
+
+def feature_rows(seed=7, n=300):
+    """Rows in the range of real features: amplitudes up to some thousands of counts, rates of
+    zero crossings below 1; plus an all-zero row and a very large one."""
+    rng = np.random.default_rng(seed)
+    x = rng.uniform(0.0, 1.0, size=(n, 40)) * rng.choice([1.0, 50.0, 4000.0], size=(n, 1))
+    x[0] = 0.0
+    x[1] = 3.0e6
+    return x
+
+
+def test_exported_scores_are_the_parity_reference_bit_for_bit():
+    model, ref = header(), reference_scores()
+    for x in (feature_rows(), feature_rows(8).astype(np.float32)):
+        pred, conf = final_eval.exported_scores(model, x)
+        assert pred.shape == conf.shape == (len(x),) and conf.dtype == np.float32
+        for i in range(len(x)):
+            p = ref(model, x[i].astype(np.float64))
+            assert pred[i] == int(np.argmax(p))
+            assert conf[i].tobytes() == p.max().tobytes(), i
+        assert len(set(pred.tolist())) > 1        # not one class for everything
+    # The order of the rows does not matter to a row.
+    x = feature_rows()
+    back = final_eval.exported_scores(model, x[::-1])
+    fwd = final_eval.exported_scores(model, x)
+    assert np.array_equal(back[0][::-1], fwd[0]) and back[1][::-1].tobytes() == fwd[1].tobytes()
+    # float64 weights would give float64 scores: refused, not passed on.
+    wide = dict(model, kW3=model["kW3"].astype(np.float64))
+    with pytest.raises(ValueError, match="float32"):
+        final_eval.exported_scores(wide, x[:2])
+
+
+def exported_data(sessions=(2, 3), participant=18):
+    """Recordings whose gestures are the header's six classes plus one more (ignored)."""
+    out = {}
+    for s in sessions:
+        rng = np.random.default_rng(50 + s)
+        g = np.repeat(np.array([17, 15, 16, 4, 9, 11, 1], dtype=np.int16), 30)
+        x = rng.uniform(0.0, 1.0, size=(len(g), 40)) * (40.0 * (1 + g[:, None] % 5))
+        out[(s, participant)] = (x.astype(np.float32), g,
+                                 np.arange(len(g), dtype=np.int16) % 7 + 1)
+    return out
+
+
+def test_exported_row_guards_first_and_never_trains(monkeypatch):
+    def no_training(*a, **k):
+        raise AssertionError("train_mlp called")
+    monkeypatch.setattr(train, "train_mlp", no_training)
+    monkeypatch.setattr(train, "predict", no_training)      # torch path
+    model = header()
+    gestures = list(train.GESTURES.values())
+    data = exported_data()
+
+    # Session 3 only with the word; the guard comes before the data is touched.
+    for confirm in (None, "", "yes"):
+        with pytest.raises(ValueError, match="refused"):
+            final_eval.exported_row(model, data, gestures, 3, 18, confirm)
+    with pytest.raises(ValueError, match="refused"):
+        final_eval.exported_row(model, None, gestures, 3, 18, None)
+    with pytest.raises(ValueError, match="refused"):
+        final_eval.exported_row(model, None, gestures, 4, 18, CONFIRM)
+
+    for session, confirm in ((2, None), (3, CONFIRM)):
+        row = final_eval.exported_row(model, data, gestures, session, 18, confirm)
+        x, y = dataset.subset(data, (session, 18), gestures)
+        pred, conf = final_eval.exported_scores(model, x)
+        want = train.summarise(y, pred, conf, np.full(len(y), 18), 6)
+        for k, v in want.items():
+            assert row[k] == v, k
+        assert row["n_windows"] == 180 and list(row["participant_accuracy_each"]) == [18]
+        assert row["eval_session"] == session and row["participant"] == 18
+        assert row["trained"] is False
+        assert np.sum(row["confusion"]) == 180
+        json.dumps(row)
+
+    # Other classes or another class order than the header's: refused.
+    for bad in (gestures[:5], gestures[::-1], GESTURES):
+        with pytest.raises(ValueError, match="header's classes"):
+            final_eval.exported_row(model, data, bad, 2, 18)
+    # A missing recording is an error.
+    with pytest.raises(KeyError):
+        final_eval.exported_row(model, data, gestures, 2, 5)
+
+
+def test_exported_row_uses_the_committed_header_classes():
+    model = header()
+    assert model["kParticipant"] == 18 and model["kTrainSession"] == 1
+    assert model["kClassGrabmyo"] == list(train.GESTURES.values())
+    assert model["kClassNames"] == list(train.GESTURES)
+
+
+def linenos(node, names):
+    return sorted(n.lineno for n in ast.walk(node) if isinstance(n, ast.Call)
+                  and ast.unparse(n.func) in names)
+
+
+def test_modal_file_guards_the_exported_reader():
+    tree = modal_tree()
+    fn = functions(tree)
+    job = fn["exported_job"]
+    guard = linenos(job, {"dataset.require_evaluation_session"})
+    refusal = linenos(job, {"_refuse_second_exported_run"})
+    loads = linenos(job, {"np.load"})
+    opens = linenos(job, {"open"})
+    assert len(guard) == 1 and len(refusal) == 1
+    # One evaluation file, opened after the guard and after the refusal of a second run; the
+    # only other file is the report, written after it.
+    assert len(loads) == 1 and len(opens) == 1
+    assert guard[0] < refusal[0] < loads[0] < opens[0]
+    load = next(n for n in ast.walk(job) if isinstance(n, ast.Call)
+                and ast.unparse(n.func) == "np.load")
+    assert ast.unparse(load.args[0]) == "_exported_features_path(session)"
+    assert "read_emg" not in calls(job) and "open" in calls(job)
+    # The header's person, training session and weight hash are checked before the file is read.
+    checks = [n.lineno for n in ast.walk(job) if isinstance(n, ast.If)
+              and ("NAMED_PARTICIPANT" in ast.unparse(n.test)
+                   or "kWeightsSha256" in ast.unparse(n.test))]
+    assert len(checks) == 2 and max(checks) < loads[0]
+    assert "EXPORTED_TRAIN_SESSION" in ast.unparse(job)
+    # It scores through final_eval and trains nothing; torch is not imported.
+    assert "final_eval.exported_row" in calls(job)
+    text = ast.unparse(job)
+    imported = {a.name for n in ast.walk(job) if isinstance(n, ast.Import) for a in n.names}
+    assert imported == {"numpy", "export_model", "final_eval", "train"}
+    assert "train_mlp" not in text and "train.predict" not in text and "evaluate(" not in text
+    # Its own report and refusal, not those of the first evaluation.
+    assert "_report_path" not in calls(job) and "_refuse_second_run" not in calls(job)
+    assert "_exported_report_path" in calls(job)
+    refuse = ast.unparse(fn["_refuse_second_exported_run"])
+    assert "_is_final(session)" in refuse and "_exported_report_path(session)" in refuse
+    paths = ast.unparse(fn["_exported_report_path"])
+    assert "final_evaluation_exported.json" in paths and "final_eval_exported_dry_run.json" in paths
+    assert "'final_evaluation.json'" not in paths
+    # One participant's file, by name; the final session's from the folder extract_eval wrote.
+    feats = ast.unparse(fn["_exported_features_path"])
+    assert "NAMED_PARTICIPANT" in feats and "_folder(session)" in feats
+
+    # The local side: guard before the remote call, the word demanded, no session 3 in the
+    # dry run.
+    run = fn["_run_exported"]
+    assert linenos(run, {"dataset.require_evaluation_session"})[0] < \
+        linenos(run, {"exported_job.remote"})[0]
+    assert "dataset.FINAL_CONFIRM" in ast.unparse(fn["exported_final"].body[1].test)
+    assert "FINAL" not in ast.unparse(fn["exported_dry_run"])
+    assert "_run_exported(DRY_RUN_SESSION, ''" in ast.unparse(fn["exported_dry_run"])
+    # Nothing else calls the exported job or names its report.
+    for name, node in fn.items():
+        if name not in ("_run_exported",):
+            assert "exported_job.remote" not in calls(node), name
+    # The first evaluation's functions are as they were: their own refusal, their own report.
+    assert "_exported" not in ast.unparse(fn["_refuse_second_run"])
+    assert "_exported" not in ast.unparse(fn["_report_path"])
+    assert "exported" not in ast.unparse(fn["final"]) and "exported" not in ast.unparse(fn["_run"])
+
+
+def test_header_survives_the_trip_to_the_container():
+    """_pack_header and _unpack_header, taken out of the Modal file (Modal is not imported)."""
+    tree = modal_tree()
+    keep = [n for n in tree.body
+            if (isinstance(n, ast.FunctionDef) and n.name in ("_pack_header", "_unpack_header"))
+            or (isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "EXPORTED_ARRAYS")]
+    assert len(keep) == 3
+    space = {}
+    exec(compile(ast.Module(body=keep, type_ignores=[]), "modal_final_eval.py", "exec"), space)
+    import export_model
+    model = header()
+    packed = space["_pack_header"](model)
+    assert all(type(packed[k]["data"]) is bytes for k in space["EXPORTED_ARRAYS"])
+    got = space["_unpack_header"](packed)
+    for k in space["EXPORTED_ARRAYS"]:
+        assert got[k].dtype == model[k].dtype and got[k].shape == model[k].shape
+        assert got[k].tobytes() == model[k].tobytes(), k
+    assert export_model.weights_sha256(got) == model["kWeightsSha256"] == got["kWeightsSha256"]
+    x = feature_rows()[:20]
+    a, b = final_eval.exported_scores(model, x), final_eval.exported_scores(got, x)
+    assert np.array_equal(a[0], b[0]) and a[1].tobytes() == b[1].tobytes()
