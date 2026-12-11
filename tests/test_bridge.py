@@ -1437,17 +1437,20 @@ def test_feed_fault_runs_the_command_inside_the_call_and_gives_the_launchers_ans
     assert feed.fault("freeze-classifier", 7, 1, run, clock) == (202, "accepted", "")
     assert feed.fault("noise", 7, None, run, clock) == (202, "accepted", "")
     assert feed.fault("flatline", 7, None, run, clock) == (202, "accepted", "")
+    assert feed.fault("flood", 7, None, run, clock) == (202, "accepted", "")
     assert ran == [["cmd", "fault", "kill-classifier", "7", "1"], ["cmd", "fault", "freeze-classifier", "7", "1"],
-                   ["cmd", "fault", "noise", "7"], ["cmd", "fault", "flatline", "7"]]
+                   ["cmd", "fault", "noise", "7"], ["cmd", "fault", "flatline", "7"], ["cmd", "fault", "flood", "7"]]
     ends[0] = (1, "rejected: sensor fault active")
     assert feed.fault("noise", 7, None, run, clock) == (200, "rejected", "sensor fault active")
+    ends[0] = (1, "rejected: load active")
+    assert feed.fault("flood", 7, None, run, clock) == (200, "rejected", "load active")
     ends[0] = (3, "no launcher: No such file or directory")
     assert feed.fault("noise", 7, None, run, clock) == (504, "no answer", "no launcher: No such file or directory")
     ends[0] = (None, "time limit")
     assert feed.fault("noise", 7, None, run, clock) == (504, "no answer", "time limit")
     ends[0] = (0, "something else")
     assert feed.fault("noise", 7, None, run, clock) == (504, "no answer", "something else")
-    assert len(ran) == 8 and feed.fault_open is False               # no retry; released each way
+    assert len(ran) == 10 and feed.fault_open is False              # no retry; released each way
 
     def broken(words):
         raise RuntimeError("runner broke")
@@ -1464,7 +1467,8 @@ def test_feed_fault_runs_the_command_inside_the_call_and_gives_the_launchers_ans
     assert feed.fault("freeze-classifier", 7, 1, run, clock) == (409, "refused", "classifier 1 is not the current classifier")
     assert feed.take_launcher(status(**FAILED), clock)
     assert feed.fault("flatline", 7, None, run, clock) == (409, "refused", "run 7 is not running")
-    assert len(ran) == 9
+    assert feed.fault("flood", 7, None, run, clock) == (409, "refused", "run 7 is not running")
+    assert len(ran) == 11
 
 
 def test_one_open_fault_request_blocks_every_other_and_not_a_restart():
@@ -1488,6 +1492,7 @@ def test_one_open_fault_request_blocks_every_other_and_not_a_restart():
     waiting = (409, "refused", "another request is waiting for its answer")
     assert feed.fault("noise", 7, None, slow) == waiting                           # while the command runs
     assert feed.fault("flatline", 7, None, slow) == waiting
+    assert feed.fault("flood", 7, None, slow) == waiting
     assert feed.fault("kill-classifier", 7, 1, slow) == waiting
     assert feed.fault("kill-classifier", 7, 2, slow)[2] == "classifier 2 is not the current classifier"
     assert feed.take_launcher(status(**FAILED))                                    # the run fails meanwhile
@@ -1498,18 +1503,32 @@ def test_one_open_fault_request_blocks_every_other_and_not_a_restart():
     first.join()
     assert answers == [(202, "accepted", "")] and len(ran) == 1 and feed.fault_open is False
 
+    assert feed.take_launcher(status())                                            # an open flood blocks noise
+    inside.clear()
+    go.clear()
+    answers.clear()
+    first = threading.Thread(target=lambda: answers.append(feed.fault("flood", 7, None, slow)))
+    first.start()
+    assert inside.wait(5)
+    assert feed.fault("noise", 7, None, slow) == waiting
+    go.set()
+    first.join()
+    assert answers == [(202, "accepted", "")] and ran[1:] == [["cmd", "flood", "7"]] and feed.fault_open is False
+
 
 def test_replay_accepts_no_fault_and_never_calls_the_command_runner():
     feed = bridge.Feed("RecordedEmg", fault_command=["never"], replay=True)
     feed.launcher_open = True
     feed.status, feed.status_at = json.loads(status()[8:]), time.monotonic()
     ran = []
-    for action, classifier in (("kill-classifier", 1), ("freeze-classifier", 1), ("noise", None), ("flatline", None)):
+    for action, classifier in (("kill-classifier", 1), ("freeze-classifier", 1), ("noise", None), ("flatline", None),
+                               ("flood", None)):
         assert feed.fault(action, 7, classifier, run=ran.append) == (409, "refused", "telemetry replay")
     assert ran == [] and feed.fault_open is False
 
 
 KILL, FREEZE, NOISE, FLAT = "/fault/kill-classifier", "/fault/freeze-classifier", "/fault/noise", "/fault/flatline"
+FLOOD = "/fault/flood"
 BOTH = b'{"runId":7,"classifier":1}'
 ACCEPTED = (202, {"sent": True, "result": "accepted", "reason": ""})
 
@@ -1531,22 +1550,26 @@ def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_an
     assert post(restarting, b'{"classifier":1,"runId":7}', FREEZE) == ACCEPTED
     assert post(restarting, b'{"runId":7}', NOISE) == ACCEPTED
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED
+    assert post(restarting, b'{"runId":7}', FLOOD) == ACCEPTED
     assert words(restarting) == ["fault kill-classifier 7 1", "fault freeze-classifier 7 1", "fault noise 7",
-                                 "fault flatline 7"]
+                                 "fault flatline 7", "fault flood 7"]
 
     restarting.reject.write_text("sensor fault active")
     assert post(restarting, b'{"runId":7}', NOISE) == (200, {"sent": True, "result": "rejected",
                                                              "reason": "sensor fault active"})
     restarting.reject.write_text("words this bridge has never seen")
     assert post(restarting, BOTH, KILL)[1]["reason"] == "words this bridge has never seen"
+    restarting.reject.write_text("load active")
+    assert post(restarting, b'{"runId":7}', FLOOD) == (200, {"sent": True, "result": "rejected",
+                                                             "reason": "load active"})
     restarting.reject.unlink()
-    assert len(words(restarting)) == 6
+    assert len(words(restarting)) == 8
     restarting.fail.write_text("")
     assert post(restarting, b'{"runId":7}', FLAT) == (504, {"sent": True, "result": "no answer",
                                                             "reason": "exit status 3, no output"})
     restarting.fail.unlink()
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED                      # may be asked for again
-    assert len(words(restarting)) == 7
+    assert len(words(restarting)) == 9
 
     assert post(restarting, b'{"runId":6}', NOISE) == refused(409, "run 6 is not the current run")
     assert post(restarting, b'{"runId":7,"classifier":2}', KILL) == refused(409, "classifier 2 is not the current classifier")
@@ -1556,11 +1579,12 @@ def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_an
     say(restarting, status(**FAILED))
     time.sleep(0.2)
     assert post(restarting, b'{"runId":7}', NOISE) == refused(409, "run 7 is not running")
+    assert post(restarting, b'{"runId":7}', FLOOD) == refused(409, "run 7 is not running")
     say(restarting, status())
     restarting.proc.stdin.close()                                   # the launcher is gone
     time.sleep(0.2)
     assert post(restarting, b'{"runId":7}', NOISE) == refused(409, "launcher output ended")
-    assert len(words(restarting)) == 7
+    assert len(words(restarting)) == 9
 
 
 @pytest.mark.parametrize("path, body", [
@@ -1569,7 +1593,8 @@ def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_an
     (NOISE, b'{"runId":7}' + b" " * 60), (KILL, b'{"runId":7}'), (KILL, b'{"classifier":1}'),
     (KILL, b'{"runId":7,"classifier":"1"}'), (FREEZE, b'{"runId":7,"classifier":1.0}'),
     (FREEZE, b'{"runId":7,"classifier":-1}'), (FREEZE, b'{"runId":7,"classifier":1,"action":"noise"}'),
-    (KILL, b'{"runId":7,"classifier":1}' + b" " * 40)])
+    (KILL, b'{"runId":7,"classifier":1}' + b" " * 40), (FLOOD, BOTH), (FLOOD, b'{"runId":"7"}'),
+    (FLOOD, b'{"runId":7,"action":"noise"}')])
 def test_post_fault_with_a_bad_body_or_a_foreign_origin_runs_nothing(restarting, path, body):
     say(restarting, status())
     time.sleep(0.2)
@@ -1586,7 +1611,7 @@ def test_post_fault_with_a_bad_body_or_a_foreign_origin_runs_nothing(restarting,
     assert words(restarting) == []
 
 
-@pytest.mark.parametrize("path", ["/fault/flood", "/fault/rogue", "/fault/dropout", "/fault/", "/fault",
+@pytest.mark.parametrize("path", ["/fault/rogue", "/fault/dropout", "/fault/", "/fault",
                                   "/fault/noise/", "/fault/noise?x=1", "/fault/Noise", "/fault/restart",
                                   "/fault/kill-classifier/../noise", "/fault/noise%20"])
 def test_no_other_path_under_fault_is_a_route(restarting, path):
@@ -1681,7 +1706,7 @@ def test_replay_answers_every_fault_route_409_whatever_the_body(tmp_path):
     try:
         proc.stdout.readline()
         run = Running(proc, 0, int(proc.stdout.readline().split()[1].split(":")[2].split("/")[0]))
-        for route in (KILL, FREEZE, NOISE, FLAT):
+        for route in (KILL, FREEZE, NOISE, FLAT, FLOOD):
             for body in (BOTH, b'{"runId":7}', b"not json"):
                 assert post(run, body, route) == refused(409, "telemetry replay")
             assert post(run, BOTH, route, Origin="http://evil.example") == refused(403, "foreign origin")

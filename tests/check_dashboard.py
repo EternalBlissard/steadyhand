@@ -231,13 +231,14 @@ ROWS = [
 ]
 
 # Fault toolbar (DD-8), in DOM order: label, is a request built for it.
-FAULTS = [("Kill classifier", True), ("Freeze classifier", True), ("Flood CPU", False),
+FAULTS = [("Kill classifier", True), ("Freeze classifier", True), ("Flood CPU", True),
           ("Add sensor noise", True), ("Flatline sensor", True), ("Send rogue command", False)]
 NOT_BUILT = "not built yet"
 BUSY = "another request is waiting for its answer"
 REJECTED = "rejected: sensor fault active"
 NOISE_7 = {"path": "/fault/noise", "body": {"runId": 7}}
 KILL_7 = {"path": "/fault/kill-classifier", "body": {"runId": 7, "classifier": 1}}
+FLOOD_7 = {"path": "/fault/flood", "body": {"runId": 7}}
 # Rows for the toolbar alone: (row, name, switches, want). Keys of want: why as in ROWS; focus
 # (the button ?focus names: its reason, if it has one, is in its state line); states ({key:
 # state line text}, every other line empty); request and requests (the last request built and
@@ -245,7 +246,7 @@ KILL_7 = {"path": "/fault/kill-classifier", "body": {"runId": 7, "classifier": 1
 # equal; with requests=0 also the toolbar and the announcements: the key changed nothing).
 FAULT_ROWS = [
     ("f-focus-enabled", "focus on a button that may be pressed", "frame=1&focus=1", dict(focus=1)),
-    ("f-focus-not-built", "focus on Flood CPU", "frame=1&focus=3", dict(focus=3)),
+    ("f-focus-not-built", "focus on Send rogue command", "frame=1&focus=6", dict(focus=6)),
     ("f-focus-waiting", "focus, run waiting", "frame=0&focus=2", dict(why=WAITING_WHY, focus=2)),
     ("f-focus-stale", "focus, stale", "frame=1&age=3&focus=2", dict(why=STALE_WHY, focus=2)),
     ("f-focus-disconnected", "focus, disconnected", "frame=6&focus=2", dict(why=CLOSED_WHY, focus=2)),
@@ -255,13 +256,14 @@ FAULT_ROWS = [
     ("f-requested-focus", "key 4, focus on its button", "frame=1&fault=4&focus=4",
      dict(why=BUSY, focus=4, states={4: "requested"}, request=NOISE_7, requests=1)),
     ("f-kill", "key 1", "frame=1&fault=1", dict(why=BUSY, states={1: "requested"}, request=KILL_7, requests=1)),
+    ("f-flood", "key 3", "frame=1&fault=3", dict(why=BUSY, states={3: "requested"}, request=FLOOD_7, requests=1)),
     ("f-ack", "key 4, acknowledged", "frame=1&fault=4&answer=ack&age=0.5",
      dict(states={4: "acknowledged"}, request=NOISE_7, requests=1, like="1")),
     ("f-reject", "key 4, rejected", "frame=1&fault=4&answer=reject&age=0.5",
      dict(states={4: REJECTED}, request=NOISE_7, requests=1, like="1")),
     ("f-none", "key 4, no answer after 6 s", "frame=7&fault=4&answer=none",
      dict(states={4: "no answer"}, request=NOISE_7, requests=1, like="10")),
-    ("f-key-not-built", "key 3", "frame=1&fault=3", dict(requests=0, like="1")),
+    ("f-key-not-built", "key 6", "frame=1&fault=6", dict(requests=0, like="1")),
     ("f-key-waiting", "key 4, run waiting", "frame=0&fault=4", dict(why=WAITING_WHY, requests=0, like="2")),
     ("f-key-replay", "key 4, replay", "frame=5&fault=4&replay=1", dict(replay=True, requests=0, like="6d")),
 ]
@@ -1472,12 +1474,19 @@ def live_problems(chrome):
                 same(step, "request", p["faultRequest"],
                      {"path": "/fault/kill-classifier", "body": {"runId": 5, "classifier": 1}})
 
+                step = "key 3"
+                key(3)
+                p = wait(step, lambda p: states(p)[2] == "acknowledged")
+                same(step, "commands run", asked(), ["noise 5", "kill-classifier 5 1", "flood 5"])
+                same(step, "request", p["faultRequest"], {"path": "/fault/flood", "body": {"runId": 5}})
+                same(step, "may be pressed again", reasons(p), free)
+
                 step = "key 5, rejected by the launcher"
                 fault_reject.write_text("sensor fault active")
                 key(5)
                 p = wait(step, lambda p: states(p)[4] != "" and states(p)[4] != "requested")
-                same(step, "state lines", states(p), ["acknowledged", "", "", "acknowledged", REJECTED, ""])
-                same(step, "commands run", len(asked()), 3)
+                same(step, "state lines", states(p), ["acknowledged", "", "acknowledged", "acknowledged", REJECTED, ""])
+                same(step, "commands run", len(asked()), 4)
                 same(step, "may be pressed again", reasons(p), free)
                 fault_reject.unlink()
 
@@ -1487,8 +1496,8 @@ def live_problems(chrome):
                 key(4)
                 time.sleep(0.3)
                 p = probe()
-                same(step, "commands run", len(asked()), 3)
-                same(step, "requests built", p["faultRequests"], 3)
+                same(step, "commands run", len(asked()), 4)
+                same(step, "requests built", p["faultRequests"], 4)
                 cdp.call("Runtime.evaluate", expression="document.getElementById('probe-input').remove()")
 
                 step = "key 4, no answer"
@@ -1507,16 +1516,17 @@ def live_problems(chrome):
                 fault_slow.unlink()
                 time.sleep(0.5)
                 p = probe()
-                same(step, "state lines", states(p), ["acknowledged", "", "", "no answer", REJECTED, ""])
-                same(step, "commands run", asked(), ["noise 5", "kill-classifier 5 1", "flatline 5", "noise 5"])
+                same(step, "state lines", states(p), ["acknowledged", "", "acknowledged", "no answer", REJECTED, ""])
+                same(step, "commands run", asked(), ["noise 5", "kill-classifier 5 1", "flood 5", "flatline 5", "noise 5"])
                 same(step, "may be pressed again", reasons(p), free)
                 same(step, "smallest text", p["smallestText"]["px"] >= 18, True)
                 bad.extend(f"{step}: {problem}" for problem in fault_problems(
-                    p, dict(states={1: "acknowledged", 4: "no answer", 5: REJECTED}, requests=4,
+                    p, dict(states={1: "acknowledged", 3: "acknowledged", 4: "no answer", 5: REJECTED}, requests=5,
                             request={"path": "/fault/noise", "body": {"runId": 5}})))
                 said = p["a11y"]["live"]["log"]
                 for sentence in ("Add sensor noise: requested", "Add sensor noise: acknowledged",
-                                 "Kill classifier: acknowledged", "Flatline sensor: rejected, sensor fault active",
+                                 "Kill classifier: acknowledged", "Flood CPU: acknowledged",
+                                 "Flatline sensor: rejected, sensor fault active",
                                  "Add sensor noise: no answer"):
                     same(step, f"announced {sentence!r}", any(sentence in text for text in said), True)
                 shot("state-live-fault-no-answer.png")
@@ -1628,7 +1638,7 @@ def live_problems(chrome):
     shown = (f"{len(FONT_FACES)} faces loaded through the bridge, both families drawn | {RECORDED} | {NO_MODE} | RUNNING | Trial 4 | force 120 of limit 300 | bones shortened | "
              f"FAILED: reason not received | then DISCONNECTED, bones kept | launcher lines: HOLD_SAFE | "
              f"FAILED: {REASON}, badge without fill | {LOST} | rows{LATE} | no chip lit | Tab key: source bar, restart, six faults by label | announced without ages | restart pressed: 1 sent, WAITING, none "
-             f"on reopen | Trial 5 started | key 4: noise 5 acknowledged | key 1: kill-classifier 5 1 | key 5: {REJECTED} | "
+             f"on reopen | Trial 5 started | key 4: noise 5 acknowledged | key 1: kill-classifier 5 1 | key 3: flood 5 | key 5: {REJECTED} | "
              f"key 4 in a text field: nothing | key 4: no answer at the bridge's limit, none on reopen | failed, limit 0: "
              f"no limit: run failed | refused: run 5 is not failed | rejected by the launcher: no fresh status | "
              f"restart sent · no new run after 6 s, 2 sent, second press refused | then status stale, last confirmed")

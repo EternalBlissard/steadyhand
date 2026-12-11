@@ -512,7 +512,7 @@ const TEXTS = {
 const FAULTS = [
   { label: "Kill classifier",    request: "kill-classifier",   classifier: true },
   { label: "Freeze classifier",  request: "freeze-classifier", classifier: true },
-  { label: "Flood CPU",          request: null },
+  { label: "Flood CPU",          request: "flood",             classifier: false },
   { label: "Add sensor noise",   request: "noise",             classifier: false },
   { label: "Flatline sensor",    request: "flatline",          classifier: false },
   { label: "Send rogue command", request: null },

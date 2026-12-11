@@ -34,7 +34,7 @@ line, escaped, with its whole length when it was cut. The ninth drop gives one l
 further drops are only counted; after that nothing more is written about drops.
 
 HTTP side. GET / and /dashboard.html give the page, GET /stream the event stream, POST /restart
-asks for a restart and POST /fault/<name> for one of four faults (both below). Nothing else is
+asks for a restart and POST /fault/<name> for one of five faults (both below). Nothing else is
 served and no other request changes the bridge's state.
 
 Restart. POST /restart with the body {"runId":N} (at most 64 bytes, N a count) is the page's
@@ -69,12 +69,13 @@ The rules above are a first filter in code that is not trusted. The launcher dec
 checks the run id and that the run is Failed against the supervisor's status itself
 (launcher/lifecycle.cpp), and sends at most one restart per run id.
 
-Faults. Four routes and no other path under /fault/ (any other: 404, nothing run):
+Faults. Five routes and no other path under /fault/ (any other: 404, nothing run):
 
     POST /fault/kill-classifier    {"runId":N,"classifier":N}
     POST /fault/freeze-classifier  {"runId":N,"classifier":N}
     POST /fault/noise              {"runId":N}
     POST /fault/flatline           {"runId":N}
+    POST /fault/flood              {"runId":N}
 
 Body and Origin rule as for /restart: exactly these keys, counts, at most 64 bytes. The answer
 is JSON, {"sent":bool,"result":"accepted|rejected|no answer|refused","reason":"..."}:
@@ -94,14 +95,14 @@ is JSON, {"sent":bool,"result":"accepted|rejected|no answer|refused","reason":".
        waiting for its answer".
   400  the body is not as above; 403 a foreign Origin ("result" is "refused"). Nothing is run.
 
-One at a time. The bridge has at most one fault request open, all four routes and every page
+One at a time. The bridge has at most one fault request open, all five routes and every page
 client together, from before its command starts until that command ended or was killed at the
 limit. A restart is not counted. Nothing is remembered afterwards: the same fault may be asked
 for again.
 
 The command is the text of --fault-command split into words once and run without a shell, its
 stdin from nowhere, with words added at its end: the action, from the bridge's own table of
-the four names (never text of the request path), then the run id and, for the two classifier
+the five names (never text of the request path), then the run id and, for the two classifier
 routes, the classifier's number, each written again from the number (str(int)). qnx/run.sh
 gives "<path>/qnx/run.sh fault", which runs `faultctl <action> ...` in the guest. At most the
 first 200 bytes of the command's stdout are looked at.
@@ -215,7 +216,7 @@ line that is not the last valid record counts as a skipped line. N, the count of
 load_recording skipped, is also put on every other frame a replay sends when it is above 0.
 A live bridge sends none of these keys. After the closing state only ": idle" goes out.
 
-No action in replay. POST /restart and the four fault routes answer 409, reason "telemetry
+No action in replay. POST /restart and the five fault routes answer 409, reason "telemetry
 replay", whatever the body (a foreign Origin is still 403 first); nothing is run. A frame
 recorded before "classifier" existed goes out as recorded, without it.
 
@@ -298,6 +299,7 @@ FAULT_ROUTES = {
     "/fault/freeze-classifier": ("freeze-classifier", ("runId", "classifier")),
     "/fault/noise": ("noise", ("runId",)),
     "/fault/flatline": ("flatline", ("runId",)),
+    "/fault/flood": ("flood", ("runId",)),
 }
 FAULT_CODES = {"accepted": 202, "rejected": 200, "no answer": 504}
 

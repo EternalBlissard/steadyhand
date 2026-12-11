@@ -17,8 +17,8 @@
 #                        `faultctl <action> <runId> [<classifier>]` in the guest: one fault
 #                        request. This is the bridge's --fault-command. <action> is one of
 #                        kill-classifier, freeze-classifier (both with the classifier's
-#                        number), noise, flatline, rogue (all three without); the numbers 1 to 10 digits;
-#                        else exit 2 and nothing is sent. Output and exit status as restart.
+#                        number), noise, flatline, flood, rogue (all four without); the
+#                        numbers 1 to 10 digits; else exit 2 and nothing is sent. Output and exit status as restart.
 #   qnx/run.sh stop      SIGTERM to that launcher: it stops the pipeline and exits. No
 #                        launcher is not an error.
 #
@@ -63,13 +63,14 @@ restart)
     exit $?
     ;;
 fault)
-    # The action is matched here against the five names and written again from this script's
+    # The action is matched here against the six names and written again from this script's
     # own text; the numbers are digits only. Nothing else reaches the guest's shell.
     case "${2:-}" in
     kill-classifier) action=kill-classifier; words=4 ;;
     freeze-classifier) action=freeze-classifier; words=4 ;;
     noise) action=noise; words=3 ;;
     flatline) action=flatline; words=3 ;;
+    flood) action=flood; words=3 ;;
     rogue) action=rogue; words=3 ;;
     *) usage ;;
     esac
