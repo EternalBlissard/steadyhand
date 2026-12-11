@@ -323,9 +323,11 @@ report (`build/measure/starve-trace/report.md`).
   little time from hand-sim (20). Anything shorter than a sample step can be missed.
 - Host swap in use was above the standing 500 MB limit throughout (801 MB). What that does to
   the figures was not examined.
-- Any process in the guest can ask for the load until the security policy exists (T5h): asked
-  again and again, the classifier gets its CPU only between two loads. The supervisor's
-  fallback is what covers that.
+- Any untyped process in the guest (`faultctl`, the scenario harness, an ssh login) can ask
+  for the load: asked again and again, the classifier gets its CPU only between two loads. The
+  supervisor's fallback is what covers that. The security policy closes the launcher's control
+  name to the pipeline's own types only: the kernel refuses the connect to a process of the
+  classifier's type (scenario `policy-denied`, `docs/security.md`).
 - The distributions of every timing quantity under this load are in `docs/qemu-timing.md`,
   "Under the starvation load: all quantities" (`make measure-load`). The same under a flood
   of refused event requests is there too, "Under an event-request flood: refused requests"

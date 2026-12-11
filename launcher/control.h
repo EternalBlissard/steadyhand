@@ -48,9 +48,15 @@
 // most kLoadBoundMs from the load's start; then it ends by itself. A launcher started in that
 // time does not know of it and would accept another load.
 //
-// KNOWN LIMIT until the security policy exists (task T5h): any process in the guest may open
-// this name and send a request. The launcher does not check who the caller is; it only logs
-// the caller's pid. What a caller can cause is bounded by the rules below: one restart of a
+// Who can open this name. Under the security policy (qnx/image/secpol/steadyhand.secpol) no
+// pipeline type has a rule to connect to the launcher's channel: the kernel refuses the
+// connect to a process of the classifier's type (scenario policy-denied: name_open fails,
+// "Operation not permitted") and, by the same table but not tested, to hand-sim's, the
+// supervisor's, emg-resmgr's and the load's.
+// KNOWN LIMIT: any untyped process in the guest (faultctl, the scenario harness, an ssh
+// login) may still open this name and send a request. The launcher does not check who the
+// caller is; it only logs the caller's pid.
+// What a caller can cause is bounded by the rules below: one restart of a
 // run that has already Failed, the end of the current classifier, which is started again, and
 // one freeze of the current classifier at a time, each of the launcher's fixed length (so a
 // caller that asks again and again can keep the classifier stopped most of the time), and one

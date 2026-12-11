@@ -1309,8 +1309,9 @@ over the three classes: 809.0, 404.6, 287.6, 255.1, 244.5 ms.
   requests without a period, several senders or a longer flood were not run.
 - A refused request is not throttled: each costs the supervisor one ring entry and one printed
   line at priority 40 on CPU 0. That is how the code is; this section records it and proposes
-  nothing. Any process in the guest can open the supervisor's name until the security policy
-  exists (T5h).
+  nothing. The security policy does not close this: any untyped process in the guest can open
+  the supervisor's name, and so can the launcher's, hand-sim's, emg-resmgr's and the
+  classifier's types, which have a connect rule for it (`docs/security.md`).
 - A `lost` range says how many entries were overwritten, not which kinds.
 - 50 floods in all, 10 a run, one day, one boot of the guest. "In a flood" has about 9950 force
   samples and ticks, "after a flood" 5000: the largest value of a row is the largest seen in

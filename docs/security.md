@@ -1,7 +1,7 @@
 # Security policy: one type per process
 
-What the QNX security policy does in this project today, how it gets into the guest, and what
-is not yet shown. Everything here was seen in the QEMU guest on a laptop (2026-12-11).
+What the QNX security policy does in this project today, how it gets into the guest, what a
+process of the classifier's type and user id is refused, and what is not shown. Everything here was seen in the QEMU guest on a laptop (2026-12-11).
 
 ## The types
 
@@ -36,8 +36,8 @@ kernel enforces:
 | `DCMD_EMG_INFO`, `read` | every opener | — |
 
 With no policy file every process has type id 0 and both devctls are served as before.
-Shown by hand on Dec 11 (`docs/qnx-feature-check.md`), not by a scenario; the scenario is
-T5hd. Named abilities (`steadyhand/emg_rewind`, `steadyhand/emg_fault`, checked with
+Shown by hand on Dec 11 for all six pipeline types (`docs/qnx-feature-check.md`); scenario
+`policy-denied` checks the rewind refused to the classifier's type, no other row. Named abilities (`steadyhand/emg_rewind`, `steadyhand/emg_fault`, checked with
 `ConnectClientInfoAble`) were tried first and not built: an ability a policy names must
 still be created by a process, and for that `sh_resmgr_t` would need `able_create`, which has
 no range and lets it create any ability.
@@ -107,33 +107,69 @@ gives and the name in the table above; real and effective user id and group id a
 the two classifiers, as their spawn lines say (`uid 2001`), and 0 for the others; the scenario runner
 itself is type 0. `launch-kill-recover` prints classifier 2's type as an info line.
 
-The whole check passes with the policy in force: every `launch-*` scenario runs the typed
-pipeline; the other scenarios start their fixtures untyped, as before.
+Scenario `policy-denied` (`make scenarios SCENARIO=policy-denied`): beside a launcher's
+pipeline that is ACTIVE, the scenario runner starts `rogue` (`fixtures/rogue.cpp`) with the
+type `sh_classifier_t` and user and group id 2001 as spawn attributes, held, reads type id
+and ids from the kernel (the type id must be classifier 1's), and lets it run. `rogue` is not
+the classifier and is not authorized as a producer. Its lines are in
+`build/qnx/run/policy-denied/policy-denied.rogue`. What it tries, and who refuses:
 
-## Not shown yet, and limits
+| attempt | result | refused by |
+|---|---|---|
+| open `/dev/emg`, read one hop | succeeds (the control: the type's one connect rule beside the supervisor's) | — |
+| `kill(hand-sim, SIGTERM)` | `-1`, `Operation not permitted` | the kernel, because of the user id: 2001 against root, and the type has no `signal` ability. Monitor by hand: `lacks ability SIGNAL(15) as non-root`. Between two root processes of different types a kill is not refused (toy probe) |
+| `name_attach("steadyhand/rogue")` | `-1`, `Permission denied` | the kernel, because of the type. Monitor by hand: `failed to attach to path /dev/name/local/steadyhand/rogue: no rule` |
+| `name_open("steadyhand/launcher")` | `-1`, `Operation not permitted` | the kernel, because of the type. Monitor by hand: `lacks ability CHANNEL_CONNECT(1) (sh_launcher_t) as non-root`. Control: the same call by the untyped runner connects |
+| `DCMD_EMG_REWIND` on `/dev/emg` | `EPERM` | emg-resmgr itself, by the sender's type id; not the kernel. Its one line `rewind refused: pid <n> type <id>` must name `rogue`'s pid |
+| `posix_spawn` of a copy of `rogue` with mode 0700, owner root | `Permission denied` | file permissions against user 2001, not the type. Monitor by hand: `lacks ability iofunc/exec as non-root` (the ability that would let it pass the permission). Control: the root runner starts the same file |
+| `posix_spawn` of `rogue` itself (0755) | succeeds, the child runs | nobody: an info line, see the limits |
 
-- **No denial is shown.** No test here makes a typed process try something its type lacks.
-  The rogue scenario and the denied connect to the launcher's control name are a later task
-  (T5hd). Until then the launcher's start line still says that any guest process may open its
-  name, and for an untyped process that stays true.
+Afterwards the scenario requires: the supervisor ACTIVE in run 1 on status lines newer than
+`rogue`'s end, its refused count unchanged (and `0 refused messages` on its exit line: a
+refusal by the kernel or by emg-resmgr never reaches the supervisor), hand-sim alive and
+still typed, the launcher's log without a change of mode, a request line or an ended child,
+and classifier 1's windows going forward through the file only. The monitor lines above are
+from the hand run of Dec 11 (`secpolmonitor -apun`); the scenario does not run the monitor
+and checks the calls' results only.
+
+The whole check passes with the policy in force: every `launch-*` scenario and `policy-denied`
+run the typed pipeline; the other scenarios start their fixtures untyped, as before.
+
+## Not shown, and limits
+
+- **One type's denials are shown, the classifier's.** `policy-denied` tries four things as
+  `sh_classifier_t` with user id 2001. That the kernel refuses the launcher's control name to
+  hand-sim's type (the launcher's start line says so), and to the supervisor's, emg-resmgr's
+  and the load's, is claimed from the policy table (no connect rule), not tested. No scenario
+  tries anything as another type.
+- **Any untyped process may open the launcher's control name** and send requests, as before
+  the policy (`launcher/control.h`). `faultctl` is untyped (no type decided for it).
+- **The kill is refused because of the user id.** A root process of the classifier's type
+  would not be refused it. Whether an untyped process of user 2001 would be refused the
+  `name_attach` and the connect was not tried: the monitor names the type's missing rule.
+- **The classifier's type and user can start any program others may execute.** `posix_spawn`
+  cannot be taken from a type; only file permissions refuse it (the 0700 copy). The started
+  child was seen to run; its type and what it can do were not examined.
 - All rules except `network/jailroot` were written from the toy-policy probe's findings
   (`docs/qnx-feature-check.md`) before the first run; that one was added after
   `secpolmonitor -apun` named it. No rule was removed again to show that it is needed.
 - What `network/jailroot` allows beyond hand-sim's outgoing TCP connection was not looked up.
 - Typed processes opened their record files, the replay file and stdout without any rule. What
-  a type may open is therefore not limited by this policy; what file permissions refuse the classifier's
-  user id is the later task T5hd.
+  a type may open is therefore not limited by this policy. Of what file permissions refuse the
+  classifier's user id, one case is shown: executing a file of mode 0700, owner root.
 - An untyped root process reaches every typed one (signal, connect) without a rule. `kill`
   between two root processes is not denied by types. `posix_spawn` cannot be taken from a type.
 - The rewind and the fault devctl of `/dev/emg` are refused by emg-resmgr's own comparison of
   type ids, not by the kernel. An untyped root process (the scenario runner, its fixtures,
   `faultctl`, an ssh login) sends both. emg-resmgr looks the two type ids up once, at its
   start: a policy pushed while it runs that numbers the types differently is not noticed.
-  The refusals are not yet a check in `make check` (T5hd).
+  Of the refusals, the rewind refused to the classifier's type is a check in `make check`
+  (`policy-denied`); the fault devctl's refusals and the other types' are shown by hand only.
 - The policy is pushed at run time, so a process started between boot and the push is untyped,
   and a guest that was restarted by hand has no policy until `make guest-up`.
-- The classifier's user id is shown to be set and to leave the pipeline working. Nothing
-  here shows what user 2001 is refused (T5hd). `iofunc/chown` and `signal` of the launcher's
+- The classifier's user id is shown to be set and to leave the pipeline working; what user
+  2001 is refused is shown for a kill of hand-sim and for the 0700 file, nothing else.
+  `iofunc/chown` and `signal` of the launcher's
   type are wider than the one user they are needed for (above).
 - With `-o` pointing into a directory user 2001 cannot search, or programs under one, the
   classifier does not start; the launcher says so per attempt and tries again every `-c` ms.

@@ -161,7 +161,7 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
            build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/faultctl \
            build/qnx/scenario build/qnx/clock_probe build/qnx/cpu-load build/qnx/event_flood \
-           build/qnx/secpol_target build/qnx/secpol_actor
+           build/qnx/secpol_target build/qnx/secpol_actor build/qnx/rogue
 QNX_DEPS = common/messages.h common/params.h common/sched.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
@@ -202,6 +202,11 @@ build/qnx/emg_reader: common/emg_stream.h emg-resmgr/replay.h
 build/qnx/scenario: fixtures/scenario.cpp launcher/control.h $(QNX_DEPS)
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket -lsecpol
+
+# Scenario policy-denied: what the classifier's type and user id are refused (docs/security.md).
+build/qnx/rogue: fixtures/rogue.cpp common/emg_stream.h launcher/control.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsecpol
 
 # The T5h toy-policy probe (docs/qnx-feature-check.md); started by hand, in no scenario.
 build/qnx/secpol_target build/qnx/secpol_actor: build/qnx/%: fixtures/%.cpp

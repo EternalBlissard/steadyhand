@@ -268,14 +268,14 @@ fi
 mkdir -p "$OUT"
 # Deleted: the previous run's outputs for this selection, so no stale file is checked.
 rm -f "$OUT"/*.trace "$OUT"/*.times "$OUT"/*.sent "$OUT"/*.requests "$OUT"/*.pids "$OUT"/*.kev "$OUT"/*.kev.txt \
-      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/*.watch "$OUT"/transcript.txt
+      "$OUT"/*.kev.err "$OUT"/*.hops "$OUT"/*.windows "$OUT"/*.launcher "$OUT"/*.emg "$OUT"/*.joins "$OUT"/*.meas "$OUT"/*.watch "$OUT"/*.rogue "$OUT"/transcript.txt
 
 # The logs and the fixtures' records go to the guest's memory file system: a fixture writes its
 # record before every send, and a write to the guest's emulated disk was measured to take
 # 100 ms and more at times, which made a sender late and failed runs. Deleted in the guest: the
 # binaries' directory and the plain files of /dev/shmem (the previous run's logs).
 "$ROOT/qnx/run-guest.sh" ssh "rm -rf $GUEST_DIR && mkdir -p $GUEST_DIR && chmod 755 $GUEST_DIR; rm -f /dev/shmem/* 2>/dev/null; true" || exit 2
-"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,faultctl,scenario,cpu-load} \
+"${SCP[@]}" "$ROOT"/build/qnx/{supervisor,producer,force_fixture,hand-sim,emg-resmgr,emg_reader,classifier,launcher,faultctl,scenario,cpu-load,rogue} \
     "$ROOT"/data/sample/replay_p18.{emg,joins} "$ROOT"/data/sample/replay_p18_wrist.{emg,joins} "root@127.0.0.1:$GUEST_DIR/" || exit 2
 
 {

@@ -63,7 +63,10 @@
 # |                 |                          | reaches every typed process without a rule      |
 # |                 |                          | anyway, so refusing it here would close nothing |
 #
-# No pipeline type has a rule to connect to the launcher's channel.
+# No pipeline type has a rule to connect to the launcher's channel. Scenario policy-denied
+# (fixtures/rogue.cpp) shows the kernel refusing that connect, a name_attach and a kill of
+# hand-sim to a process of sh_classifier_t under user id 2001; the other types' refusals are
+# read from this table, not tested (docs/security.md).
 # Files (the records under -o, the replay file) and stdout needed no rule: a typed root
 # process opens them as before. Every rule but network/jailroot was written from the probe's
 # findings before the first run; that one was added after `secpolmonitor -apun` named it, and

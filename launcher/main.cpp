@@ -80,7 +80,10 @@
 // process does not go, or the record is not well formed, nothing is started: exit 1. Until
 // then nothing ends an orphaned pipeline: its supervisor goes on without a launcher. The
 // record is a file any process that can write there could forge, to have a process ended
-// whose pid and start time it knows (until T5h). Without -k: no record, no cleanup.
+// whose pid and start time it knows. The security policy does not close that: no type is
+// limited in the files it may open (docs/security.md); only file permissions stand against
+// the classifier's user id, and an untyped root process writes anywhere. Without -k: no
+// record, no cleanup.
 //
 // With -K <record> and nothing else: that cleanup alone, then exit 0 (nothing listed, or
 // every listed process ended, gone or not the recorded one) or 1. Nothing is started.
@@ -1137,7 +1140,8 @@ int main(int argc, char** argv) {
         say(l, "control: cannot attach the name %s: %s", control::kLauncherName, strerror(errno));
         leave(l, 1, "no control channel");
     }
-    say(l, "control: requests on the name %s; any guest process may open this name until T5h", control::kLauncherName);
+    say(l, "control: requests on the name %s; refused by the kernel to the classifier's and hand-sim's types; any untyped process may open it",
+        control::kLauncherName);
     signal(SIGUSR1, SIG_IGN);
     say(l, "SIGUSR1 is ignored");
 

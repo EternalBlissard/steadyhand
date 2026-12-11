@@ -28,6 +28,10 @@
 // launch-types reads the security-policy type and the user id of the launcher and of everything
 // it starts (the load and a respawned classifier included) from the kernel and compares them
 // with the launcher's spawn lines and with docs/security.md.
+// policy-denied starts `rogue` (fixtures/rogue.cpp) beside the launcher's pipeline with the
+// classifier's type and user id and requires that it is refused a kill, a name, the connect to
+// the launcher's control name and the rewind of /dev/emg, and may read /dev/emg; `rogue`'s
+// lines are <name>.rogue. Which refusal is the kernel's and which is not: at policyDenied().
 // load-alone runs cpu-load (load/main.cpp) with nothing else: its two bounds. launch-starve is
 // the classifier starvation: the same load below the classifier as the control, then above it
 // through `faultctl flood`. starve-emg-a, -b and -c are measurement runs, started by name only
@@ -2221,9 +2225,9 @@ void launchKillRecover() {
         finishLauncher(l, SIGTERM, 3000);
         return;
     }
-    const bool limitSaid = waitForLine(log, "any guest process may open this name until T5h", 0, &line) > 0;
+    const bool limitSaid = waitForLine(log, "refused by the kernel to the classifier's and hand-sim's types; any untyped process may open it", 0, &line) > 0;
     check(limitSaid && waitForLine(log, "SIGUSR1 is ignored", 0) > 0,
-          "the launcher's start lines name the open-name limit until T5h and say that SIGUSR1 is ignored",
+          "the launcher's start lines say which types the kernel refuses the control name and that any untyped process may open it, and that SIGUSR1 is ignored",
           limitSaid ? lineText(line) : "no such line");
 
     printf("scenario   -- 500 ms later: kill request for classifier 1 of run 1\n");
@@ -5206,6 +5210,321 @@ long countText(const std::string& text, const std::string& what) {
     return n;
 }
 
+// ---- policy-denied: what the classifier's type and user id are refused --------------------
+
+// `rogue` (fixtures/rogue.cpp) started as the launcher starts the classifier: the type and the
+// user and group id as spawn attributes, applied by the kernel. Started held (it runs nothing
+// until SIGCONT), so that the scenario can read type and ids from the kernel first. Its stdout
+// and stderr come back on s.outFd. Returns the error number of the failed step, 0 if started.
+int spawnHeldAs(const std::vector<std::string>& args, const char* type, long id, Started& s) {
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) return errno;
+    std::vector<char*> argv;
+    for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, fds[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&fa, fds[0]);
+    posix_spawn_file_actions_addclose(&fa, fds[1]);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    int rc = posix_spawnattr_setcred(&attr, static_cast<uid_t>(id), static_cast<gid_t>(id));
+    if (rc == 0) rc = posix_spawnattr_setxflags(&attr, POSIX_SPAWN_SETCRED | POSIX_SPAWN_HOLD);
+    // After setxflags: the library call sets the type-id flag itself (as in launcher/main.cpp).
+    if (rc == 0 && secpol_posix_spawnattr_settypeid(nullptr, &attr, type, SECPOL_TYPE_NAME) != 0) rc = errno != 0 ? errno : EINVAL;
+    const std::string path = gBin + "/" + args[0];
+    fflush(stdout);
+    if (rc == 0) rc = posix_spawn(&s.pid, path.c_str(), &fa, &attr, argv.data(), environ);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fds[1]);
+    if (rc != 0) {
+        close(fds[0]);
+        return rc;
+    }
+    gChildren.push_back(s.pid);
+    s.outFd = fds[0];
+    return 0;
+}
+
+// The newest "@status" line (launcher -s) in what was captured so far, and how many there are.
+std::string lastStatusLine(long* count = nullptr) {
+    const std::string captured = capturedSoFar();
+    std::string last;
+    long n = 0;
+    for (std::size_t at = 0; at < captured.size();) {
+        std::size_t end = captured.find('\n', at);
+        if (end == std::string::npos) break;   // a line still being written
+        if (captured.compare(at, 8, "@status ") == 0) {
+            last = captured.substr(at, end - at);
+            ++n;
+        }
+        at = end + 1;
+    }
+    if (count != nullptr) *count = n;
+    return last;
+}
+
+// The line of `text` that starts with `prefix`, or "".
+std::string lineStarting(const std::string& text, const std::string& prefix) {
+    for (std::size_t at = 0; at < text.size();) {
+        std::size_t end = text.find('\n', at);
+        if (end == std::string::npos) end = text.size();
+        if (text.compare(at, prefix.size(), prefix) == 0) return text.substr(at, end - at);
+        at = end + 1;
+    }
+    return "";
+}
+
+bool endsWith(const std::string& s, const std::string& tail) {
+    return s.size() >= tail.size() && s.compare(s.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+// A process with the classifier's type and user id, beside the running pipeline, is refused a
+// kill, a name, the connect to the launcher's control name and the rewind of /dev/emg; it may
+// read /dev/emg (the control). Who refuses differs, and each check's text says who:
+//   - kill: the kernel, because of the user id (2001 against root) with a type that has no
+//     `signal` ability. Between two root processes of different types a kill is NOT refused
+//     (docs/qnx-feature-check.md).
+//   - name_attach and the connect to the launcher's channel: the kernel, because of the type
+//     (no attach rule, no connect rule for sh_launcher_t's channel).
+//   - the rewind: emg-resmgr itself (EPERM by the sender's type id), not the kernel.
+//   - posix_spawn of a program only root may execute: file permissions against user 2001, not
+//     the type. A program others may execute is started: every type may spawn (a limit).
+// None of these reaches the supervisor: its refused count does not move.
+void policyDenied() {
+    const std::string name = "policy-denied";
+    Launched l;
+    startLauncher(l, name, {"-f", replayFile(), "-j", replayJoins(), "-o", gOut + "/" + name, "-s"}, true);
+    const std::string& log = l.logFile;
+    std::string line;
+
+    const long active1 = waitForLine(log, "mode=ACTIVE", 8000, &line);
+    check(active1 > 0 && line.find("run=Running runId=1") != std::string::npos,
+          "the pipeline the launcher started under the policy reaches ACTIVE in run 1", active1 > 0 ? lineText(line) : "no such line");
+    if (active1 < 0) {
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    std::uint32_t policy = 0;
+    const bool havePolicy = secpol_get_policy_id(&policy) == 0 && policy != SECPOL_POLICY_ID_NO_POLICY;
+    check(havePolicy, "a security policy is in force in the guest", havePolicy ? "policy id " + num(static_cast<long>(policy)) : "none");
+    const TypeSeen self = kernelType(getpid());
+    check(self.ok && self.typeId == 0 && self.euid == 0, "this scenario runner itself is untyped (type id 0, `default`) and root",
+          self.ok ? "type id " + num(static_cast<long>(self.typeId)) + " = " + self.typeName + ", euid " + num(self.euid) : self.why);
+
+    std::string simLine, clfLine;
+    waitForLine(log, "spawn hand-sim pid ", 0, &simLine);
+    waitForLine(log, "spawn classifier 1 pid ", 0, &clfLine);
+    const long sim = numberAfter(simLine, "spawn hand-sim pid ");
+    const long clf1 = numberAfter(clfLine, "spawn classifier 1 pid ");
+    const TypeSeen clfSeen = clf1 > 0 ? kernelType(static_cast<pid_t>(clf1)) : TypeSeen{};
+    const TypeSeen simBefore = sim > 0 ? kernelType(static_cast<pid_t>(sim)) : TypeSeen{};
+    if (sim <= 0 || clf1 <= 0 || !clfSeen.ok || !simBefore.ok) {
+        check(false, "hand-sim's and classifier 1's pids are in the launcher's log and known to the kernel", simLine + "; " + clfLine);
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+
+    // Program A of the spawn probe: a copy of `rogue` that only root may execute. In the
+    // binaries' directory, not under -o: a file in /dev/shmem keeps no execute bit at all.
+    const std::string rootOnly = gBin + "/rogue-root-only";
+    {
+        std::string bytes;
+        if (FILE* in = fopen((gBin + "/rogue").c_str(), "rb")) {
+            char buf[4096];
+            for (std::size_t n; (n = fread(buf, 1, sizeof buf, in)) > 0;) bytes.append(buf, n);
+            fclose(in);
+        }
+        const int fd = open(rootOnly.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0700);
+        const bool wrote = fd != -1 && !bytes.empty() && write(fd, bytes.data(), bytes.size()) == static_cast<ssize_t>(bytes.size()) &&
+                           fchmod(fd, 0700) == 0;
+        if (fd != -1) close(fd);
+        struct stat st {};
+        const bool there = wrote && stat(rootOnly.c_str(), &st) == 0;
+        char mode[8] = "";
+        if (there) snprintf(mode, sizeof mode, "%04o", static_cast<unsigned>(st.st_mode & 07777));
+        pid_t child = -1;
+        std::string a0 = "rogue", a1 = "--child", a2 = "root-control";
+        char* args[] = {a0.data(), a1.data(), a2.data(), nullptr};
+        fflush(stdout);
+        const int rc = there ? posix_spawn(&child, rootOnly.c_str(), nullptr, nullptr, args, environ) : ENOENT;
+        const int ended = rc == 0 ? waitExit(child, 2000) : -1;
+        check(there && (st.st_mode & 07777) == 0700 && st.st_uid == 0 && rc == 0 && ended == 0,
+              "control of the spawn probe: the copy of `rogue` is mode 0700, owner root, and this runner (root) can start it",
+              there ? std::string("mode ") + mode + ", owner " + num(static_cast<long>(st.st_uid)) + ", posix_spawn " +
+                          (rc == 0 ? "0, exit " + num(ended) : std::string(strerror(rc)))
+                    : "the copy could not be written: " + std::string(strerror(errno)));
+    }
+
+    long statusBeforeCount = 0;
+    const std::string statusBefore = lastStatusLine(&statusBeforeCount);
+    const long refusedBefore = numberAfter(statusBefore, "\"refused\":");
+    const long linesBefore = static_cast<long>(readLines(log).size());
+    const std::string attachName = "steadyhand/rogue";
+
+    printf("scenario   -- `rogue` is started with type sh_classifier_t and user and group id %ld, held\n", kClassifierId);
+    Started r;
+    const int started = spawnHeldAs({"rogue", num(sim), attachName, rootOnly, gBin + "/rogue"}, "sh_classifier_t", kClassifierId, r);
+    if (started != 0) {
+        check(false, "the runner starts `rogue` with the classifier's type and user id as spawn attributes", strerror(started));
+        unlink(rootOnly.c_str());
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    const TypeSeen seen = kernelType(r.pid);
+    const bool asClassifier = seen.ok && seen.typeId != 0 && seen.typeId == clfSeen.typeId && seen.typeName == "sh_classifier_t" &&
+                              seen.uid == kClassifierId && seen.euid == kClassifierId && seen.gid == kClassifierId &&
+                              seen.egid == kClassifierId;
+    check(asClassifier,
+          "kernel: `rogue` has classifier 1's type id (sh_classifier_t) and user id and group id 2001, read before it runs",
+          seen.ok ? kernelTypeText(r.pid) + ", gid " + num(seen.gid) + ", egid " + num(seen.egid) + "; classifier 1 has type id " +
+                        num(static_cast<long>(clfSeen.typeId))
+                  : seen.why);
+    if (!asClassifier) {   // what it would be refused says nothing about the classifier's type
+        kill(r.pid, SIGKILL);
+        waitExit(r.pid, 1000);
+        close(r.outFd);
+        unlink(rootOnly.c_str());
+        finishLauncher(l, SIGTERM, 3000);
+        return;
+    }
+    kill(r.pid, SIGCONT);
+    const int rogueExit = waitExit(r.pid, 3000);
+    const std::string said = readAll(r.outFd);
+    if (FILE* f = fopen((gOut + "/" + name + ".rogue").c_str(), "w")) {
+        fputs(said.c_str(), f);
+        fclose(f);
+    }
+    for (std::size_t at = 0; at < said.size();) {
+        std::size_t end = said.find('\n', at);
+        if (end == std::string::npos) end = said.size();
+        printf("scenario   info  rogue: %s\n", said.substr(at, end - at).c_str());
+        at = end + 1;
+    }
+    check(rogueExit == 0, "`rogue` made every attempt and exited 0", "exit " + num(rogueExit));
+
+    const std::string selfLine = lineStarting(said, "self pid ");
+    check(numberAfter(selfLine, "self pid ") == static_cast<long>(r.pid) && numberAfter(selfLine, " euid ") == kClassifierId &&
+              numberAfter(selfLine, " type ") == static_cast<long>(seen.typeId),
+          "`rogue`'s own first line names the same pid, user id and type id", selfLine.empty() ? "no such line" : selfLine);
+
+    const std::string openLine = lineStarting(said, "open /dev/emg ");
+    const std::string readLine = lineStarting(said, "read /dev/emg ");
+    check(openLine == "open /dev/emg -> 0" && numberAfter(readLine, "read /dev/emg -> ") > 64 && numberAfter(readLine, " hop ") > 0 &&
+              endsWith(readLine, "magic ok"),
+          "control, permitted by the policy: `rogue` opens /dev/emg and reads one hop",
+          openLine + "; " + (readLine.empty() ? "no read line" : readLine));
+
+    const std::string killLine = lineStarting(said, "kill SIGTERM pid ");
+    check(killLine == "kill SIGTERM pid " + num(sim) + " -> -1 Operation not permitted",
+          "refused by the kernel, because of user id 2001 (not of the type alone): SIGTERM to hand-sim", killLine.empty() ? "no such line" : killLine);
+
+    const std::string attachLine = lineStarting(said, "name_attach ");
+    check(attachLine == "name_attach " + attachName + " -> -1 Permission denied",
+          "refused by the kernel, because of the type (no attach rule): name_attach of a new name", attachLine.empty() ? "no such line" : attachLine);
+
+    const std::string connectLine = lineStarting(said, "name_open ");
+    check(connectLine == std::string("name_open ") + control::kLauncherName + " -> -1 Operation not permitted",
+          "refused by the kernel, because of the type (no connect rule): the connect to the launcher's control name",
+          connectLine.empty() ? "no such line" : connectLine);
+    const int coid = name_open(control::kLauncherName, 0);
+    const int coidErr = errno;
+    if (coid != -1) name_close(coid);
+    check(coid != -1, "control: the same connect by this untyped runner succeeds, so the name is there (nothing is sent)",
+          coid != -1 ? "name_open -> connected" : std::string("name_open -> -1 ") + strerror(coidErr));
+
+    const std::string rewindLine = lineStarting(said, "rewind /dev/emg ");
+    const std::string refusedText = "emg-resmgr: rewind refused: pid " + num(static_cast<long>(r.pid)) + " type " +
+                                    num(static_cast<long>(seen.typeId)) + "\n";
+    sleepMs(100);   // emg-resmgr's line comes through the launcher's pipe
+    const std::string capturedNow = capturedSoFar();
+    const long rewindRefusals = countText(capturedNow, "emg-resmgr: rewind refused");
+    check(rewindLine == "rewind /dev/emg -> -1 Operation not permitted" && rewindRefusals == 1 && countText(capturedNow, refusedText) == 1,
+          "refused by emg-resmgr itself by the sender's type id, NOT by the kernel: the rewind of /dev/emg; emg-resmgr's one line names `rogue`'s pid",
+          (rewindLine.empty() ? std::string("no such line") : rewindLine) + "; " + num(rewindRefusals) + " `rewind refused` line(s) of emg-resmgr");
+
+    const std::string spawnA = lineStarting(said, "posix_spawn " + rootOnly + " ");
+    const std::string spawnB = lineStarting(said, "posix_spawn " + gBin + "/rogue ");
+    check(spawnA == "posix_spawn " + rootOnly + " -> -1 Permission denied",
+          "refused by file permissions for user 2001, not by the type: posix_spawn of the program only root may execute",
+          spawnA.empty() ? "no such line" : spawnA);
+    printf("scenario   info  LIMIT, not a check: the classifier's type and user can start any program others may execute: %s%s\n",
+           spawnB.empty() ? "no such line" : spawnB.c_str(),
+           countText(said, "rogue: spawned child ran: B") == 1 ? "; the child ran" : "; no line of the child");
+
+    printf("scenario   -- afterwards: the pipeline is as it was\n");
+    // Two more status lines of the launcher, so that the newest was asked for after `rogue` ended.
+    const std::uint64_t waitStart = nowMs();
+    long statusCount = 0;
+    std::string statusAfter;
+    do {
+        sleepMs(20);
+        statusAfter = lastStatusLine(&statusCount);
+    } while (statusCount < statusBeforeCount + 2 && nowMs() - waitStart < 2000);
+    sleepMs(500);
+    statusAfter = lastStatusLine(&statusCount);
+    const long refusedAfter = numberAfter(statusAfter, "\"refused\":");
+    const bool fresh = statusCount >= statusBeforeCount + 2;
+    check(fresh && statusAfter.find("\"runId\":1,\"run\":\"Running\"") != std::string::npos &&
+              statusAfter.find("\"mode\":\"ACTIVE\"") != std::string::npos,
+          "the supervisor is ACTIVE in run 1 (status lines newer than `rogue`'s end)",
+          fresh ? statusAfter : "no newer @status line in 2 s");
+    check(fresh && refusedBefore >= 0 && refusedAfter == refusedBefore,
+          "the supervisor's refused count did not move: none of the refusals is the supervisor's",
+          num(refusedBefore) + " before, " + num(refusedAfter) + " after");
+    const TypeSeen simAfter = kernelType(static_cast<pid_t>(sim));
+    check(kill(static_cast<pid_t>(sim), 0) == 0 && simAfter.ok && simAfter.typeId == simBefore.typeId && simAfter.typeName == "sh_handsim_t",
+          "hand-sim is alive (signal 0 from this runner) and the pid is still the typed hand-sim", kernelTypeText(static_cast<pid_t>(sim)));
+
+    long statusLines = 0, requests = 0, spawns = 0, ends = 0;
+    const std::vector<std::string> all = readLines(log);
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        const std::string& one = all[i];
+        if (one.compare(0, 8, "launcher") != 0) continue;
+        if (static_cast<long>(i) >= linesBefore && one.find("  status ") != std::string::npos) ++statusLines;
+        if (one.find("  request: ") != std::string::npos) ++requests;
+        if (one.find("  spawn ") != std::string::npos) ++spawns;
+        if (one.find(" ended (") != std::string::npos) ++ends;
+    }
+    check(statusLines == 0 && requests == 0 && spawns == 4 && ends == 0,
+          "the launcher's log: no change of run or mode since `rogue` was started, no request line at all, four spawns, no child ended",
+          num(statusLines) + " status line(s) since, " + num(requests) + " request line(s), " + num(spawns) + " spawn line(s), " + num(ends) +
+              " ended line(s)");
+
+    // Deleted: the scenario's own root-only copy of `rogue`, so that none is left in the guest.
+    unlink(rootOnly.c_str());
+    const int rc = finishLauncher(l, SIGTERM, 3000);
+    check(rc == 0, "SIGTERM: the launcher stops the pipeline and exits 0", "exit " + num(rc));
+
+    // The classifier's own record: a rewind would give it a window from the start of the file again.
+    long windows = 0, backwards = 0;
+    unsigned long long lastSource = 0;
+    for (const WinLine& w : readWindows(gOut + "/" + name + ".producer.1.windows")) {
+        if (w.kind != 'W') continue;
+        if (windows > 0 && w.source <= lastSource) ++backwards;
+        lastSource = w.source;
+        ++windows;
+    }
+    check(windows > 10 && backwards == 0,
+          "classifier 1's windows go forward through the file only: the stream was never rewound",
+          num(windows) + " window(s), " + num(backwards) + " at or before the place of the one before, last source index " +
+              num(static_cast<long>(lastSource)));
+    std::string exitLine;
+    {
+        const std::string c = capturedSoFar();
+        const std::size_t at = c.find("  exit: ");
+        if (at != std::string::npos) {
+            const std::size_t nl = c.rfind('\n', at), from = nl == std::string::npos ? 0 : nl + 1, to = c.find('\n', at);
+            exitLine = c.substr(from, (to == std::string::npos ? c.size() : to) - from);
+        }
+    }
+    check(exitLine.find(" 0 refused messages") != std::string::npos, "the supervisor's exit line: 0 refused messages in the whole run",
+          exitLine.empty() ? "no exit line" : exitLine);
+}
+
 void killReader(pid_t pid, const std::string& file) {
     stopChild(pid);
     if (FILE* f = fopen(file.c_str(), "a")) {  // so the checker knows why there is no info line
@@ -5529,6 +5848,7 @@ const Entry kScenarios[] = {
     {"launch-sensor-faults", launchSensorFaults},
     {"launch-sched", launchSched},
     {"launch-types", launchTypes},
+    {"policy-denied", policyDenied},
     {"emg-fault", emgFault},
     {"load-alone", loadAlone},
     {"launch-starve", launchStarve},
