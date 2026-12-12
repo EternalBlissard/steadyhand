@@ -1554,6 +1554,8 @@ def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_an
     assert words(restarting) == ["fault kill-classifier 7 1", "fault freeze-classifier 7 1", "fault noise 7",
                                  "fault flatline 7", "fault flood 7"]
 
+    say(restarting, status())
+    time.sleep(0.2)
     restarting.reject.write_text("sensor fault active")
     assert post(restarting, b'{"runId":7}', NOISE) == (200, {"sent": True, "result": "rejected",
                                                              "reason": "sensor fault active"})
@@ -1564,6 +1566,8 @@ def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_an
                                                              "reason": "load active"})
     restarting.reject.unlink()
     assert len(words(restarting)) == 8
+    say(restarting, status())
+    time.sleep(0.2)
     restarting.fail.write_text("")
     assert post(restarting, b'{"runId":7}', FLAT) == (504, {"sent": True, "result": "no answer",
                                                             "reason": "exit status 3, no output"})
@@ -1571,6 +1575,8 @@ def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_an
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED                      # may be asked for again
     assert len(words(restarting)) == 9
 
+    say(restarting, status())
+    time.sleep(0.2)
     assert post(restarting, b'{"runId":6}', NOISE) == refused(409, "run 6 is not the current run")
     assert post(restarting, b'{"runId":7,"classifier":2}', KILL) == refused(409, "classifier 2 is not the current classifier")
     say(restarting, status(classifier=0))
