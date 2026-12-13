@@ -106,9 +106,18 @@ exporter writes; runs `pytest` over `tests/`.
 Time on the recorded machine (host time on a laptop, not a guest time): 1 min 38 s for the
 first run in a fresh clone, of which `pytest` took 69 s.
 
-Known: one test of `tests/test_bridge.py` depends on the host's speed and failed in 1 of 20
-runs of `make check-host` on the recorded machine. A red there is not a pass; keep
-`build/check/host.log` and run again.
+Known and repaired: two tests of `tests/test_bridge.py` failed now and then. One spent the
+1000 ms a supervisor status stays fresh on its own file writes between the status and the
+request, and failed when the disk was slow (12 of 300 runs under a disk-write load, 0 of 867
+without). The other waited for a state of the replay stream that lasts about 10 ms. Both wait
+now for a state that stays; after that, 20 of 20 runs of `make check-host` passed on the
+recorded machine. A red there is still not a pass; keep `build/check/host.log` and run again.
+
+On WSL2: if tests of `tests/test_bridge.py` fail now and then and their waits run long, the
+wall clock may be stepping against the monotonic clock (seen on the recorded machine: about
+1.6 s back every 32 s; the Python in use timed its lock waits by the wall clock). Check with
+`journalctl -b | grep -c "Clock change detected"`, twice, a minute apart. On the recorded
+machine the count stood still (49) while a 70 s comparison of the two clocks showed no step.
 
 ## Guest check
 

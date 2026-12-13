@@ -989,6 +989,26 @@ def say(running, *lines):
     running.proc.stdin.flush()
 
 
+def fresh(running, **over):
+    """The launcher says one status line, and this returns once the bridge has taken it: a page
+    client has been sent a frame that carries it. The line is told apart by its count of refused
+    commands, a new number at each call. A request that needs a fresh status follows this call
+    directly, with no file written and no command run in between: the status may be 1000 ms old
+    at most, and that time is not the test's to spend on the disk."""
+    if not hasattr(running, "watch"):       # frames carry a status only once a telemetry line was taken
+        sender = running.sender()
+        time.sleep(0.1)                     # the bridge has taken the telemetry connection
+        running.watch, running.said = running.page(), 0
+        assert running.watch.wait_for(lambda: running.watch.head is not None)
+        send(sender, line(1))
+        assert running.watch.wait_for(lambda: len(running.watch.frames()) > 0)
+    running.said += 1
+    said = running.said
+    say(running, status(refused=said, **over))
+    assert running.watch.wait_for(lambda: any((frame.get("sup") or {}).get("refused") == said
+                                              for frame in running.watch.frames()))
+
+
 lines_only = pytest.mark.parametrize("running", ["lines"], indirect=True)
 
 
@@ -1249,28 +1269,30 @@ def runs(running):
 
 def test_post_restart_sends_once_for_the_failed_current_run(restarting):
     assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "no fresh supervisor status"})
-    say(restarting, status(**FAILED))
-    time.sleep(0.2)
+    fresh(restarting, **FAILED)
     assert post(restarting, b'{"runId":6}') == (409, {"sent": False, "reason": "run 6 is not the current run"})
     assert runs(restarting) == 0
 
     restarting.fail.write_text("")
+    fresh(restarting, **FAILED)
     assert post(restarting, b'{"runId":7}') == (502, {"sent": False, "reason": "restart command failed"})
     restarting.fail.unlink()
     assert runs(restarting) == 0
     restarting.reject.write_text("run not failed")                  # the launcher's rejection, in its words
+    fresh(restarting, **FAILED)
     assert post(restarting, b'{"runId":7}') == (200, {"sent": True, "result": "rejected", "reason": "run not failed"})
     restarting.reject.unlink()
     restarting.ran.unlink()
     own = f"http://127.0.0.1:{restarting.http_port}"
+    fresh(restarting, **FAILED)
     assert post(restarting, b'{"runId":7}', Origin=own) == (202, {"sent": True, "reason": ""})
     assert restarting.ran.read_text() == "restart 7\n"       # the run id is the command's one added word
     assert runs(restarting) == 1
+    fresh(restarting, **FAILED)
     assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "restart already sent for run 7"})
     assert runs(restarting) == 1
 
-    say(restarting, status(runId=8))
-    time.sleep(0.2)
+    fresh(restarting, runId=8)
     assert post(restarting, b'{"runId":8}') == (409, {"sent": False, "reason": "run 8 is not failed"})
     assert post(restarting, b'{"runId":7}') == (409, {"sent": False, "reason": "run 7 is not the current run"})
 
@@ -1300,8 +1322,7 @@ def test_post_restart_with_a_bad_body_or_a_foreign_origin_runs_nothing(restartin
 
 
 def test_post_restart_through_a_forwarded_port_of_this_machine_is_sent(restarting):
-    say(restarting, status(**FAILED))
-    time.sleep(0.2)
+    fresh(restarting, **FAILED)
     forwarded = f"127.0.0.1:{restarting.http_port + 1}"                # what the browser used; Host says so
     assert post(restarting, b'{"runId":7}', Origin="http://" + forwarded,
                 Host=forwarded) == (202, {"sent": True, "reason": ""})
@@ -1326,12 +1347,10 @@ def test_restart_command_gets_none_of_the_launchers_lines(tmp_path):
     try:
         first, second = proc.stdout.readline().split(), proc.stdout.readline().split()
         run = Running(proc, int(first[1].rsplit(":", 1)[1]), int(second[1].split(":")[2].split("/")[0]))
-        say(run, status(**FAILED))
-        time.sleep(0.2)
+        fresh(run, **FAILED)
         assert post(run, b'{"runId":7}')[0] == 202
         assert got.read_bytes() == b""
-        say(run, status(runId=8))
-        time.sleep(0.2)
+        fresh(run, runId=8)
         assert post(run, b'{"runId":8}')[1]["reason"] == "run 8 is not failed"     # the stream is still read
     finally:
         proc.kill()
@@ -1543,47 +1562,48 @@ def words(running):
 
 def test_post_fault_runs_the_command_with_the_bridges_own_words_and_gives_its_answer(restarting):
     assert post(restarting, b'{"runId":7}', NOISE) == refused(409, "no fresh supervisor status")
-    say(restarting, status())
-    time.sleep(0.2)
     own = f"http://127.0.0.1:{restarting.http_port}"
+    fresh(restarting)
     assert post(restarting, BOTH, KILL, Origin=own) == ACCEPTED
+    fresh(restarting)
     assert post(restarting, b'{"classifier":1,"runId":7}', FREEZE) == ACCEPTED
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', NOISE) == ACCEPTED
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLOOD) == ACCEPTED
     assert words(restarting) == ["fault kill-classifier 7 1", "fault freeze-classifier 7 1", "fault noise 7",
                                  "fault flatline 7", "fault flood 7"]
 
-    say(restarting, status())
-    time.sleep(0.2)
     restarting.reject.write_text("sensor fault active")
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', NOISE) == (200, {"sent": True, "result": "rejected",
                                                              "reason": "sensor fault active"})
     restarting.reject.write_text("words this bridge has never seen")
+    fresh(restarting)
     assert post(restarting, BOTH, KILL)[1]["reason"] == "words this bridge has never seen"
     restarting.reject.write_text("load active")
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLOOD) == (200, {"sent": True, "result": "rejected",
                                                              "reason": "load active"})
     restarting.reject.unlink()
     assert len(words(restarting)) == 8
-    say(restarting, status())
-    time.sleep(0.2)
     restarting.fail.write_text("")
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLAT) == (504, {"sent": True, "result": "no answer",
                                                             "reason": "exit status 3, no output"})
     restarting.fail.unlink()
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED                      # may be asked for again
     assert len(words(restarting)) == 9
 
-    say(restarting, status())
-    time.sleep(0.2)
+    fresh(restarting)
     assert post(restarting, b'{"runId":6}', NOISE) == refused(409, "run 6 is not the current run")
     assert post(restarting, b'{"runId":7,"classifier":2}', KILL) == refused(409, "classifier 2 is not the current classifier")
-    say(restarting, status(classifier=0))
-    time.sleep(0.2)
+    fresh(restarting, classifier=0)
     assert post(restarting, BOTH, FREEZE) == refused(409, "no classifier")
-    say(restarting, status(**FAILED))
-    time.sleep(0.2)
+    fresh(restarting, **FAILED)
     assert post(restarting, b'{"runId":7}', NOISE) == refused(409, "run 7 is not running")
     assert post(restarting, b'{"runId":7}', FLOOD) == refused(409, "run 7 is not running")
     say(restarting, status())
@@ -1644,13 +1664,13 @@ def test_post_fault_without_a_fault_command_has_no_control_route(running):
 def test_a_second_fault_while_one_waits_is_refused_and_page_clients_add_no_command_run(restarting):
     """One open request for the whole bridge; a page client that connects, a second one, and a
     stream closed and opened again send nothing."""
-    say(restarting, status())
-    time.sleep(0.2)
     restarting.slow.write_text("1.5")
+    fresh(restarting)
     answers = []
     first = threading.Thread(target=lambda: answers.append(post(restarting, b'{"runId":7}', NOISE)))
     first.start()
     time.sleep(0.5)                                                 # the first command is sleeping
+    fresh(restarting)
     waiting = refused(409, "another request is waiting for its answer")
     assert post(restarting, b'{"runId":7}', FLAT) == waiting
     assert post(restarting, BOTH, KILL) == waiting
@@ -1665,8 +1685,7 @@ def test_a_second_fault_while_one_waits_is_refused_and_page_clients_add_no_comma
     late = restarting.page()                                        # and after the answer
     time.sleep(0.5)
     assert words(restarting) == ["fault noise 7"]                   # none of them ran anything
-    say(restarting, status())
-    time.sleep(0.2)
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED       # released: the next one passes
     assert words(restarting) == ["fault noise 7", "fault flatline 7"]
     for page in (two, again, late):
@@ -1674,19 +1693,18 @@ def test_a_second_fault_while_one_waits_is_refused_and_page_clients_add_no_comma
 
 
 def test_a_client_that_goes_away_before_the_answer_releases_the_open_request(restarting):
-    say(restarting, status())
-    time.sleep(0.2)
     restarting.slow.write_text("1.0")
+    fresh(restarting)
     conn = http.client.HTTPConnection("127.0.0.1", restarting.http_port, timeout=10)
     conn.request("POST", NOISE, body=b'{"runId":7}')
     time.sleep(0.3)
     conn.sock.close()                                               # gone before the answer
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLAT) == refused(409, "another request is waiting for its answer")
     time.sleep(1.2)                                                 # the command ended by itself
     restarting.slow.unlink()
-    say(restarting, status())
-    time.sleep(0.2)
     assert words(restarting) == ["fault noise 7"]                   # run once, not again
+    fresh(restarting)
     assert post(restarting, b'{"runId":7}', FLAT) == ACCEPTED
 
 
@@ -2094,11 +2112,18 @@ def test_round_trip_a_recorded_session_replays_to_a_page_and_takes_no_action(tmp
         assert first == ["replay", str(path)] and second[0] == "page"
         replay = Running(proc, None, int(second[1].split(":")[2].split("/")[0]))
         page = replay.page()
-        assert page.wait_for(lambda: len(page.frames()) == len(live_frames) and page.frames()[-1]["connected"] is False)
+        # The replay ends with its closing state, sent once after the last record. It is waited
+        # for, as the one state of the stream that stays: the moment at which the page holds
+        # exactly the recorded frames lasts only until the closing state follows (here about
+        # 10 ms after the last frame), too short to be met by asking again and again.
+        assert page.wait_for(lambda: any("recording" in frame for frame in page.frames()))
+        *replayed, closing = page.frames()
+        assert closing == {"v": 1, "connected": False, "replay": True, "recording": "ended", "recSkipped": 0}
+        assert len(replayed) == len(live_frames) and replayed[-1]["connected"] is False
         # The same frames, but a status age as recorded when the line was taken; the live
         # client's was read when its frame went out, up to one pacing interval later.
-        assert [ageless(frame) for frame in page.frames()] == [ageless({**frame, "replay": True}) for frame in live_frames]
-        for was, now in zip(live_frames, page.frames()):
+        assert [ageless(frame) for frame in replayed] == [ageless({**frame, "replay": True}) for frame in live_frames]
+        for was, now in zip(live_frames, replayed):
             if was.get("sup"):
                 assert 0 <= was["sup"]["ageMs"] - now["sup"]["ageMs"] <= 1000 * bridge.FRAME_MIN_S + 50
         assert page.batches() == live_batches
