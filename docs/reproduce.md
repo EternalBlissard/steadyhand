@@ -5,7 +5,8 @@ From `git clone` to a green check, in two halves:
 - **Host half**: the Lean proofs, the trace replay, the coverage check and the host tests.
   Needs no QNX. Proved from a clean clone (see [What was reproduced](#what-was-reproduced)).
 - **Guest half**: the scenarios and the model parity in a QNX 8.0 guest under QEMU. Needs your
-  own QNX SDP 8.0. Written from the scripts; **not yet proved from a clean clone**.
+  own QNX SDP 8.0. Proved from a clean clone on the development laptop, with the SDP already
+  installed there (see [What was reproduced](#what-was-reproduced)).
 
 This repository contains no QNX file: no SDP file, no built image, no QNX binary, no licence
 key. Without an SDP of your own only the host half runs. QNX builds and guest runs belong on
@@ -36,9 +37,10 @@ Notes:
 - `elan` fetches the pinned Lean version at the first `lake` call if it is not installed yet;
   that needs a network connection once. The Lean project has no outside package
   (`lean/lake-manifest.json` lists none), so nothing else is downloaded.
-- Without `torch` the four tests are skipped and the report says `591 passed` instead of
-  `595 passed`. This was tried for the `pytest` stage only, with `torch`, `modal`, `scipy` and
-  `pandas` made unimportable; the other stages of the host check import none of them.
+- Without `torch` the four tests are skipped and the report counts four fewer. This was tried
+  on 2026-12-11 for the `pytest` stage only (`591 passed` instead of the `595 passed` of that
+  day), with `torch`, `modal`, `scipy` and `pandas` made unimportable; the other stages of the
+  host check import none of them.
 - There is no `requirements.txt`; the table is the list.
 
 To see what a machine has:
@@ -89,11 +91,12 @@ make check-host
 Expected, two lines:
 
 ```
-host       PASS  595 passed, 294575 steps in 82 traces, 0 mismatches
+host       PASS  616 passed, 294575 steps in 82 traces, 0 mismatches
 check      PASS at <commit>
 ```
 
-The full output is in `build/check/host.log`. On a `FAIL` the report prints the log's last
+(616 is the count at commit `078170e`; it grows with the tests.) The full output is in
+`build/check/host.log`. On a `FAIL` the report prints the log's last
 five lines.
 
 What the host check does, in this order (`make test-host`): checks that the generated parameter
@@ -121,8 +124,9 @@ machine the count stood still (49) while a 70 s comparison of the two clocks sho
 
 ## Guest check
 
-**Not yet proved from a clean clone.** These are the commands the working checkout uses every
-day; that a clone reaches a green `make check` by this section alone is still to be shown.
+Proved from a clean clone with an image directory of its own (2026-12-14, see
+[What was reproduced](#what-was-reproduced)). Export `QNX_SDP` and `IMAGE_DIR` first if yours
+are not the defaults.
 
 ```
 qnx/build-image.sh
@@ -176,10 +180,11 @@ make check
 
 3. `make check` runs the host check, starts the guest if it is not up, cross-builds the
    programs, runs the scenarios in the guest and compares the model's scores in the guest with
-   Python. Expected (figures of 2026-12-11 on the recorded machine, commit `0bf3567`):
+   Python. Expected (figures of 2026-12-14 on the recorded machine, commit `078170e`, in the
+   clean clone):
 
    ```
-   host       PASS  595 passed, 294575 steps in 82 traces, 0 mismatches
+   host       PASS  616 passed, 294575 steps in 82 traces, 0 mismatches
    guest      up (already running)
    policy     already in force from boot (the image's policy; steadyhand.secpol, checksum <number>)
    target     PASS  scenario summary: 49 scenario(s), 0 failed check(s)
@@ -191,8 +196,9 @@ make check
    ```
 
    Full output: `build/check/target.log` and `build/check/parity.log`; per scenario under
-   `build/qnx/run/`. The guest part took about three and a half minutes there (QEMU guest on a
-   laptop with KVM; not a hardware figure).
+   `build/qnx/run/`. The guest part took about three and a half minutes on 2026-12-11; the
+   whole `make check` in the clean clone, first build included, took 6 min 7 s (QEMU guest on
+   a laptop with KVM; not a hardware figure).
 
 Only one guest can run at a time: the ports are fixed. `make guest-down` stops it.
 
@@ -218,7 +224,9 @@ make run
 Needs the guest half. It starts the pipeline in the guest and the bridge on the host and
 prints the page's address (`page http://127.0.0.1:<port>/?live=1`). Paste that address into a
 browser on the same machine; a click on it in an editor's terminal may open a forwarded port
-that shows no data. Ctrl-C stops both ends. Not proved from a clean clone either.
+that shows no data. Ctrl-C stops both ends. From the clean clone it was started once, the
+address answered and an interrupt stopped both ends; the page itself was not looked at there
+(see [What was reproduced](#what-was-reproduced)).
 `make run EMG=data/sample/replay_p18_wrist.emg` plays the five-trial file with the
 wrist-extension trial instead of the four-trial one (any replay file with its `.joins` file
 beside it).
@@ -238,19 +246,56 @@ needs no QNX, but there is no recording in the repository.
 
 ## What was reproduced
 
+Two runs, both on the laptop the project is developed on (Ubuntu 24.04.4 LTS under WSL2,
+versions as in the tables above). All guest figures are QEMU guest figures on that laptop, not
+hardware figures.
+
+### Host half, 2026-12-11
+
 | | |
 |---|---|
-| Date | 2026-12-11 |
 | What | a fresh `git clone --branch g4` from the remote into an empty directory, then `make check-host`, following the "Host check" section |
 | Commit | `f7f0925`, the commit before the one that added this document; the two differ only in this file and `README.md` |
 | Result | `host       PASS  595 passed, 294575 steps in 82 traces, 0 mismatches`, `check      PASS at f7f0925`; `git status --short` empty afterwards |
-| Machine | the laptop the project is developed on: Ubuntu 24.04.4 LTS under WSL2, versions as in the table above |
 | `free -m` before | swap 2 MB in use, 3175 MB available |
 
-What this shows and what it does not:
+### Guest half and demo, 2026-12-14
 
-- It shows that the repository is complete for the host half: nothing outside the tracked
-  files was needed, apart from the tools in the table.
-- It does not show a bare machine. Lean, the Python packages and everything else in the table
-  were already installed there; no installation step was carried out for this run.
-- The guest half and the demo were not run from the clone.
+| | |
+|---|---|
+| What | a fresh `git clone --branch g4` from the remote into an empty directory; `QNX_SDP` and `IMAGE_DIR` exported, `IMAGE_DIR` naming a directory that did not exist; then `qnx/build-image.sh`, `make guest-up`, `make check`, `make run`, following the "Guest check" and "Demo" sections and typing nothing else in the clone |
+| Commit | `078170e` (tree `691a8eb270114da6167a1e5cc67e63b5baa3dec3`). The commit that added this record differs from it only in this file and `README.md` |
+| Image | built by the clone in its own image directory in 7 s; the image directory of the daily work was not used: its guest was stopped before and a listing of its files (path, size, time) was the same afterwards |
+| Boot | `make guest-up` printed the two expected lines; the console showed the policy line, the self-test (`server: done, 4 messages, 8 timer pulses`) and `Startup complete` |
+| Result | the nine lines of the "Guest check" section, ending `target     PASS  scenario summary: 49 scenario(s), 0 failed check(s)`, `parity     PASS  388 + 34 + 34 windows in the guest agree with Python; largest score difference 2.9e-06 (limit 1e-05)`, `check      PASS at 078170e`; first attempt, 6 min 7 s; `git status --short` empty afterwards |
+| Same as the daily checkout | `make check` passed at `078170e` in the daily checkout too, on its own image. Equal in both: the commit, the tree, the SHA-256 of `common/model.h`, of `common/params.h` and of the compiled policy `build/secpol/steadyhand.bin`, and the checksum in the `policy` line (2395165573) |
+| Demo | `make run` printed `page http://127.0.0.1:8600/?live=1`; a request to that address was answered with status 200; run 1 started; an interrupt after 20 s stopped both ends (`launcher ... exit 0`); `/data/steadyhand-run/run.log` was there. No browser was opened: what the page shows was not looked at from the clone |
+| `free -m` before `make check` | swap 1075 MB in use, 3400 MB available; other programs were open on the laptop. Above the mark of the memory section; no stall was seen in this run |
+
+Found on the way and repaired: `qnx/build-image.sh` failed at once and without a message in an
+image directory that did not exist yet (it made `guest_key` there first, and `mkqnximage` then
+refused the directory as not empty). Repaired in `078170e`, the commit this run is recorded
+at; the directory of the failed attempt was kept and the run above used a new one.
+
+### The state before: tag `g3-passed`, 2026-12-14
+
+| | |
+|---|---|
+| What | a fresh `git clone --branch g3-passed` into an empty directory, an image directory of its own, then `qnx/build-image.sh`, `make guest-up`, `make check` |
+| Commit | `5195f94` (tree `c79a55496a97051ef668eccad1a5d0cea11bfa72`) |
+| One step beyond the tag's own files | the tag carries the script defect named above. So `mkqnximage --type=qemu --arch=x86_64 --noprompt` was run once by hand in the empty image directory before `qnx/build-image.sh` |
+| Result | `host       PASS  595 passed, 294575 steps in 82 traces, 0 mismatches`, `target     PASS  scenario summary: 49 scenario(s), 0 failed check(s)`, `check      PASS at 5195f94`; first attempt, 5 min 53 s; `git status --short` empty afterwards |
+| `free -m` before | swap 1517 MB in use, 3658 MB available |
+
+At that tag the image carries no policy; `make guest-up` pushes it (`policy     pushed
+(steadyhand.secpol, checksum 656605154); new ssh logins answer`).
+
+### What this shows and what it does not
+
+- It shows that the repository is complete for both halves: nothing outside the tracked
+  files was needed, apart from the tools in the tables and an installed QNX SDP 8.0.
+- It does not show a bare machine. The SDP, QEMU, Lean, the Python packages and everything
+  else in the tables were already installed there; no installation step was carried out for
+  these runs.
+- One laptop, with KVM. No other host and no run without KVM.
+- Each guest run is one run. The stalls of the memory section can still turn a run red.

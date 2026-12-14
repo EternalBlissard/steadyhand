@@ -63,9 +63,10 @@ make check             # host half, then the scenarios and the model parity in t
 ```
 
 What each needs, the lines to expect and what to do with a red are in
-[docs/reproduce.md](docs/reproduce.md). A fresh clone was shown to pass `make check-host` on
-the development laptop (2026-12-11); the guest half is written there but not yet shown from a
-clean clone. `make run` starts the demo and prints the page's address.
+[docs/reproduce.md](docs/reproduce.md). A fresh clone was shown to pass `make check-host`
+(2026-12-11) and, with an image it built itself, `make check` (2026-12-14) on the development
+laptop, where the SDP was already installed. `make run` starts the demo and prints the page's
+address.
 
 ## Architecture
 
