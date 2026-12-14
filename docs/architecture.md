@@ -18,7 +18,7 @@ security types in `qnx/image/secpol/steadyhand.secpol` ([security.md](security.m
 | classifier | `classifier/` | 10, CPU 1 | `sh_classifier_t`, user 2001 | Untrusted. Reads `/dev/emg`, scores each window with the exported model (`common/model.h`), sends one command per window. |
 | hand-sim | `hand-sim/` | 20, CPU 0; telemetry thread 5, CPU 0 | `sh_handsim_t`, root | Simulated hand and object: sends a force sample every 10 ms, moves its joints toward the targets in the reply. A second thread sends telemetry lines to the host; it takes nothing back. |
 | cpu-load | `load/` | 15, CPU 1 | `sh_load_t`, root | Only on a `flood` request: spins for 2000 ms above the classifier on the classifier's CPU, then ends itself. |
-| faultctl | `faultctl/` | its caller's | untyped, root | Client of the launcher's name: one request, one answer, exit. |
+| faultctl | `faultctl/` | its caller's | `sh_faultctl_t` (taken by itself), root | Client of the launcher's name: one request, one answer, exit. |
 | rogue | `fixtures/rogue.cpp` | 10, CPU 1 | `sh_classifier_t`, user 2001 | Only on a `rogue` request or in scenario `policy-denied`: tries four things the classifier's type and user are refused, prints one line each. |
 
 On the host:

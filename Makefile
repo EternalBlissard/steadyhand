@@ -188,9 +188,9 @@ build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp -lsecpol
 
-build/qnx/faultctl: faultctl/main.cpp launcher/control.h
+build/qnx/faultctl: faultctl/main.cpp launcher/control.h launcher/lifecycle.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp -lsecpol
 
 build/qnx/cpu-load: load/main.cpp launcher/control.h
 	mkdir -p build/qnx

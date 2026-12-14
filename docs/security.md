@@ -10,16 +10,17 @@ type, what the type may do and why. In short:
 
 | type | program | started by | rules of its own |
 |---|---|---|---|
-| `default` (type 0) | everything untyped: the guest's services, ssh logins, the scenario runner, the fixtures, `faultctl` | — | what a process may do without a policy; may become `sh_launcher_t` |
+| `default` (type 0) | everything untyped: the guest's services, ssh logins, the scenario runner, the fixtures | — | what a process may do without a policy; may become `sh_launcher_t` or `sh_faultctl_t` |
 | `sh_launcher_t` | `launcher` | itself, at start | start the five types below; attach the name `steadyhand/launcher`; connect to the supervisor's channel and to emg-resmgr's; for the non-root classifier: start a process as user and group 2001 only, read the memory of a process of user 2001 only, give a file to another user (any user), send signals 0, 9 and 23 to a process of another user (any user) |
 | `sh_supervisor_t` | `supervisor` | launcher | attach the name `steadyhand-supervisor` |
 | `sh_handsim_t` | `hand-sim` | launcher | connect to the supervisor's channel; io-sock's ability `network/jailroot` (the telemetry socket) |
 | `sh_resmgr_t` | `emg-resmgr` | launcher | attach the path `/dev/emg`; connect to the supervisor's channel |
 | `sh_classifier_t` | `classifier` | launcher | connect to emg-resmgr's channel and to the supervisor's |
 | `sh_load_t` | `cpu-load` | launcher | none |
+| `sh_faultctl_t` | `faultctl` | itself, before it opens the launcher's name | connect to the launcher's channel, nothing else (`secpolmonitor -apun` named nothing more beside an accepted `faultctl noise 1`) |
 
-The type names are also in `launcher/lifecycle.cpp` (`typeFor`, `kLauncherType`, `kLoadType`),
-with a host test per name.
+The type names are also in `launcher/lifecycle.cpp` and `lifecycle.h` (`typeFor`, `kLauncherType`,
+`kLoadType`, `kFaultctlType`), with a host test per name.
 
 ## Who may send the devctls of `/dev/emg`
 
@@ -167,8 +168,21 @@ run the typed pipeline; the other scenarios start their fixtures untyped, as bef
 Every fault is asked for with `faultctl <word> <runId> [<classifier>]`, a client of the
 launcher's control name (`launcher/control.h`). The launcher checks the request against the
 supervisor's newest status and its own record, answers `accepted` or `rejected: <reason>`,
-and only then acts; the caller names no program, pid, signal, length or seed. The six fault
-names of the plan, and what stands for each:
+and only then acts; the caller names no program, pid, signal, length or seed.
+
+Who may ask (T5hf, Dec 14). `faultctl` takes the type `sh_faultctl_t` itself before it opens
+the name; with no policy in force or the type refused it prints one line, sends nothing and
+exits 3. The kernel lets an untyped root process connect to the launcher without a rule, so
+the launcher compares: the type id the kernel puts into the message against the id of
+`sh_faultctl_t`, which it looks up in the policy file once, at its start (not found: nothing
+started, exit 1). A well-formed request from any other type is answered `rejected: caller's
+type is not faultctl's` (reason 13) before any other rule, and nothing is done. Every request
+line of the launcher names `pid <n> type <id>`. Scenario `launch-kill-recover` checks this:
+the six `faultctl` calls carry the policy file's id for `sh_faultctl_t` (7 in the QEMU guest),
+and a kill request for the current classifier that the untyped runner sends itself is
+refused with type 0, the pipeline unchanged. A message of the wrong size is rejected first,
+whatever the type. Through ssh (`qnx/run.sh restart`, `fault`) the answers and exit statuses
+are as before (by hand, Dec 14). The six fault names of the plan, and what stands for each:
 
 | plan's name | `faultctl` word | launcher action (`control.h`) | what the launcher does | scenario of its own | in `launch-all-faults` |
 |---|---|---|---|---|---|
@@ -216,8 +230,16 @@ new policy rule: it already starts a process of that type and user id (the class
   hand-sim's type (the launcher's start line says so), and to the supervisor's, emg-resmgr's
   and the load's, is claimed from the policy table (no connect rule), not tested. No scenario
   tries anything as another type.
-- **Any untyped process may open the launcher's control name** and send requests, as before
-  the policy (`launcher/control.h`). `faultctl` is untyped (no type decided for it).
+- **The type for `faultctl` does not keep out root.** Any untyped process may still open the
+  launcher's control name (the kernel needs no rule for it); the launcher refuses its request
+  by comparing type ids, not the kernel. And `default` may take `sh_faultctl_t` the way
+  `faultctl` does, or simply start `faultctl`: an untyped root process (an ssh login, the
+  scenario runner, a fixture) can therefore still ask for faults and a restart. What the type
+  keeps out is the pipeline's own types and an untyped sender that does not take the type.
+  That the kernel refuses `sh_faultctl_t` the supervisor's channel, emg-resmgr's and
+  `/dev/emg` is claimed from the policy table (no rule), not tested; no fixture runs as that
+  type. The launcher looks the type id up once: a policy pushed while it runs that numbers
+  the types differently is not noticed. `faultctl` has no user id of its own (root).
 - **The rogue request** starts a real process of the classifier's kind beside the pipeline. It
   is one more reader of `/dev/emg` for one hop, at the classifier's priority on the
   classifier's CPU; in `launch-all-faults` the mode did not change. It is not written to the
@@ -246,7 +268,8 @@ new policy rule: it already starts a process of that type and user id (the class
   between two root processes is not denied by types. `posix_spawn` cannot be taken from a type.
 - The rewind and the fault devctl of `/dev/emg` are refused by emg-resmgr's own comparison of
   type ids, not by the kernel. An untyped root process (the scenario runner, its fixtures,
-  `faultctl`, an ssh login) sends both. emg-resmgr looks the two type ids up once, at its
+  an ssh login) sends both. `faultctl` sends neither, and its type has no rule to connect to
+  emg-resmgr (from the table, not tested). emg-resmgr looks the two type ids up once, at its
   start: a policy pushed while it runs that numbers the types differently is not noticed.
   Of the refusals, the rewind refused to the classifier's type is a check in `make check`
   (`policy-denied`); the fault devctl's refusals and the other types' are shown by hand only.

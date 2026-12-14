@@ -11,7 +11,8 @@
 #                        --restart-command; the bridge adds the run id as one word it wrote
 #                        itself from a number. The id must be 1 to 10 digits, else exit 2 and
 #                        nothing is sent. Exit status is faultctl's: 0 accepted, 1 rejected,
-#                        3 no launcher or no answer (255: ssh failed). faultctl's one line
+#                        3 no policy or no type for faultctl, no launcher or no answer (255:
+#                        ssh failed). faultctl's one line
 #                        (accepted, or rejected: <reason>) is on stdout.
 #   qnx/run.sh fault <action> <runId> [<classifier>]
 #                        `faultctl <action> <runId> [<classifier>]` in the guest: one fault

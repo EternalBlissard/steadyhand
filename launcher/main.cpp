@@ -118,6 +118,9 @@
 // The classifier alone also gets a user id and group id of its own (launch::credFor) the same
 // way, named on its spawn line, and in an audit run its two record files are made here and
 // given to that user first (handOver): ids or files that cannot be set are a failed spawn too.
+// A control request is answered only to a caller whose message carries the type id of
+// sh_faultctl_t (launch::kFaultctlType), looked up in the policy file before the name is
+// attached; a policy without that type: one line, nothing started, exit 1 (launcher/control.h).
 //
 // Only the four fixed programs under -b and, on request, cpu-load and rogue are started, with arguments built here; nothing a
 // caller says selects a program or a pid. Only pids this process spawned are authorized or
@@ -221,6 +224,8 @@ struct Launcher {
     rcvid_t requestRcvid = -1;
     control::Request request{};
     int requestPid = 0;
+    std::uint32_t requestType = 0;    // the caller's type id, as the kernel put it into the message
+    std::uint32_t faultctlType = 0;   // id of launch::kFaultctlType in the policy (findFaultctlType)
 
     // -s only.
     bool lines = false;
@@ -640,8 +645,8 @@ void doReply(Launcher& l, control::Reason reason) {
     } else {
         snprintf(what, sizeof what, "%s run %u classifier %u", control::actionName(action), l.request.runId, l.request.classifier);
     }
-    if (accepted) say(l, "request: %s from pid %d: accepted", what, l.requestPid);
-    else say(l, "request: %s from pid %d: rejected: %s", what, l.requestPid, control::reasonText(reason));
+    if (accepted) say(l, "request: %s from pid %d type %u: accepted", what, l.requestPid, l.requestType);
+    else say(l, "request: %s from pid %d type %u: rejected: %s", what, l.requestPid, l.requestType, control::reasonText(reason));
 }
 
 // One open, one devctl, one close on /dev/emg; never a read. The outcome is one line.
@@ -775,14 +780,22 @@ void takeRequest(Launcher& l, std::uint64_t limitMs) {
         return;
     }
     if (static_cast<std::size_t>(info.msglen) != sizeof(control::Request) || in.type != control::kRequestType) {
-        say(l, "request: rejected: not a control request (%d byte(s), type 0x%04x) from pid %d",
-            static_cast<int>(info.msglen), static_cast<unsigned>(in.type), static_cast<int>(info.pid));
+        say(l, "request: rejected: not a control request (%d byte(s), type 0x%04x) from pid %d type %u",
+            static_cast<int>(info.msglen), static_cast<unsigned>(in.type), static_cast<int>(info.pid),
+            static_cast<unsigned>(info.type_id));
         MsgError(rcvid, EINVAL);
         return;
     }
     l.requestRcvid = rcvid;
     l.request = in.request;
     l.requestPid = static_cast<int>(info.pid);
+    l.requestType = info.type_id;
+    // Who may ask comes before what is asked: only a caller of faultctl's type gets a verdict
+    // on its request (launcher/control.h, "Who can open this name").
+    if (const control::Reason who = launch::callerVerdict(info.type_id, l.faultctlType); who != control::Reason::None) {
+        doReply(l, who);
+        return;
+    }
     if (!control::knownAction(in.request.action)) {
         doReply(l, control::Reason::UnknownAction);
         return;
@@ -1046,6 +1059,25 @@ bool takeOwnType(Launcher& l) {
     return true;
 }
 
+// The id of faultctl's type in the policy in force, read once from the policy file
+// (/proc/boot/secpol.bin, the only place libsecpol reads type names from). A request is
+// answered only to a caller whose message carries this id (takeRequest). False, after one
+// line: the policy has no such type, so no caller could be told from another.
+bool findFaultctlType(Launcher& l) {
+    std::uint32_t id = SECPOL_INVALID_TYPE;
+    if (secpol_file_t* policy = secpol_open(nullptr, 0); policy != nullptr) {
+        id = secpol_get_type_id(policy, launch::kFaultctlType);
+        secpol_close(policy);
+    }
+    if (id == SECPOL_INVALID_TYPE) {
+        say(l, "policy: the policy file has no type %s, the only one a control request is answered to: nothing started",
+            launch::kFaultctlType);
+        return false;
+    }
+    l.faultctlType = id;
+    return true;
+}
+
 int usage() {
     fprintf(stderr, "usage: launcher -b <bin dir> -f <file.emg> [-j <joins>] [-o <prefix>] [-c <ms>] [-z <ms>] [-t <ipv4>:<port>] "
                     "[-s [-l <file>]] [-k <record>]\n"
@@ -1230,6 +1262,7 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(control::kSensorFaultCountedMs));
 
     if (!takeOwnType(l)) leave(l, 1, "no type for the launcher");
+    if (!findFaultctlType(l)) leave(l, 1, "no type for faultctl");
     if (!applyOwnScheduling(l)) leave(l, 1, "the scheduling table cannot be applied: nothing started");
 
     // The control channel, before anything is started: a second launcher cannot take the name.
@@ -1238,8 +1271,8 @@ int main(int argc, char** argv) {
         say(l, "control: cannot attach the name %s: %s", control::kLauncherName, strerror(errno));
         leave(l, 1, "no control channel");
     }
-    say(l, "control: requests on the name %s; refused by the kernel to the classifier's and hand-sim's types; any untyped process may open it",
-        control::kLauncherName);
+    say(l, "control: requests on the name %s; refused by the kernel to the classifier's and hand-sim's types; answered only to a caller of type %s (id %u)",
+        control::kLauncherName, launch::kFaultctlType, l.faultctlType);
     signal(SIGUSR1, SIG_IGN);
     say(l, "SIGUSR1 is ignored");
 

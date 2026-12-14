@@ -267,8 +267,9 @@ All figures are QEMU guest times on a laptop, as seen in the runs named; none is
 - A launcher killed during a classifier freeze leaves the classifier stopped until the next
   launcher's cleanup; a killed launcher leaves a running CPU load or rogue to end by itself.
 - Security policy: one type's denials are shown (the classifier's, scenario `policy-denied`);
-  any untyped root process in the guest, `faultctl` included, can still ask the launcher for
-  faults and a restart. The full list is in [docs/security.md](docs/security.md), "Not shown,
+  the launcher answers a fault or restart request only to a caller of `faultctl`'s own type,
+  but any untyped root process in the guest can take that type or start `faultctl`, so it can
+  still ask. The full list is in [docs/security.md](docs/security.md), "Not shown,
   and limits".
 
 **The QEMU setup, the bridge and the page**

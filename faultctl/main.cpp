@@ -17,16 +17,27 @@
 // whose target pid and name are the launcher's (launcher/control.h). The action comes from the fixed table below, and a number
 // is at most 10 decimal digits and fits 32 bits. Anything else: usage, exit 2.
 //
-// Exit status: 0 accepted, 1 rejected, 2 usage, 3 no launcher or no answer within 1 s.
+// Security policy (qnx/image/secpol/steadyhand.secpol, docs/security.md). After its arguments
+// are read and before it opens the launcher's name, this program takes the type
+// launch::kFaultctlType (sh_faultctl_t) itself, as the launcher takes its own. The launcher
+// answers a request only to a caller of that type (launcher/control.h). With no policy in
+// force, or one that does not let this process take the type, it says so in one line and
+// sends nothing: exit 3. The type may connect to the launcher's channel and to no other
+// process of the pipeline.
+//
+// Exit status: 0 accepted, 1 rejected, 2 usage, 3 no policy or no type for faultctl, no
+// launcher, or no answer within 1 s.
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
+#include <secpol/secpol.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
 
 #include "../launcher/control.h"
+#include "../launcher/lifecycle.h"
 
 using namespace steadyhand;
 
@@ -87,6 +98,17 @@ int main(int argc, char** argv) {
     control::Request request{control::kRequestType, static_cast<std::uint16_t>(entry->action), 0, 0};
     if (!number(argv[2], request.runId)) return usage();
     if (entry->numbers == 2 && !number(argv[3], request.classifier)) return usage();
+
+    std::uint32_t policy = SECPOL_POLICY_ID_NO_POLICY;
+    if (secpol_get_policy_id(&policy) != 0 || policy == SECPOL_POLICY_ID_NO_POLICY) {
+        printf("no type: no security policy is in force in this guest: nothing sent\n");
+        return 3;
+    }
+    if (secpol_transition_type(nullptr, launch::kFaultctlType, SECPOL_TYPE_NAME) != 0) {
+        printf("no type: cannot take the type %s under policy id %u: %s: nothing sent\n", launch::kFaultctlType, policy,
+               strerror(errno));
+        return 3;
+    }
 
     const int coid = name_open(control::kLauncherName, 0);
     if (coid == -1) {
