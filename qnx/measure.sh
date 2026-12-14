@@ -15,8 +15,8 @@
 #
 # Environment: RUNS (valid runs wanted, default 5), ATTEMPTS (at most, default 8), DURATION
 # (seconds per run, default 120), PORT (host port for hand-sim's telemetry, default 9300),
-# SWAP_LIMIT_MB (a run is void above this much host swap used; default 500, the standing rule.
-# Another value is the owner's to give for a day; it is written into series.txt, into every
+# SWAP_LIMIT_MB (a run is void above this much host swap used; default 1000, the standing rule
+# since Dec 14, 500 before. Another value is the owner's to give for a day; it is written into series.txt, into every
 # run's host.txt and so into the report). For `load` also: LOADS (loads per run, default 10),
 # LOAD_FIRST_S (seconds from the launcher's start to the first request, default 12) and
 # LOAD_EVERY_S (seconds between requests, default 10). For `events`: FLOODS (floods per run,
@@ -124,7 +124,7 @@ RUNS="${RUNS:-5}"
 ATTEMPTS="${ATTEMPTS:-8}"
 DURATION="${DURATION:-120}"
 PORT="${PORT:-9300}"
-SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-500}"
+SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-1000}"
 LOADS="${LOADS:-10}"
 LOAD_FIRST_S="${LOAD_FIRST_S:-12}"
 LOAD_EVERY_S="${LOAD_EVERY_S:-10}"

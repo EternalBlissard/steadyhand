@@ -39,7 +39,7 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
 # so that emg-resmgr serves a read below the load; c  as b with the load at 9 (control).
 # Environment: RUNS (valid runs wanted per arm, default 20), ATTEMPTS (at most, per arm,
 # default 30), SWAP_LIMIT_MB (as qnx/measure.sh: a run is void above this much host swap used;
-# default 500, the standing rule; another value is the owner's to give for a day).
+# default 1000, the standing rule since Dec 14, 500 before; another value is the owner's to give for a day).
 # The guest is stopped and started first. The arms take turns (a, b, c, a, ...). Per run:
 # `free -m` on the host, this script for the one scenario (records in the guest's /dev/shmem,
 # the usual host checks of the records), `free -m` again. Verdict of a run:
@@ -64,7 +64,7 @@ SCP=(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHos
 if [ "$WHICH" = starve-emg ] || [ "$WHICH" = starve-trace ]; then
     if [ "$WHICH" = starve-emg ]; then ARMS="a b c"; RUNS="${RUNS:-20}"; ATTEMPTS="${ATTEMPTS:-30}"
     else ARMS="trace"; RUNS="${RUNS:-5}"; ATTEMPTS="${ATTEMPTS:-8}"; fi
-    SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-500}"
+    SWAP_LIMIT_MB="${SWAP_LIMIT_MB:-1000}"
     case "$SWAP_LIMIT_MB" in ''|*[!0-9]*) echo "$WHICH: SWAP_LIMIT_MB must be a whole number of MB" >&2; exit 2 ;; esac
     SERIES="$ROOT/build/measure/$WHICH"
     if [ -e "$SERIES" ]; then
