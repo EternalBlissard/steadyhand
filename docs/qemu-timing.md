@@ -2099,8 +2099,11 @@ Dec 14, over all 5 valid runs (microseconds):
   `kDefaultRingHops` in place of 133. Receipt age at admission, 6.59 ms there, was 7.65 ms:
   100 / 7.65 = 13 times for `receiptMaxAgeMs`. The figures named for `forceMaxAgeMs`
   (29.36 ms and 35.16 ms, in the event-flood series) and for the command-to-application
-  delay (21.70 ms) are not exceeded. Whether a limit changes is the project owner's decision;
-  none was changed.
+  delay (21.70 ms) are not exceeded.
+- Decided by the project owner on 2026-12-14, after reading the figures above: the higher
+  largest values are taken as spread of the QEMU setup and recorded here; their cause is not
+  looked for. Every limit keeps its value. For the two rows named above the margins are now
+  68 times and 13 times; the tables of "Limits chosen" are left as they were written.
 
 ### Limits
 
