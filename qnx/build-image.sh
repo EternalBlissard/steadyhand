@@ -35,8 +35,9 @@ mkdir -p "$IMAGE_DIR"
 cd "$IMAGE_DIR"
 [ -f guest_key ] || ssh-keygen -q -t ed25519 -N '' -C qnx-guest-local -f guest_key
 
-# First run creates local/snippets; later runs reuse it.
-[ -d local/snippets ] || mkqnximage --type=qemu --arch=x86_64 --noprompt \
+# First run creates local/snippets; later runs reuse it. --force: the directory already holds
+# guest_key by then, and mkqnximage refuses to start an image in a directory that is not empty.
+[ -d local/snippets ] || mkqnximage --type=qemu --arch=x86_64 --noprompt --force \
     --ssh-ident="$IMAGE_DIR/guest_key.pub" >/dev/null
 
 sed "s|@QNX_DIR@|$QNX_DIR|g" "$QNX_DIR/image/system_files.custom.in" > local/snippets/system_files.custom
