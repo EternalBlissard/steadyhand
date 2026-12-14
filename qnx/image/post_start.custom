@@ -1,3 +1,17 @@
+# Push the project's security policy (docs/security.md): /proc/boot/steadyhand-secpol.sh, see
+# ifs_files.custom. Here and not earlier: pushed from the boot script before the services, the
+# system did not come up (2026-12-14: pci-server, the disk driver and the mounts failed, no
+# /system, no ssh). So the system's own services and sshd start before the policy, as they did
+# with the run-time push; everything started later, the self-test and every login included,
+# starts with the policy in force.
+#
+# mkqnximage's own script starts the USB driver after this snippet; under the policy that start
+# is refused ("type default failed to attach to path /dev/usb/io-usb-otg: no rule"). So the
+# driver is started here first, with the arguments of the stock line, and the guest runs the
+# same services as before; the stock start that follows then fails and changes nothing.
+io-usb-otg -d hcd-uhci -d hcd-ehci -d hcd-xhci
+waitfor /dev/usb/io-usb-otg 10
+ksh /proc/boot/steadyhand-secpol.sh
 # Boot self-test for the G0 custom image: message passing and a timer pulse.
 # Output goes to the serial console, which the host captures in output/qemu.out.
 echo "---> steadyhand G0 self-test"

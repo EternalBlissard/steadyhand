@@ -132,25 +132,40 @@ make check
 
 1. `qnx/build-image.sh` builds two small programs from `qnx/hello-msg/` with the SDP's
    compiler, makes `IMAGE_DIR/guest_key` if there is none, and builds a stock QEMU image with
-   the SDP's `mkqnximage`, plus those two programs and a boot self-test. It is needed once,
-   and again only when `qnx/image/post_start.custom`, `qnx/image/system_files.custom.in` or
-   `qnx/hello-msg/` change. The image
+   the SDP's `mkqnximage`, plus those two programs, a boot self-test, and the compiled
+   security policy with the SDP's `secpolpush`, pushed at boot. It is needed once, and again
+   when a file under `qnx/image/` or `qnx/hello-msg/` changes (after a change of the policy
+   source alone, `make guest-up` pushes the new policy over the image's until the next
+   rebuild). A rebuild replaces the guest's disk. Its last lines:
+
+   ```
+   policy: <number> <size> (checksum and size of /proc/boot/secpol.bin in this image)
+   ...
+   image: <IMAGE_DIR>/output/disk-qemu.vmdk
+   ```
+
+   The image
    description it writes into `IMAGE_DIR` names this clone's absolute path, so build the image
    from the clone you are going to use, or give each clone its own `IMAGE_DIR`.
 2. `make guest-up` starts the guest, waits until it answers over ssh, compiles the security
-   policy (`qnx/image/secpol/steadyhand.secpol`, see [security.md](security.md)) and pushes it
-   into the guest. The pushed policy is gone at every guest boot, and the launcher starts
-   nothing without it. Expected:
+   policy (`qnx/image/secpol/steadyhand.secpol`, see [security.md](security.md)) and compares
+   it with the one the guest pushed at its boot; the launcher starts nothing without a
+   policy. Expected:
 
    ```
    guest      up (started)
-   policy     pushed (steadyhand.secpol, checksum <number>); new ssh logins answer
+   policy     already in force from boot (the image's policy; steadyhand.secpol, checksum <number>)
    ```
+
+   If the policy source changed after the image was built, the second line is instead
+   `policy     pushed over the image's boot policy (checksum <number>) (steadyhand.secpol,
+   checksum <number>); new ssh logins answer; ...`.
 
    The guest's console is written to `IMAGE_DIR/output/qemu.out`. A good boot shows the
-   self-test there, and then the line the start script waits for:
+   policy line and the self-test there, and then the line the start script waits for:
 
    ```
+   ---> steadyhand security policy pushed at boot
    ---> steadyhand G0 self-test
    server: attached "steadyhand-hello", chid 1, timer 100 ms
    ...
@@ -166,7 +181,7 @@ make check
    ```
    host       PASS  595 passed, 294575 steps in 82 traces, 0 mismatches
    guest      up (already running)
-   policy     already in force (steadyhand.secpol, checksum <number>)
+   policy     already in force from boot (the image's policy; steadyhand.secpol, checksum <number>)
    target     PASS  scenario summary: 49 scenario(s), 0 failed check(s)
    model      41 log(s) agree with the Lean model, 0 with a mismatch or violation
    senders    42 log(s) agree with the fixtures' records, 0 disagree; dropped-line self-check 3/3

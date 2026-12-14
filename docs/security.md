@@ -73,20 +73,47 @@ What had to change for it (QEMU guest, Dec 11):
 
 ## How the policy gets into the guest
 
-The image has no policy and no `secpolpush` (it was built without them; a rebuild is a later
-task). `make guest-up`, and so `make check`, `make run` and the measure targets, calls
+The image carries the policy and pushes it at boot (since Dec 14; images built before that had
+none). `qnx/build-image.sh` compiles the source with the SDP's `secpolcompile -m` and places
+the result in the boot image as `/proc/boot/secpol.bin` (the only place libsecpol reads type
+names from), with the SDP's `secpolpush` beside it. `mkqnximage`'s own `--policy` and `--secpol`
+stay at `none` and `no`: no generated types, no type for any system service. The compiled
+policy lives in the image work directory, never in the repository.
+
+At boot, one snippet of ours (`qnx/image/post_start.custom`) runs after the system's services
+and sshd are started and before the self-test: it starts the USB driver, runs `secpolpush`,
+and, only if that succeeded, makes the mark `/proc/boot/steadyhand-secpol.boot` and prints
+`---> steadyhand security policy pushed at boot` on the console. A guest started by hand
+(`qnx/run-guest.sh start`) therefore has the policy in force; `launch-types` and
+`policy-denied` pass in it with no push (seen Dec 14, QEMU guest).
+
+Why not earlier, and why the USB driver is there: pushed from the boot script before the
+services, the system did not come up (Dec 14: pci-server, the disk driver and the mounts
+failed, no `/system`, no ssh; the cause in the policy was not looked for). And `mkqnximage`
+starts `io-usb-otg` after our snippet, where the policy refuses it (`type default failed to
+attach to path /dev/usb/io-usb-otg: no rule`); so the snippet starts it first with the stock
+arguments, and the stock start that follows fails and changes nothing. The guest runs the same
+23 processes as before the rebuild.
+
+`make guest-up`, and so `make check`, `make run` and the measure targets, still calls
 `qnx/secpol-push.sh` once the guest answers:
 
-1. the host compiles the source with the SDP's `secpolcompile -m` into
+1. the host compiles the source with the same `secpolcompile -m` call into
    `build/secpol/steadyhand.bin` (never committed);
-2. if the guest's `/proc/boot/secpol.bin` and the mark of a completed push both have that
-   file's checksum, nothing is done: "policy already in force";
-3. otherwise the policy and the SDP's `secpolpush` are copied to the guest's `/tmp`, the policy
-   is linked to `/proc/boot/secpol.bin` (`ln -sP`; the only place libsecpol reads type names
-   from) and pushed; a new ssh login must then answer.
+2. if the guest's `/proc/boot/secpol.bin` has that file's checksum and so has the boot mark, or
+   the mark of a completed push, nothing is done: "policy already in force from boot", or
+   "already in force, pushed earlier";
+3. otherwise the source has changed since the image was built (or the image has no policy):
+   both marks are removed, the policy and the SDP's `secpolpush` are copied to the guest's
+   `/tmp`, the policy is linked over `/proc/boot/secpol.bin` (`ln -sP`) and pushed; a new ssh
+   login must then answer. The line says what it was pushed over. Seen Dec 14 with one unused
+   type added to the source: pushed over the boot policy, logins answered, `launch-types`
+   passed after the source was put back and pushed again. A change of comments alone compiles
+   to the same bytes and pushes nothing.
 
-A failed push makes `make guest-up` fail. The pushed policy, the link and the mark are gone at
-the next boot; `make guest-up` pushes again. `make scenarios` alone does not push.
+A failed push makes `make guest-up` fail. A pushed policy, its link and its mark are gone at
+the next boot: the guest then has its image's policy again, and `make guest-up` pushes the
+changed source again until the image is rebuilt. `make scenarios` alone does not push.
 
 ## What the launcher does
 
@@ -223,8 +250,14 @@ new policy rule: it already starts a process of that type and user id (the class
   start: a policy pushed while it runs that numbers the types differently is not noticed.
   Of the refusals, the rewind refused to the classifier's type is a check in `make check`
   (`policy-denied`); the fault devctl's refusals and the other types' are shown by hand only.
-- The policy is pushed at run time, so a process started between boot and the push is untyped,
-  and a guest that was restarted by hand has no policy until `make guest-up`.
+- The policy is pushed at boot, but after the system's own services and sshd: those are
+  started without a policy in force (pushed before them, the system did not boot). They are
+  type `default` like every login and fixture; what differs for them is only that their start
+  was not subject to the policy. Everything started after the push, the pipeline included, is.
+  A guest restarted by hand has the policy its image was built with, which is the source's
+  only if the image was rebuilt after the last change; `make guest-up` compares and pushes.
+- The USB driver is started by our boot snippet because the stock start after the push is
+  refused; that refused start still happens at every boot. Nothing in the project uses USB.
 - The classifier's user id is shown to be set and to leave the pipeline working; what user
   2001 is refused is shown for a kill of hand-sim and for the 0700 file, nothing else.
   `iofunc/chown` and `signal` of the launcher's
