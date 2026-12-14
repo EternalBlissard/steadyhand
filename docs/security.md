@@ -240,6 +240,10 @@ new policy rule: it already starts a process of that type and user id (the class
   `/dev/emg` is claimed from the policy table (no rule), not tested; no fixture runs as that
   type. The launcher looks the type id up once: a policy pushed while it runs that numbers
   the types differently is not noticed. `faultctl` has no user id of its own (root).
+  Not run on a target, and for lack of time possibly never: `faultctl`'s exit 3 when no policy
+  is in force or the type is refused, and the launcher's exit 1 on a policy without the type
+  (two short branches each). The page's fault and restart buttons were not pressed after the
+  change; the two ssh routes they use (`qnx/run.sh restart`, `fault`) were tried by hand.
 - **The rogue request** starts a real process of the classifier's kind beside the pipeline. It
   is one more reader of `/dev/emg` for one hop, at the classifier's priority on the
   classifier's CPU; in `launch-all-faults` the mode did not change. It is not written to the
