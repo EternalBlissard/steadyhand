@@ -242,8 +242,10 @@ status:                                     ## branch, working tree, guest, last
 	@qnx/check.sh status
 
 # The demo: guest, launcher and bridge from one command (qnx/run.sh). This machine only.
-run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address
-	@qnx/run.sh start
+# EMG=<file.emg> names another replay file than data/sample/replay_p18.emg; its .joins file
+# lies beside it.
+run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address (EMG=<file.emg>: another replay file)
+	@qnx/run.sh start $(EMG)
 
 # Timing distributions of the unloaded real pipeline (qnx/measure.sh, docs/qemu-timing.md):
 # restarts the guest, five valid runs of 120 s, report written anew under build/measure/baseline/.

@@ -46,7 +46,8 @@ recording of participant 18.
 
 `replay_p18_wrist.emg`, `.joins` and `.json` are a second replay file, 25 s, for one target
 scenario only (`launch-wrist-respawn` in `fixtures/scenario.cpp`). The demo, `make run`, model
-parity and every other scenario play `replay_p18.emg`, which is unchanged. The second file is
+parity and every other scenario play `replay_p18.emg`, which is unchanged; the demo plays the
+second file only when it is named (`make run EMG=data/sample/replay_p18_wrist.emg`). The second file is
 the first one with a wrist-extension trial put in after hand close, so that the pipeline in the
 guest scores wrist-extension windows while a grip is held.
 

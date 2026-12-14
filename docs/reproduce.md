@@ -219,6 +219,9 @@ Needs the guest half. It starts the pipeline in the guest and the bridge on the 
 prints the page's address (`page http://127.0.0.1:<port>/?live=1`). Paste that address into a
 browser on the same machine; a click on it in an editor's terminal may open a forwarded port
 that shows no data. Ctrl-C stops both ends. Not proved from a clean clone either.
+`make run EMG=data/sample/replay_p18_wrist.emg` plays the five-trial file with the
+wrist-extension trial instead of the four-trial one (any replay file with its `.joins` file
+beside it).
 
 `make replay REC=<file>` shows a recording that `make run` wrote under `host/sessions/`; it
 needs no QNX, but there is no recording in the repository.

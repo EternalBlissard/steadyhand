@@ -320,8 +320,10 @@ The demo replays `data/sample/replay_p18.emg`, four GRABMyo trials (rest, hand o
 rest) spliced end to end and looped: participant 18 was chosen because its session 1 → session 2
 accuracy was the highest (0.992), and the file is a curated sequence, not naturally continuous
 EMG (see [data/sample/README.md](data/sample/README.md)). A second file,
-`data/sample/replay_p18_wrist.emg`, has a wrist-extension trial after hand close; only the target
-scenario `launch-wrist-respawn` plays it, the demo does not.
+`data/sample/replay_p18_wrist.emg`, has a wrist-extension trial after hand close; the target
+scenario `launch-wrist-respawn` plays it, and the demo does when it is named:
+`make run EMG=data/sample/replay_p18_wrist.emg` (any replay file with its `.joins` file beside
+it). `make run` alone plays the four-trial file.
 
 ## Target
 
