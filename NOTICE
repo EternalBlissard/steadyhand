@@ -5,15 +5,36 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 Third-party data
 ----------------
-Files under data/sample/ are derived from the GRABMyo dataset, used under the
-Creative Commons Attribution 4.0 International licence (CC BY 4.0):
+The files under data/sample/ and the generated file common/model.h are derived
+from the GRABMyo dataset, version 1.1.0, used under the Creative Commons
+Attribution 4.0 International Public License (CC BY 4.0,
+https://creativecommons.org/licenses/by/4.0/legalcode):
 
-  Pradhan, A., He, J., and Jiang, N. "Gesture Recognition and Biometrics
-  ElectroMyogram (GRABMyo)". PhysioNet. https://physionet.org/content/grabmyo/
+  Jiang, N., Pradhan, A., & He, J. (2024). Gesture Recognition and Biometrics
+  ElectroMyogram (GRABMyo) (version 1.1.0). PhysioNet. RRID:SCR_007345.
+  https://doi.org/10.13026/89dm-f662
 
-The samples were converted to the project's .emg format (channel subset,
-int16 scaling). The full dataset is not redistributed here;
-ml/fetch_grabmyo.sh downloads it from PhysioNet.
+  Pradhan, A., He, J. & Jiang, N. Multi-day dataset of forearm and wrist
+  electromyogram for hand gesture recognition and biometrics. Sci Data 9, 733
+  (2022). https://doi.org/10.1038/s41597-022-01836-y
+
+  Pollard, T., Moody, B. E., Lehman, L. H., Gow, B. J., Fernandes, C., Xie, C.,
+  Johnson, A., Mark, R. G., & Heldt, T. (2026). PhysioNet as a global platform
+  for biomedical research. Nature Health, 1(8), 792-795.
+  https://doi.org/10.1038/s44360-026-00096-z
+
+Changes made:
+- data/sample/replay_p18.emg and replay_p18_wrist.emg: whole 5 s trials of
+  participant 18, session 2, were selected, reduced to 8 channels, scaled to
+  int16 in the project's .emg format, and laid end to end. The .joins and
+  .json files beside them say where each trial starts and where it came from;
+  data/sample/README.md gives the selection.
+- common/model.h: normalisation constants and weights of a classifier trained
+  on session 1 of participant 18 (ml/export_model.py). It contains no samples.
+
+The dataset's authors do not endorse this project. The full dataset is not
+redistributed here; ml/fetch_grabmyo.sh downloads it from PhysioNet. The files
+under data/sample/ are not covered by the Apache licence above.
 
 Third-party fonts
 -----------------
