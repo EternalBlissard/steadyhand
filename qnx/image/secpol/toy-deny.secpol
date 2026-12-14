@@ -1,0 +1,46 @@
+# Second toy policy for the T5h probe (step 1c), not the project's policy: toy.secpol plus
+# two things toy.secpol does not show. Pushed over toy.secpol in the running guest (both are
+# compiled `secpolcompile -m`, so a later one replaces an earlier one); gone at the next boot.
+# Findings: docs/qnx-feature-check.md, row "Security policy pushed into the running guest".
+#
+# | type          | difference from toy.secpol                                                  |
+# |---------------|-----------------------------------------------------------------------------|
+# | toy_actor_t   | `-spawn`: an attempt to take away an ability every type has without a rule; |
+# |               | compiles, has no effect (SPAWN stays allowed, posix_spawn succeeds)         |
+# | toy_closed_t  | new: secpol_target under the name toy_closed; no type, `default` included,  |
+# |               | has a rule to connect to its channel                                        |
+
+type default;
+type toy_target_t;
+type toy_actor_t;
+type toy_closed_t;
+
+allow default self:ability {
+    default_priv
+    nonroot_priv
+    settypeid:toy_target_t,toy_actor_t,toy_closed_t
+};
+allow_attach default /...;
+allow_link default /...;
+allow default toy_target_t:channel connect;
+# sshd-auth, once a policy is in force, asks the policy file for the type derived from its
+# own type and the name `privsep`, and ends the login when there is none.
+derive_type default privsep default;
+
+allow toy_target_t self:ability {
+    nonroot
+    pathspace
+    public_channel
+};
+allow_attach toy_target_t /dev/name/local/toy_target;
+
+allow toy_actor_t toy_target_t:channel connect;
+allow toy_actor_t self:ability {
+    -spawn
+};
+
+allow toy_closed_t self:ability {
+    pathspace
+    public_channel
+};
+allow_attach toy_closed_t /dev/name/local/toy_closed;

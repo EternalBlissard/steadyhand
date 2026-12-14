@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check one `.windows` file written by classifier/main.cpp against the rules for its windows.
 
-    check_classifier.py [--sent <file>.sent] [--flat-range A:B]... [--min-overruns N]
+    check_classifier.py [--sent <file>.sent] [--flat-range A:B]... [--flat-hops A:B]... [--min-overruns N]
                         [--min-segments N] [--min-held N] [--rate HZ] <file.windows>
 
 Lines of the file:
@@ -26,8 +26,10 @@ Rules (b(k) = floor(k * rate * 50 / 1000)):
   6. `sent` lines carry seq 1, 2, 3, ... without a hole, a class, a Q15 confidence and a
      gesture; `flat` lines carry none of the four.
   7. A `flat` line is allowed only for a window whose source range lies inside one --flat-range
-     (file positions, end exclusive), and every window inside one must be `flat`. Without
-     --flat-range no `flat` line is accepted.
+     (file positions, end exclusive) or whose four hops lie inside one --flat-hops (hop
+     numbers of the stream, both ends included: for a replay that has wrapped, where a file
+     position no longer names one moment), and every window inside one must be `flat`.
+     Without either no `flat` line is accepted.
   8. With --sent: the `S` lines of that file are the seq numbers of the `sent` lines, in order.
      The classifier writes `W` before `S` and is killed, so the last `sent` line may have no `S`.
   9. Over the `sent` lines in order, gesture is the mapping of classifier/hold.h applied to
@@ -92,7 +94,7 @@ def read_sent(path):
     return seqs
 
 
-def check(path, rate, flat_ranges, sent_path):
+def check(path, rate, flat_ranges, sent_path, flat_hops=()):
     lines = complete_lines(path)
     if not lines or not lines[0].startswith("O "):
         raise Bad("the first line is not an `O` line")
@@ -167,7 +169,8 @@ def check(path, rate, flat_ranges, sent_path):
                     raise Bad(f"line {no}: window starts at hop {first} after one that started at hop "
                               f"{last_w[0]}: hops are not contiguous")
                 exact = None
-                inside = any(a <= source and source + n_samples <= b for a, b in flat_ranges)
+                inside = (any(a <= source and source + n_samples <= b for a, b in flat_ranges) or
+                          any(a <= first and last <= b for a, b in flat_hops))
                 if f[6] == "sent":
                     model_class, confidence, seq, gesture = int(f[7]), int(f[8]), int(f[9]), int(f[11])
                     if model_class < 0 or not 0 <= confidence <= Q15_MAX:
@@ -215,6 +218,7 @@ def main():
     ap.add_argument("windows")
     ap.add_argument("--sent")
     ap.add_argument("--flat-range", action="append", default=[])
+    ap.add_argument("--flat-hops", action="append", default=[])
     ap.add_argument("--min-overruns", type=int, default=0)
     ap.add_argument("--min-segments", type=int, default=0)
     ap.add_argument("--min-held", type=int, default=0)
@@ -222,15 +226,16 @@ def main():
     args = ap.parse_args()
     name = os.path.basename(args.windows)
     try:
-        ranges = []
-        for r in args.flat_range:
-            a, _, b = r.partition(":")
-            ranges.append((int(a), int(b)))
+        ranges, hops = [], []
+        for given, into in ((args.flat_range, ranges), (args.flat_hops, hops)):
+            for r in given:
+                a, _, b = r.partition(":")
+                into.append((int(a), int(b)))
     except ValueError:
-        print(f"windows BAD  {name}: --flat-range needs A:B")
+        print(f"windows BAD  {name}: --flat-range and --flat-hops need A:B")
         return 2
     try:
-        c = check(args.windows, args.rate, ranges, args.sent)
+        c = check(args.windows, args.rate, ranges, args.sent, hops)
         if c["overrun"] < args.min_overruns:
             raise Bad(f"{c['overrun']} overrun gap(s), at least {args.min_overruns} expected")
         if c["segment"] < args.min_segments:

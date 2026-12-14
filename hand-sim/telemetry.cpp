@@ -1,5 +1,7 @@
 #include "telemetry.h"
 
+#include "../common/sched.h"
+
 #include <cerrno>
 #include <cinttypes>
 #include <cstdio>
@@ -8,6 +10,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sched.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -114,12 +117,14 @@ int connectTo(const Target& t) {
     if (fd == -1) return -1;
     const timeval limit{kSendTimeoutMs / 1000, static_cast<suseconds_t>((kSendTimeoutMs % 1000) * 1000)};
     const int space = kSendBufferBytes;
+    const int now = 1;  // each line leaves at once: no waiting for the listener's acknowledgement
     sockaddr_in to{};
     to.sin_family = AF_INET;
     to.sin_port = htons(t.port);
     std::memcpy(&to.sin_addr, t.ip, 4);
     if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) == -1 ||
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &space, sizeof space) == -1 ||
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &now, sizeof now) == -1 ||
         connect(fd, reinterpret_cast<const sockaddr*>(&to), sizeof to) == -1 || shutdown(fd, SHUT_RD) == -1) {
         const int error = errno;
         close(fd);
@@ -181,15 +186,12 @@ bool startTelemetry(Slot& slot, const Target& target) {
 
     pthread_attr_t attr;
     if (pthread_attr_init(&attr) != 0) return false;
-    int policy = 0;
+    // Its own policy and priority, from the table (common/sched.h), whatever the caller runs at.
     sched_param param{};
-    bool ok = pthread_getschedparam(pthread_self(), &policy, &param) == 0;
-    if (ok) {
-        if (param.sched_priority > sched_get_priority_min(policy)) --param.sched_priority;
-        ok = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0 &&
-             pthread_attr_setschedpolicy(&attr, policy) == 0 && pthread_attr_setschedparam(&attr, &param) == 0 &&
-             pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0;
-    }
+    param.sched_priority = sched::kTelemetry.priority;
+    bool ok = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) == 0 &&
+              pthread_attr_setschedpolicy(&attr, SCHED_FIFO) == 0 && pthread_attr_setschedparam(&attr, &param) == 0 &&
+              pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0;
     pthread_t id;
     ok = ok && pthread_create(&id, &attr, senderMain, &sender) == 0;
     pthread_attr_destroy(&attr);

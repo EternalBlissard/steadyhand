@@ -195,6 +195,19 @@ def test_flat_only_inside_a_flat_range(tmp_path):
     assert code == 1 and "not inside a flat range" in out, out
 
 
+def test_flat_windows_named_by_hops(tmp_path):
+    # Windows of hops 1..4 (sent), 2..5 and 3..6 (flat), 4..7 (sent): the flat ones by hop number.
+    rows = [["O", 0, 1], w(4, 1), w(5), w(6), w(7, 2)]
+    code, out = run(tmp_path, rows, "--flat-hops", "2:6")
+    assert code == 0 and "2 sent, 2 flat" in out, out
+    code, out = run(tmp_path, rows, "--flat-hops", "2:5")  # the window of hops 3..6 leaves it
+    assert code == 1 and "not inside a flat range" in out, out
+    code, out = run(tmp_path, rows, "--flat-hops", "1:6")  # the sent window of hops 1..4 is inside
+    assert code == 1 and "lies inside a flat range and was sent" in out, out
+    code, out = run(tmp_path, rows, "--flat-hops", "2")
+    assert code == 2 and "need A:B" in out, out
+
+
 def test_window_inside_a_flat_range_was_sent(tmp_path):
     rows = [["O", 0, 1], w(4, 1), w(5, 2), w(6), w(7, 3)]
     code, out = run(tmp_path, rows, "--flat-range", f"{b(1)}:{b(6)}")

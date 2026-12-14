@@ -90,7 +90,8 @@ struct Target {
 // "<a>.<b>.<c>.<d>:<port>", decimal, each address part 0..255, port 1..65535, nothing else.
 bool parseTarget(const char* text, Target& out);
 
-// Starts the sender, one scheduling priority below the caller. `slot` must outlive the
+// Starts the sender as a SCHED_FIFO thread at the telemetry priority of common/sched.h, whatever
+// the caller runs at; the thread inherits the caller's run mask. `slot` must outlive the
 // process's use of it (it is never stopped). False: no sender runs; the caller carries on.
 bool startTelemetry(Slot& slot, const Target& target);
 

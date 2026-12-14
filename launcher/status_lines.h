@@ -20,12 +20,16 @@
 //   @status {"v":1,"ms":N,"tickMs":N,"source":"RecordedEmg","runId":N,
 //            "run":"WaitingForForce|Running|Failed",
 //            "failReason":"None|ForceStale|ForceOrder|ForceTimestamp|ForceRange|ForceMalformed",
-//            "mode":"ACTIVE|HOLD_SAFE|RELAX_SAFE|RECOVERING","target":N,"refused":N,"held":N}
+//            "mode":"ACTIVE|HOLD_SAFE|RELAX_SAFE|RECOVERING","target":N,"refused":N,"held":N,
+//            "classifier":N}
 //
 //     ms       launcher time since its start when the reply came
 //     tickMs   the supervisor's tick period (common/params.h)
 //     refused  StatusReply.unauthorized
 //     held     loops in which the launcher skipped its event read (Handover::held)
+//     classifier  the number a kill or freeze request must name now: the newest classifier's
+//              (launcher/lifecycle.h, Lifecycle::classifiers); 0 while there is none (before
+//              the first, or between an end and the respawn). Unchanged during a freeze.
 //     A run, fail reason or mode outside its enum is written as "?".
 //
 //   @events {"v":1,"ms":N,"runId":N,"run":"...","more":true|false,
@@ -51,8 +55,8 @@ inline constexpr std::size_t kLineMax = 2048;  // the longest events line is 129
 // Both write the line with its '\n' and a closing 0 into buf and return the line's length
 // without the 0, or 0 when it does not fit into `size` bytes or (events) count is above
 // kEventBatchMax. Nothing usable is in buf then.
-std::size_t formatStatus(const msg::StatusReply& r, std::uint64_t ms, std::uint64_t held, char* buf,
-                         std::size_t size);
+std::size_t formatStatus(const msg::StatusReply& r, std::uint64_t ms, std::uint64_t held, std::uint32_t classifier,
+                         char* buf, std::size_t size);
 std::size_t formatEvents(const msg::EventsReply& r, std::uint64_t ms, char* buf, std::size_t size);
 
 // One side is the launcher's loop (putStatus, eventsReady, putEvents), the other the writer

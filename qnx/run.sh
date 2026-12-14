@@ -5,47 +5,92 @@
 #   qnx/run.sh start     start the guest if needed, copy the programs and the replay segment,
 #                        start the launcher over one ssh session and the bridge reading its
 #                        "@" lines; prints the page's address. Ctrl-C stops both ends.
-#   qnx/run.sh restart   SIGUSR1 to that launcher: one restart request. This is the bridge's
-#                        --restart-command; it takes no argument, and nothing a page sends
-#                        reaches it. Exit status is ssh's.
+#   qnx/run.sh restart <runId>
+#                        `faultctl restart <runId>` in the guest: one restart request for that
+#                        run, which the launcher accepts or rejects. This is the bridge's
+#                        --restart-command; the bridge adds the run id as one word it wrote
+#                        itself from a number. The id must be 1 to 10 digits, else exit 2 and
+#                        nothing is sent. Exit status is faultctl's: 0 accepted, 1 rejected,
+#                        3 no launcher or no answer (255: ssh failed). faultctl's one line
+#                        (accepted, or rejected: <reason>) is on stdout.
+#   qnx/run.sh fault <action> <runId> [<classifier>]
+#                        `faultctl <action> <runId> [<classifier>]` in the guest: one fault
+#                        request. This is the bridge's --fault-command. <action> is one of
+#                        kill-classifier, freeze-classifier (both with the classifier's
+#                        number), noise, flatline, flood, rogue (all four without); the
+#                        numbers 1 to 10 digits; else exit 2 and nothing is sent. Output and exit status as restart.
 #   qnx/run.sh stop      SIGTERM to that launcher: it stops the pipeline and exits. No
 #                        launcher is not an error.
 #
-# Guest directory: /data/home/root/steadyhand-run, apart from the scenarios' directory, so a
+# Guest directory: /data/steadyhand-run (not under root's home, which the classifier's user
+# id cannot pass: docs/security.md), apart from the scenarios' directory, so a
 # check and a demo run do not remove each other's files. There the launcher writes its pid to
 # launcher.pid (left in place; `start` asks whether that process is alive) and, with -l, its own
 # lines and everything its children print to run.log. Only "@" lines travel over ssh, so a
 # bridge that stops reading holds up the launcher's writer thread and nothing else.
 #
+# The launcher is started with -k launcher.children, its record of the processes it started
+# (launcher/main.cpp). A launcher that was killed leaves its pipeline running; before the next
+# start, `launcher -K launcher.children` ends the processes that record lists and that are
+# still the recorded ones, and its lines are printed here. Only then is a supervisor that is
+# still running a reason to refuse: a check in progress, or a cleanup that did not succeed.
+#
 # A demo run: no -o, no records, no model-agreement claim (launcher/main.cpp).
+#
+# Every run is recorded by the bridge (host/bridge.py --record) to
+# host/sessions/<UTC date and time>.jsonl; `make replay REC=<file>` serves one to the page.
+# The files stay on this machine: git ignores the directory and no script removes them.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE_DIR="${IMAGE_DIR:-$HOME/qnx-img}"
-GUEST_DIR=/data/home/root/steadyhand-run
+GUEST_DIR=/data/steadyhand-run
 PID_FILE="$GUEST_DIR/launcher.pid"
 STOP_WAIT_S=10      # the launcher stops three children and waits for the supervisor
+COPY_TRIES=8        # see the copy below
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
-if [ $# -ne 1 ]; then
-    echo "usage: run.sh start|restart|stop" >&2
+usage() {
+    echo "usage: run.sh start|restart <runId>|fault <action> <runId> [<classifier>]|stop" >&2
     exit 2
-fi
+}
 
-case "$1" in
+case "${1:-}" in
 restart)
-    guest "kill -USR1 \$(cat $PID_FILE)"
+    [ $# -eq 2 ] || usage
+    [[ "$2" =~ ^[0-9]{1,10}$ ]] || usage
+    guest "cd $GUEST_DIR && ./faultctl restart $2"
+    exit $?
+    ;;
+fault)
+    # The action is matched here against the six names and written again from this script's
+    # own text; the numbers are digits only. Nothing else reaches the guest's shell.
+    case "${2:-}" in
+    kill-classifier) action=kill-classifier; words=4 ;;
+    freeze-classifier) action=freeze-classifier; words=4 ;;
+    noise) action=noise; words=3 ;;
+    flatline) action=flatline; words=3 ;;
+    flood) action=flood; words=3 ;;
+    rogue) action=rogue; words=3 ;;
+    *) usage ;;
+    esac
+    [ $# -eq $words ] || usage
+    [[ "$3" =~ ^[0-9]{1,10}$ ]] || usage
+    if [ $words -eq 4 ]; then
+        [[ "$4" =~ ^[0-9]{1,10}$ ]] || usage
+        guest "cd $GUEST_DIR && ./faultctl $action $3 $4"
+    else
+        guest "cd $GUEST_DIR && ./faultctl $action $3"
+    fi
     exit $?
     ;;
 stop)
+    [ $# -eq 1 ] || usage
     guest "kill -TERM \$(cat $PID_FILE 2>/dev/null) 2>/dev/null; true"
     exit $?
     ;;
-start) ;;
-*)
-    echo "usage: run.sh start|restart|stop" >&2
-    exit 2
-    ;;
+start) [ $# -eq 1 ] || usage ;;
+*) usage ;;
 esac
 
 cd "$ROOT"
@@ -54,18 +99,42 @@ if guest "kill -0 \$(cat $PID_FILE 2>/dev/null) 2>/dev/null"; then
     echo "run        REFUSED: a launcher of an earlier run is still alive in the guest (pid in $PID_FILE); stop it with qnx/run.sh stop" >&2
     exit 1
 fi
-# A supervisor without that launcher: a scenario run in progress, or what a launcher that was
-# killed left behind. A second supervisor could not take the name.
+# What a killed launcher of an earlier run left behind is ended by the launcher's own cleanup,
+# from that launcher's record. It runs the launcher that is in the guest from that run, before
+# the new programs are copied over it.
+if guest "test -x $GUEST_DIR/launcher && test -f $GUEST_DIR/launcher.children"; then
+    guest "cd $GUEST_DIR && ./launcher -K launcher.children" 2>&1 | sed -n 's/^launcher *[0-9]* ms  \(orphan.*\)$/run        \1/p'
+    cleanup=${PIPESTATUS[0]}
+    if [ "$cleanup" -ne 0 ]; then
+        echo "run        the cleanup of an earlier run's processes did not succeed (launcher -K: exit $cleanup)" >&2
+    fi
+fi
+# A supervisor that is still there: a scenario run in progress, or a cleanup that failed. A
+# second supervisor could not take the name.
 if guest "pidin -F '%n' | grep -q supervisor"; then
-    echo "run        REFUSED: a supervisor is already running in the guest (a check in progress, or left by a killed launcher); see: qnx/run-guest.sh ssh pidin" >&2
+    echo "run        REFUSED: a supervisor is already running in the guest (a check in progress, or an earlier run's pipeline that the cleanup did not end); see: qnx/run-guest.sh ssh pidin" >&2
     exit 1
 fi
 
-guest "mkdir -p $GUEST_DIR" || exit 1
-scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-    build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher} data/sample/replay_p18.{emg,joins} \
-    "root@127.0.0.1:$GUEST_DIR/" || { echo "run        FAILED: could not copy the programs to the guest" >&2; exit 1; }
+guest "mkdir -p $GUEST_DIR && chmod 755 $GUEST_DIR" || exit 1
+# The guest refuses to write over a program for about a second after its last process ended
+# ("Resource busy", seen after the cleanup above), so the copy is tried again for a while.
+copied=no
+for _ in $(seq 1 $COPY_TRIES); do
+    if said="$(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl,cpu-load,rogue} data/sample/replay_p18.{emg,joins} \
+        "root@127.0.0.1:$GUEST_DIR/" 2>&1)"; then
+        copied=yes
+        break
+    fi
+    sleep 1
+done
+if [ $copied = no ]; then
+    echo "$said" >&2
+    echo "run        FAILED: could not copy the programs to the guest ($COPY_TRIES tries, 1 s apart)" >&2
+    exit 1
+fi
 
 # Ctrl-C reaches every process of the terminal's foreground group. The pipeline is started
 # with SIGINT ignored, so ssh and the bridge live through it; this script alone takes the
@@ -73,11 +142,14 @@ scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyC
 # `cat` goes on reading: with nobody reading, ssh would end and the launcher would be killed
 # by its next "@" line (SIGPIPE) without stopping its children.
 printf -v RESTART '%q restart' "$ROOT/qnx/run.sh"
+printf -v FAULT '%q fault' "$ROOT/qnx/run.sh"
+mkdir -p host/sessions || exit 1
+RECORDING="host/sessions/$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 trap '' INT
-guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.log -b . -f replay_p18.emg -j replay_p18.joins -t 10.0.2.2:9200" | (
+guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.log -k launcher.children -b . -f replay_p18.emg -j replay_p18.joins -t 10.0.2.2:9200" | (
     # The braces keep bash's own "Terminated" for the bridge off the terminal; the bridge's
     # stderr stays on it. Status 143: stopped by finish() below, nothing to say or do.
-    { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" 2>&3; status=$?; } 3>&2 2>/dev/null
+    { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" --fault-command "$FAULT" --record "$RECORDING" 2>&3; status=$?; } 3>&2 2>/dev/null
     if [ $status -ne 143 ]; then
         echo "run        bridge ended (status $status); stopping the run" >&2
         kill -TERM $$ 2>/dev/null
@@ -87,6 +159,7 @@ guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.lo
 READER=$!
 SSH="$(jobs -p)"
 echo "run        launcher in the guest, log $GUEST_DIR/run.log; Ctrl-C stops the run"
+echo "run        recording to $RECORDING (make replay REC=$RECORDING)"
 
 finish() {
     trap '' INT TERM

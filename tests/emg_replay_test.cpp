@@ -1,6 +1,7 @@
 // Host tests for the replay behind /dev/emg (emg-resmgr/replay.cpp): the hop schedule, where
 // an open starts, what a slow reader loses, joins, wraps and rewinds, and which files and
-// joins are refused.
+// joins are refused; and sensor faults: which hops carry one, what their samples are, and
+// when a fault is refused.
 //
 //   emg_replay_test                        run the tests
 //   emg_replay_test --dump <file.emg> <n>  print the file's header and b(0..n), for
@@ -70,7 +71,40 @@ void schedule() {
     expect(noDrift, "schedule: no drift, and b(k + 5) = b(k) + 512 for every k");
     expect(emg::maxHopSamples(kRate) == 103 && emg::maxHopSamples(1000) == 50 && emg::alignSamples(1000) == 50,
            "schedule: longest hop 103 at 2048 Hz; 50 at 1000 Hz, where every hop is aligned");
-    expect(emg::maxRecordBytes(kRate, 8) == 56 + 103 * 8 * 2, "record: largest record at 8 channels");
+    expect(sizeof(emg::HopHeader) == 64 && emg::maxRecordBytes(kRate, 8) == 64 + 103 * 8 * 2,
+           "record: header of 64 bytes, largest record at 8 channels");
+}
+
+// The same rule far out (docs/correspondence.md, "Arithmetic outside step()", item 1):
+// b(k) = floor(k * rate * 50 / 1000) in 128-bit arithmetic, as ml/features.py computes it with
+// unbounded integers, equals boundary() for every k up to the last one whose product
+// k * rate * 50 still fits in 64 bits. At 2048 Hz that k is 180143985094819 (about 285000
+// years of hops at 20 a second).
+void scheduleFar() {
+    const auto exact = [](std::uint64_t k, std::uint32_t rate) {
+        return static_cast<std::uint64_t>(static_cast<unsigned __int128>(k) * rate * emg::kHopMs / 1000);
+    };
+    const std::uint64_t kMax = ~std::uint64_t{0} / (static_cast<std::uint64_t>(kRate) * emg::kHopMs);
+    expect(kMax == 180143985094819ull, "far schedule: last k before the product leaves 64 bits is " + n(kMax));
+    const std::uint64_t starts[] = {1ull << 32, 1ull << 40, 1ull << 47, kMax - 1000};
+    bool same = true, sizes = true, cycle = true;
+    for (std::uint64_t start : starts) {
+        for (std::uint64_t k = start; k <= start + 1000; ++k) {
+            if (boundary(k, kRate) != exact(k, kRate)) same = false;
+            const std::uint64_t len = boundary(k, kRate) - boundary(k - 1, kRate);
+            if (len != 102 && len != 103) sizes = false;
+            if (k + 5 <= kMax && boundary(k + 5, kRate) != boundary(k, kRate) + 512) cycle = false;
+        }
+    }
+    expect(same, "far schedule: boundary() equals the unbounded rule near 2^32, 2^40, 2^47 and the last k");
+    expect(sizes, "far schedule: every hop there has 102 or 103 samples");
+    expect(cycle, "far schedule: b(k + 5) = b(k) + 512 there");
+    expect(boundary(kMax + 1, kRate) != exact(kMax + 1, kRate),
+           "far schedule: one hop beyond the last k the 64-bit product wraps (the written limit)");
+    // The largest rate a file header can name: hops still fit in nSamples (uint32).
+    const std::uint32_t top = ~std::uint32_t{0};
+    expect(emg::maxHopSamples(top) == 214748365u && boundary(1, top) == exact(1, top),
+           "far schedule: at rate 2^32 - 1 a hop has at most 214748365 samples, within uint32");
 }
 
 void hops() {
@@ -98,11 +132,14 @@ void hops() {
 
     const emg::HopMeta m = r.ring[5 % r.ring.size()];
     c.overruns = 3;
-    const emg::HopHeader h = emg::makeHeader(r, m, c);
+    const emg::HopHeader h = emg::makeHeader(r, m, c.overruns, 0);
     expect(h.magic == emg::kHopMagic && h.hop == 5 && h.firstSample == 409 && h.sourceIndex == 409 &&
                h.nSamples == 103 && h.nChannels == 8 && h.overruns == 3 && h.completedNs == 4000 && h.reserved == 0 &&
-               h.pad == 0,
-           "header: carries the hop and the cursor's overrun count");
+               h.pad == 0 && h.receiptId == 0,
+           "header: carries the hop and the cursor's overrun count; no receipt id unless one is given");
+    const emg::HopHeader cited = emg::makeHeader(r, m, 0, 0x123456789abcull);
+    expect(cited.receiptId == 0x123456789abcull && cited.overruns == 0 && cited.hop == 5 && cited.completedNs == 4000,
+           "header: carries the receipt id it is given, nothing else changes");
     const emg::Info i = emg::makeInfo(r, c);
     expect(i.headSample == 512 && i.rate == kRate && i.nChannels == 8 && i.scaleMv == 5e-4 && i.loops == 0,
            "info: head, rate, channels, scale");
@@ -176,6 +213,154 @@ void overrun() {
     emg::advance(one, boundary(3, kRate), 1);
     m = emg::nextHop(one, c);
     expect(m != nullptr && m->hop == 3 && c.overruns == 2, "ring of 1: only the newest hop is held");
+}
+
+// ---- Which hops complete a window for an open (completesWindow) ----------------------------
+
+// What one open was handed, in order, and what the cursor said about each hop.
+struct Handed {
+    std::uint64_t hop;
+    std::uint32_t flags;
+    std::uint32_t overruns;  // the cursor's count when the hop went out
+    bool completes;
+};
+
+void hand(emg::Replay& r, emg::Cursor& c, std::vector<Handed>& out) {
+    while (const emg::HopMeta* m = emg::nextHop(r, c)) out.push_back({m->hop, m->flags, c.overruns, emg::completesWindow(c)});
+}
+
+// The rule written out on the list itself: the hop and the three handed out before it are
+// consecutive numbers, no overrun was counted between them, none of the last three starts a
+// segment.
+bool completesByList(const std::vector<Handed>& h, std::size_t i) {
+    if (i < 3) return false;
+    for (std::size_t j = i - 2; j <= i; ++j) {
+        if (h[j].hop != h[j - 1].hop + 1 || h[j].overruns != h[j - 1].overruns) return false;
+        if ((h[j].flags & emg::kSegmentStart) != 0) return false;
+    }
+    return true;
+}
+
+std::string completing(const std::vector<Handed>& h) {
+    std::string s;
+    for (const Handed& x : h)
+        if (x.completes) s += (s.empty() ? "" : " ") + n(x.hop);
+    return s;
+}
+
+bool agrees(const std::vector<Handed>& h) {
+    for (std::size_t i = 0; i < h.size(); ++i)
+        if (h[i].completes != completesByList(h, i)) return false;
+    return true;
+}
+
+void windowHops() {
+    {   // warmup, then one window per hop
+        emg::Replay r = replay(7680);
+        emg::Cursor c = emg::openCursor(r);
+        expect(!emg::completesWindow(c), "window: a new open completes nothing");
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 9; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        expect(completing(got) == "4 5 6 7 8 9" && agrees(got),
+               "window: the first three hops of an open complete none, then every hop does (" + completing(got) + ")");
+        expect(emg::nextHop(r, c) == nullptr && emg::completesWindow(c) && c.contiguous == emg::kHopsPerWindow,
+               "window: a read that finds no hop changes nothing, the count stops at four");
+    }
+    {   // an open mid-stream warms up on its own hops; a second open has its own count
+        emg::Replay r = replay(7680);
+        emg::Cursor first = emg::openCursor(r);
+        std::vector<Handed> a, b;
+        for (std::uint64_t k = 1; k <= 6; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, first, a);
+        }
+        emg::Cursor second = emg::openCursor(r);   // on the boundary after hop 6: due hop 7
+        for (std::uint64_t k = 7; k <= 12; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, first, a);
+            hand(r, second, b);
+        }
+        expect(completing(a) == "4 5 6 7 8 9 10 11 12" && completing(b) == "10 11 12" && agrees(a) && agrees(b),
+               "window: two opens count separately; one opened before hop 7 completes its first window at hop 10 (" +
+                   completing(b) + ")");
+    }
+    {   // join at 2560 = b(25): hop 26 starts a segment
+        emg::Replay r = replay(7680, {2560});
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 31; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        bool ok = agrees(got);
+        for (const Handed& x : got)
+            if (x.completes != (x.hop >= 4 && (x.hop <= 25 || x.hop >= 29))) ok = false;
+        expect(ok, "window: no window holds hops from both sides of a segment start: 26, 27 and 28 complete none, 29 does");
+    }
+    {   // wrap: 2560 samples are 25 hops, hop 26 starts the file again
+        emg::Replay r = replay(2560);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 30; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        expect(agrees(got) && completing(got).find("25 29 30") != std::string::npos && r.loops == 1,
+               "window: a wrap of the file is a segment start like a join");
+    }
+    {   // rewind asked inside hop 8: takes effect at b(10), hop 11 starts a segment
+        emg::Replay r = replay(7680);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 15; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+            if (k == 7) {
+                emg::advance(r, boundary(7, kRate) + 10, 7);
+                emg::rewind(r);
+            }
+        }
+        expect(agrees(got) && completing(got) == "4 5 6 7 8 9 10 14 15",
+               "window: after a rewind the first three hops complete none (" + completing(got) + ")");
+    }
+    {   // overrun: ring of 8, the reader stops after hop 6 and comes back 20 hops later
+        emg::Replay r = replay(7680, {}, 8);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 6; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        emg::advance(r, boundary(24, kRate), 24);   // held: 17..24; due: 7
+        hand(r, c, got);
+        expect(c.overruns == 10 && agrees(got) && completing(got) == "4 5 6 20 21 22 23 24",
+               "window: after an overrun skip the hops before it count for nothing: 17, 18 and 19 complete none (" +
+                   completing(got) + ")");
+        // A backlog without a skip is still four consecutive hops: each completes a window.
+        emg::Replay s = replay(7680, {}, 8);
+        emg::Cursor d = emg::openCursor(s);
+        std::vector<Handed> late;
+        emg::advance(s, boundary(8, kRate), 8);
+        hand(s, d, late);
+        expect(d.overruns == 0 && agrees(late) && completing(late) == "4 5 6 7 8",
+               "window: a backlog inside the ring loses nothing and completes a window per hop from the fourth");
+    }
+    {   // a segment start right after an overrun skip, and a skip that lands on a segment start
+        emg::Replay r = replay(7680, {2560}, 8);
+        emg::Cursor c = emg::openCursor(r);
+        std::vector<Handed> got;
+        for (std::uint64_t k = 1; k <= 5; ++k) {
+            emg::advance(r, boundary(k, kRate), k);
+            hand(r, c, got);
+        }
+        emg::advance(r, boundary(32, kRate), 32);   // held: 25..32, hop 26 starts a segment
+        hand(r, c, got);
+        expect(agrees(got) && completing(got) == "4 5 29 30 31 32",
+               "window: skip to hop 25, segment start at 26: the first window after both ends at hop 29 (" + completing(got) + ")");
+    }
 }
 
 void sources() {
@@ -390,6 +575,276 @@ void refusals() {
     }
 }
 
+// ---- sensor faults -------------------------------------------------------------------
+
+// A file whose samples are small (noise never saturates) and differ by frame and channel.
+std::vector<std::int16_t> smallFile(std::uint64_t frames, std::int16_t offset = -1000) {
+    std::vector<std::int16_t> v(frames * 8);
+    for (std::uint64_t i = 0; i < frames; ++i)
+        for (std::uint64_t ch = 0; ch < 8; ++ch) v[i * 8 + ch] = static_cast<std::int16_t>((i * 8 + ch) % 2001 + offset);
+    return v;
+}
+
+struct Got {
+    emg::HopMeta m;
+    bool faulted = false;
+    std::vector<std::int16_t> data;  // what a reader gets
+};
+
+// Everything the cursor is due, as a reader would get it.
+void take(emg::Replay& r, emg::Cursor& c, const std::vector<std::int16_t>& file, std::vector<Got>& out) {
+    while (const emg::HopMeta* m = emg::nextHop(r, c)) {
+        Got g;
+        g.m = *m;
+        g.data.assign(static_cast<std::size_t>(m->nSamples) * 8, 12345);
+        g.faulted = emg::applyFault(r, *m, file.data(), g.data.data());
+        if (!g.faulted) g.data.assign(file.begin() + static_cast<std::ptrdiff_t>(m->sourceIndex * 8),
+                                      file.begin() + static_cast<std::ptrdiff_t>((m->sourceIndex + m->nSamples) * 8));
+        out.push_back(g);
+    }
+}
+
+// Hops 1..upTo one at a time, read by one cursor opened at sample 0. `atHop5` runs once hop 5
+// is complete, `atHop12` 50 samples into hop 13.
+template <typename A, typename B>
+std::vector<Got> run(emg::Replay& r, const std::vector<std::int16_t>& file, std::uint64_t upTo, A atHop5, B atHop12) {
+    std::vector<Got> got;
+    emg::Cursor c = emg::openCursor(r);
+    for (std::uint64_t k = 1; k <= upTo; ++k) {
+        emg::advance(r, boundary(k, kRate), k * 1000);
+        take(r, c, file, got);
+        if (k == 5) atHop5();
+        if (k == 12) {
+            emg::advance(r, boundary(12, kRate) + 50, 12500);
+            atHop12();
+        }
+    }
+    return got;
+}
+
+void nothing() {}
+
+bool sameAsFile(const Got& g, const std::vector<std::int16_t>& file) {
+    for (std::size_t i = 0; i < g.data.size(); ++i)
+        if (g.data[i] != file[g.m.sourceIndex * 8 + i]) return false;
+    return true;
+}
+
+// Every frame of the hop is the file's frame `frame`.
+bool flatAt(const Got& g, const std::vector<std::int16_t>& file, std::uint64_t frame) {
+    for (std::size_t i = 0; i < g.data.size(); ++i)
+        if (g.data[i] != file[frame * 8 + i % 8]) return false;
+    return true;
+}
+
+// Every sample is the file's plus noiseAt() of its global index and channel (no saturation in
+// these files). `nonZero` counts the samples that differ from the file.
+bool noiseRule(const Got& g, const std::vector<std::int16_t>& file, long& nonZero) {
+    for (std::size_t i = 0; i < g.data.size(); ++i) {
+        const std::int32_t d = g.data[i] - file[g.m.sourceIndex * 8 + i];
+        if (d < -200 || d > 200 || d != emg::noiseAt(g.m.firstSample + i / 8, static_cast<std::uint32_t>(i % 8))) return false;
+        if (d != 0) ++nonZero;
+    }
+    return true;
+}
+
+void faults() {
+    const std::vector<std::int16_t> file = smallFile(7680);
+    emg::FaultReply reply{};
+
+    {   // Flatline over hops 6..45 of a file with joins.
+        emg::Replay r = replay(7680, {2560, 5120});
+        emg::FaultResult set = emg::FaultResult::Invalid;
+        const std::vector<Got> got = run(r, file, 60, [&] { set = emg::setFault(r, emg::kFaultFlatline, 40, reply); }, nothing);
+        expect(set == emg::FaultResult::Set && reply.firstHop == 6 && reply.lastHop == 45,
+               "flatline set after hop 5 for 40 hops: hops 6 to 45");
+        bool range = got.size() == 60, outside = true, flat = true, headers = true;
+        for (const Got& g : got) {
+            const bool in = g.m.hop >= 6 && g.m.hop <= 45;
+            if (g.faulted != in || (emg::faultOf(r, g.m.hop) != 0) != in) range = false;
+            if (!in && !sameAsFile(g, file)) outside = false;
+            if (in && !flatAt(g, file, 512)) flat = false;
+            // The file is 75 hops: no wrap in 60, so the source position is the global one.
+            if (g.m.sourceIndex != g.m.firstSample || g.m.nSamples != boundary(g.m.hop, kRate) - g.m.firstSample ||
+                (g.m.flags != 0) != (g.m.hop == 1 || g.m.hop == 26 || g.m.hop == 51))
+                headers = false;
+        }
+        expect(range, "flatline: exactly hops 6 to 45 carry the fault");
+        expect(outside, "flatline: hops 1 to 5 and 46 to 60 are the file's samples");
+        expect(flat, "flatline: every frame of hops 6 to 45 is the file's frame 512, the first frame of hop 6");
+        bool own = true;
+        for (std::size_t ch = 1; ch < 8; ++ch)
+            if (file[512 * 8 + ch] == file[512 * 8]) own = false;
+        expect(own, "flatline: each channel is held at its own value");
+        expect(headers, "flatline: hop numbers, lengths, source positions and the flags at the joins are as without a fault");
+    }
+
+    std::vector<Got> plain;
+    {   // Noise over hops 6..45.
+        emg::Replay r = replay(7680, {2560, 5120});
+        emg::FaultResult set = emg::FaultResult::Invalid;
+        plain = run(r, file, 60, [&] { set = emg::setFault(r, emg::kFaultNoise, 40, reply); }, nothing);
+        expect(set == emg::FaultResult::Set && reply.firstHop == 6 && reply.lastHop == 45, "noise set after hop 5: hops 6 to 45");
+        bool range = plain.size() == 60, outside = true, rule = true;
+        long nonZero = 0, samples = 0;
+        for (const Got& g : plain) {
+            const bool in = g.m.hop >= 6 && g.m.hop <= 45;
+            if (g.faulted != in) range = false;
+            if (!in && !sameAsFile(g, file)) outside = false;
+            if (in && !noiseRule(g, file, nonZero)) rule = false;
+            if (in) samples += static_cast<long>(g.data.size());
+        }
+        expect(range && outside, "noise: exactly hops 6 to 45 carry the fault, the others are the file's samples");
+        expect(rule, "noise: every sample is within 200 counts of the file and is the file plus noiseAt(global sample, channel)");
+        expect(samples == 4096 * 8 && nonZero > samples * 9 / 10, "noise: not all zero (" + n(static_cast<std::uint64_t>(nonZero)) +
+                                                                      " of " + n(static_cast<std::uint64_t>(samples)) + " samples differ)");
+        // A second call and a second cursor: hops 38..45 are still in the ring after hop 45.
+        emg::Replay again = replay(7680, {2560, 5120});
+        emg::Cursor a = emg::openCursor(again);
+        std::vector<Got> first, second, other;
+        for (std::uint64_t k = 1; k <= 45; ++k) {
+            emg::advance(again, boundary(k, kRate), k * 1000);
+            if (k == 5) emg::setFault(again, emg::kFaultNoise, 40, reply);
+            if (k < 38) take(again, a, file, first);
+        }
+        emg::Cursor b = a;
+        take(again, a, file, second);
+        take(again, b, file, other);
+        bool same = second.size() == 8 && other.size() == 8;
+        for (std::size_t i = 0; same && i < 8; ++i)
+            same = second[i].data == other[i].data && second[i].data == plain[37 + i].data && second[i].faulted;
+        expect(same, "noise: a second cursor and a second run get the same samples for the same hops");
+    }
+    {   // The spread of noiseAt, and saturation.
+        long low = 0, high = 0, zero = 0;
+        std::int32_t least = 0, most = 0;
+        std::uint64_t up = 0, down = 0;
+        bool haveUp = false, haveDown = false;
+        for (std::uint64_t s = 0; s < 20000; ++s) {
+            for (std::uint32_t ch = 0; ch < 8; ++ch) {
+                const std::int32_t v = emg::noiseAt(s, ch);
+                least = v < least ? v : least;
+                most = v > most ? v : most;
+                if (v < 0) ++low;
+                else if (v > 0) ++high;
+                else ++zero;
+                if (ch == 0 && v > 0 && !haveUp) up = s, haveUp = true;
+                if (ch == 0 && v < 0 && !haveDown) down = s, haveDown = true;
+            }
+        }
+        expect(least == -200 && most == 200 && low > 78000 && high > 78000 && zero < 1000,
+               "noiseAt: reaches -200 and +200, never beyond, about as often below 0 as above");
+        expect(emg::noiseAt(7, 0) != emg::noiseAt(7, 1) || emg::noiseAt(8, 0) != emg::noiseAt(8, 1),
+               "noiseAt: channels of one sample do not share a value");
+        expect(haveUp && haveDown && emg::noisy(32767, up, 0) == 32767 && emg::noisy(-32768, down, 0) == -32768 &&
+                   emg::noisy(32700, up, 0) > 32700 && emg::noisy(-32700, down, 0) < -32700,
+               "noise saturates at both ends of int16 and does not wrap");
+        static_assert(emg::noiseAt(0, 0) >= -200 && emg::noiseAt(0, 0) <= 200, "noiseAt is a constant expression");
+    }
+    {   // A rewind inside the fault (asked 50 samples into hop 13: source 0 from hop 16).
+        for (const std::uint32_t mode : {emg::kFaultNoise, emg::kFaultFlatline}) {
+            emg::Replay r = replay(7680, {2560, 5120});
+            const std::vector<Got> got = run(r, file, 60, [&] { emg::setFault(r, mode, 40, reply); }, [&] { emg::rewind(r); });
+            bool range = got.size() == 60, rewound = false, rule = true;
+            long nonZero = 0;
+            for (const Got& g : got) {
+                const bool in = g.m.hop >= 6 && g.m.hop <= 45;
+                if (g.faulted != in) range = false;
+                if (g.m.hop == 16 && g.m.sourceIndex == 0 && g.m.flags == emg::kSegmentStart) rewound = true;
+                if (!in) rule = rule && sameAsFile(g, file);
+                else if (mode == emg::kFaultFlatline) rule = rule && flatAt(g, file, 512);
+                else rule = rule && noiseRule(g, file, nonZero);
+            }
+            const std::string name = emg::faultName(mode);
+            expect(rewound && range && r.fault.firstHop == 6 && r.fault.lastHop == 45,
+                   name + ": a rewind inside the fault moves the source to 0 at hop 16 and leaves the fault on hops 6 to 45");
+            if (mode == emg::kFaultFlatline) {
+                expect(rule, "flatline: after the rewind the frames are still frame 512, the first frame of hop 6");
+            } else {
+                // Same global sample, same noise: the difference to the file is that of the run without a rewind.
+                bool sameNoise = rule;
+                for (std::size_t i = 0; sameNoise && i < 60; ++i)
+                    for (std::size_t j = 0; j < got[i].data.size(); ++j)
+                        if (got[i].data[j] - file[got[i].m.sourceIndex * 8 + j] != plain[i].data[j] - file[plain[i].m.sourceIndex * 8 + j])
+                            sameNoise = false;
+                expect(sameNoise, "noise: a rewind changes the file sample under a global sample, not its noise");
+            }
+        }
+    }
+    {   // A rewind that takes effect before the fault's first hop: the flat frame is that hop's.
+        emg::Replay r = replay(7680);
+        const std::vector<Got> got = run(r, file, 12, [&] {
+            emg::setFault(r, emg::kFaultFlatline, 4, reply);
+            emg::rewind(r);   // on b(5) = 512: at once
+        }, nothing);
+        expect(got.size() == 12 && got[5].m.sourceIndex == 0 && flatAt(got[5], file, 0) && flatAt(got[8], file, 0) &&
+                   got[8].faulted && !got[9].faulted,
+               "flatline: the frame held is the first frame of the fault's first hop as that hop came out (source 0 after a rewind)");
+    }
+    {   // A wrap inside the fault: a file of 25 hops.
+        const std::vector<std::int16_t> shortFile = smallFile(2560);
+        for (const std::uint32_t mode : {emg::kFaultNoise, emg::kFaultFlatline}) {
+            emg::Replay r = replay(2560);
+            const std::vector<Got> got = run(r, shortFile, 60, [&] { emg::setFault(r, mode, 40, reply); }, nothing);
+            bool ok = got.size() == 60 && r.loops == 2 && got[25].m.sourceIndex == 0;
+            long nonZero = 0;
+            for (const Got& g : got) {
+                const bool in = g.m.hop >= 6 && g.m.hop <= 45;
+                if (g.faulted != in) ok = false;
+                else if (!in) ok = ok && sameAsFile(g, shortFile);
+                else if (mode == emg::kFaultFlatline) ok = ok && flatAt(g, shortFile, 512);
+                else ok = ok && noiseRule(g, shortFile, nonZero);
+            }
+            expect(ok, std::string(emg::faultName(mode)) + ": a wrap inside the fault changes neither the hop range nor the rule");
+        }
+    }
+    {   // Refusals, and the second fault.
+        emg::Replay r = replay(7680);
+        emg::advance(r, boundary(5, kRate), 5000);
+        reply = emg::FaultReply{111, 222};
+        bool invalid = true;
+        for (const std::uint32_t mode : {0u, 3u, 0xffffffffu})
+            if (emg::setFault(r, mode, 40, reply) != emg::FaultResult::Invalid) invalid = false;
+        for (const std::uint32_t hops : {0u, 201u, 0xffffffffu})
+            if (emg::setFault(r, emg::kFaultNoise, hops, reply) != emg::FaultResult::Invalid) invalid = false;
+        expect(invalid && r.fault.mode == 0 && reply.firstHop == 111 && reply.lastHop == 222 && emg::faultOf(r, 6) == 0,
+               "fault refused as invalid: mode 0, 3; 0 hops, 201 hops; nothing changes");
+        expect(emg::setFault(r, emg::kFaultFlatline, 200, reply) == emg::FaultResult::Set && reply.firstHop == 6 && reply.lastHop == 205,
+               "fault of 200 hops accepted");
+
+        emg::Replay b = replay(7680);
+        emg::advance(b, boundary(5, kRate), 5000);
+        emg::setFault(b, emg::kFaultFlatline, 40, reply);
+        emg::Cursor lagging = emg::openCursor(b);   // next hop 6
+        expect(emg::setFault(b, emg::kFaultNoise, 40, reply) == emg::FaultResult::Busy && b.fault.mode == emg::kFaultFlatline &&
+                   reply.firstHop == 6,
+               "a second fault at once: busy, the first stays");
+        emg::advance(b, boundary(45, kRate), 45000);
+        expect(emg::setFault(b, emg::kFaultNoise, 40, reply) == emg::FaultResult::Busy, "busy when the first fault's last hop is just complete");
+        emg::advance(b, boundary(52, kRate), 52000);
+        expect(emg::setFault(b, emg::kFaultNoise, 40, reply) == emg::FaultResult::Busy,
+               "busy 7 hops later: hop 45 is still in the ring of 8");
+        std::vector<Got> late;
+        take(b, lagging, file, late);   // overrun to the oldest held: 45
+        expect(!late.empty() && late.front().m.hop == 45 && late.front().faulted && flatAt(late.front(), file, 512) && !late[1].faulted,
+               "a reader lagging inside the ring still gets hop 45 flat");
+        emg::advance(b, boundary(53, kRate), 53000);
+        expect(emg::setFault(b, emg::kFaultNoise, 40, reply) == emg::FaultResult::Set && reply.firstHop == 54 && reply.lastHop == 93 &&
+                   emg::faultOf(b, 45) == 0 && emg::faultOf(b, 54) == emg::kFaultNoise,
+               "8 hops later hop 45 is out of the ring: the second fault is set, hops 54 to 93");
+        std::vector<Got> rest;
+        emg::advance(b, boundary(54, kRate), 54000);
+        take(b, lagging, file, rest);
+        long nonZero = 0;
+        expect(rest.size() == 2 && rest[0].m.hop == 53 && !rest[0].faulted && rest[1].m.hop == 54 && rest[1].faulted &&
+                   noiseRule(rest[1], file, nonZero) && nonZero > 0 && lagging.overruns == 39,
+               "hop 53 is the file's, hop 54 is noise");
+        emg::Replay fresh;
+        const std::string err = emg::init(fresh, header(7680), {}, 8);
+        expect(err.empty() && fresh.fault.mode == 0, "init: no fault");
+    }
+}
+
 int dump(const char* path, const char* hopsText) {
     emg::FileHeader h;
     std::vector<std::int16_t> samples;
@@ -413,11 +868,14 @@ int dump(const char* path, const char* hopsText) {
 int main(int argc, char** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--dump") == 0) return dump(argv[2], argv[3]);
     schedule();
+    scheduleFar();
     hops();
     opening();
     overrun();
+    windowHops();
     sources();
     refusals();
+    faults();
     if (failures != 0) {
         printf("emg_replay_test: %d of %d expectation(s) FAILED\n", failures, checks);
         return 1;

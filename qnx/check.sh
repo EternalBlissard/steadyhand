@@ -4,7 +4,8 @@
 #   qnx/check.sh          host tests, then the scenarios and model parity in the QNX guest
 #   qnx/check.sh host     host tests only (no SDP or guest needed)
 #   qnx/check.sh status   branch, working tree, guest and last check result; runs nothing
-#   qnx/check.sh guest-up start the guest if it is not answering, and wait for it
+#   qnx/check.sh guest-up start the guest if it is not answering, wait for it, and push the
+#                         security policy into it (qnx/secpol-push.sh)
 #
 # Full output goes to build/check/*.log. Exit status is 0 only if every stage passed.
 set -uo pipefail
@@ -17,11 +18,14 @@ MODE="${1:-all}"
 
 guest_answers() { qnx/run-guest.sh ssh true >/dev/null 2>&1; }
 
+# The guest answers and the project's security policy is in force in it (qnx/secpol-push.sh:
+# pushed after every start, left alone when the same policy is already there). A push that
+# fails is a guest that is not up: the launcher starts nothing without the policy.
 guest_up() {
-    if guest_answers; then echo "guest      up (already running)"; return 0; fi
+    if guest_answers; then echo "guest      up (already running)"; qnx/secpol-push.sh; return $?; fi
     qnx/run-guest.sh start >"$OUT/guest.log" 2>&1
     for _ in $(seq 1 30); do
-        if guest_answers; then echo "guest      up (started)"; return 0; fi
+        if guest_answers; then echo "guest      up (started)"; qnx/secpol-push.sh; return $?; fi
         sleep 2
     done
     echo "guest      DOWN: no answer over ssh after 60 s (see build/check/guest.log)"
@@ -57,9 +61,12 @@ if [ "$MODE" != host ]; then
         badlogs="$(grep -cE 'MISMATCH|[1-9][0-9]* violation' "$OUT/target.log")"
         echo "target     $verdict  ${summary:-no summary line}"
         echo "model      $agree log(s) agree with the Lean model, $badlogs with a mismatch or violation"
-        echo "senders    $(grep -c 'senders agree' "$OUT/target.log") log(s) agree with the fixtures' records, $(grep -c 'senders DISAGREE' "$OUT/target.log") disagree; dropped-line self-check $(grep -c 'dropped-line self-check: PASS' "$OUT/target.log")/2"
+        echo "senders    $(grep -c 'senders agree' "$OUT/target.log") log(s) agree with the fixtures' records, $(grep -c 'senders DISAGREE' "$OUT/target.log") disagree; dropped-line self-check $(grep -c 'dropped-line self-check: PASS' "$OUT/target.log")/3"
+        # Both captures (docs/trace.md): the result rows of trace-order and trace-order-fail, not the self-check lines.
+        order_row() { grep -E "^  $1 +(kernel order|FAIL)" "$OUT/target.log" | head -1 | sed -E 's/^  [a-z-]+ +//; s/^kernel order //; s/ *\(.*$//; s/, 0 lost buffers$//' | grep . || echo 'no order line'; }
+        echo "order      trace-order $(order_row trace-order); trace-order-fail $(order_row trace-order-fail), $(grep -c '^ *run [0-9]* failed on a tick: receive' "$OUT/target.log") run(s) failed on a named tick; lost buffers $(grep -E '^  trace-order(-fail)? +kernel order agrees' "$OUT/target.log" | grep -Eo '[0-9]+ lost buffers' | awk '{ n += $1 } END { print n + 0 }'); self-check $(grep -c 'order self-check: [a-z-]*: PASS' "$OUT/target.log")/8"
         if [ "$verdict" = FAIL ]; then
-            grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders|senders DISAGREE|self-check: FAIL' "$OUT/target.log" | head -8 | sed 's/^/           /'
+            grep -E 'scenario   FAIL|=== .*: FAIL|MISMATCH|[1-9][0-9]* violation|both orders|senders DISAGREE|kernel order DISAGREES|kernel-trace order: FAIL|self-check: FAIL' "$OUT/target.log" | head -8 | sed 's/^/           /'
             echo "           full output: build/check/target.log"
         fi
         # The parity binary in the guest against the Python reference (qnx/run-model-parity.sh).

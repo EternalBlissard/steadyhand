@@ -48,8 +48,11 @@ else
     echo "acceleration: none (TCG); expect slow and uneven timing"
 fi
 
+# The disk is opened as the raw extent, not through disk-qemu.vmdk: QEMU rewrites that 512-byte
+# descriptor on guest starts and each rewrite inserted a parentCID line, until the extent line was
+# pushed out of the file and the guest found no disk (seen 2026-12-10).
 CMD=(qemu-system-x86_64 -smp 2 "${ACCEL[@]}" -m 1G
-     -drive file=output/disk-qemu.vmdk,if=ide,id=drv0
+     -drive file=output/disk-qemu,format=raw,if=ide,id=drv0
      -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:9100-:9100"
      -device virtio-net-pci,netdev=net0,mac=52:54:00:17:fa:f3
      -pidfile output/qemu.pid -nographic -kernel output/ifs.bin

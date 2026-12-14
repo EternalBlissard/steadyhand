@@ -1,0 +1,33 @@
+# Gaps in the coverage of supervisor/step.cpp that tests/check_step_coverage.py accepts.
+#
+# One entry per line:   kind | function | source text | reason
+#
+#   line            a line that never runs. Allowed only for the `return` that follows a
+#                   `switch` naming every enumerator: no input reaches it.
+#   switch-default  the branch of that `switch` taken when no `case` matches.
+#   throw           a branch record the compiler adds for a call's exception edge; it
+#                   belongs to no condition in the source.
+#
+# An entry is matched by function name and source text, never by line number, and must name
+# exactly one gap: an entry that matches nothing fails the check, and so does one that
+# matches two (a second line or branch of the same text that stops being covered is a gap).
+# A gap that an input can reach is closed with a directed trace in lean/TraceGen.lean,
+# never with an entry here.
+#
+# Every value the replay puts into a `Mode` or `InputKind` is one of the enumerators:
+# tests/trace_replay.cpp refuses any other number, and step() never writes another one.
+
+line | limitFor | return 0; | after a switch over all four `Mode` values, each of which returns
+switch-default | limitFor | switch (mode) { | no fifth `Mode` value exists
+line | tickModes | return {s}; | after a switch over all four `Mode` values, each of which returns; the same text inside the `case`s is covered, so this entry names one line only
+switch-default | tickModes | switch (s.mode) { | no fifth `Mode` value exists
+line | stepValid | return {s}; | after a switch over all four `Mode` values, each of which returns
+switch-default | stepValid | switch (s.mode) { | no fifth `Mode` value exists
+line | stepRejected | return {s}; | after a switch over all four `Mode` values, each of which returns
+switch-default | stepRejected | switch (s.mode) { | no fifth `Mode` value exists
+line | stepReplace | return r; | after a switch over all four `Mode` values, each of which returns; the same text inside the last `case` is covered, so this entry names one line only
+switch-default | stepReplace | switch (s.mode) { | no fifth `Mode` value exists
+line | step | return finish(s, Reply::None, Event::None); | after a switch over all five `InputKind` values, each of which returns
+switch-default | step | switch (in.kind) { | no sixth `InputKind` value exists
+throw | advanceJoints | if (s.mode == Mode::Active) return approach(s.joints, pose(s.target), p::maxJointRate); | exception edge g++ records for the calls on this line; step.cpp has no `throw` and allocates nothing
+throw | step | const Transition t = stepTick(s); | exception edge g++ records for the call to `stepTick`; step.cpp has no `throw` and allocates nothing

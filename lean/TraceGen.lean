@@ -7,6 +7,8 @@ Runs the Lean model and prints one line per step, for `tests/trace_replay.cpp` t
 replay through the C++ twin. Line format: `Steadyhand/TraceFormat.lean`.
 
 Usage: `lake exe tracegen > trace.txt`. Output is deterministic.
+`lake exe tracegen directed` prints the directed traces only: the same lines as the start
+of the full output, for the coverage check of the directed set by itself.
 -/
 
 open Steadyhand Steadyhand.Params Steadyhand.TraceFormat
@@ -32,6 +34,9 @@ def trace (out : IO.FS.Stream) (inputs : List Input) : IO Unit := do
 
 def good : Nat := 32767
 
+/-- Largest value of a 32-bit unsigned field. -/
+def seqMax : Nat := 2 ^ 32 - 1
+
 def cmds (start n gesture : Nat) (conf : Nat := good) : List Input :=
   (List.range n).map fun k => .command (start + k) gesture conf
 
@@ -41,6 +46,11 @@ def ticks (n : Nat) : List Input := List.replicate n .tick
     while the joints travel. -/
 def closeHand : List Input :=
   (List.range 6).flatMap fun k => [Input.command (10 + k) 2 good] ++ ticks 5
+
+/-- Travel to the pose of `gesture`: a command every 5 ticks from sequence number `start`,
+    so the command deadline is never missed on the way. -/
+def reach (start gesture : Nat) : List Input :=
+  (List.range 6).flatMap fun k => [Input.command (start + k) gesture good] ++ ticks 5
 
 /-- Power-on, then `active` with the hand closed around an object (target 2, holding).
     Ends 5 ticks after the last command. -/
@@ -95,7 +105,35 @@ def directed : List (List Input) := [
   cmds 1 2 1 ++ [.replaceSession] ++ cmds 0 startupN 1,
   -- counters saturate instead of wrapping
   ticks (counterMax + 10) ++ cmds 1 startupN 1,
-  gripping ++ [.command 20 1 good] ++ ticks 3
+  gripping ++ [.command 20 1 good] ++ ticks 3,
+  -- largest numbers a 32-bit field can carry (representation bounds, `Bounds.lean`).
+  -- Sequence numbers run out: after `seqMax`, 0 and `seqMax` again are rejected, the
+  -- deadline passes; a session replacement restarts the numbers and 0 is valid
+  cmds 1 (startupN - 1) 1 ++ [.command seqMax 1 good, .command 0 1 good,
+    .command seqMax 1 good] ++ ticks (deadlineTicks + 1) ++
+    [.replaceSession, .command 0 1 good] ++ cmds 1 (recoverN - 1) 1,
+  -- confidence at the largest value is valid; gesture at the largest value is rejected
+  [.command 1 2 seqMax, .command 2 seqMax good, .command 3 2 seqMax, .command 4 2 seqMax],
+  -- force at the sensor maximum and at the largest value while `active`, then a pending
+  -- change, a fallback that holds, and a force reading in each of the other modes
+  cmds 1 startupN 2 ++ [.force forceSensorMax, .force seqMax] ++ cmds 10 1 1 ++
+    ticks (deadlineTicks + 1) ++ [.force seqMax] ++ cmds 20 1 2 ++ [.force seqMax],
+  [.force seqMax] ++ cmds 1 startupN 1,
+  -- poses 3 and 4 as the target: each from rest, then one from the other, empty hand
+  cmds 1 startupN 3 ++ reach 10 3 ++ reach 20 4,
+  cmds 1 startupN 4 ++ reach 10 4 ++ reach 20 3,
+  -- recovery from `relaxSafe` (empty hand) misses the command deadline: exactly at the
+  -- limit nothing happens, one tick more fails it; a full streak then recovers
+  cmds 1 startupN 1 ++ ticks (deadlineTicks + 1) ++ cmds 10 3 1 ++ ticks deadlineTicks ++
+    ticks 1 ++ ticks 2 ++ cmds 20 recoverN 1 ++ ticks 2,
+  -- the same before the first activation: the power-on streak is lost with the deadline
+  cmds 1 (startupN - 1) 1 ++ ticks (deadlineTicks + 1) ++ cmds 10 startupN 1,
+  -- a rejected message in `relaxSafe` (at power-on, after a fallback) and in `holdSafe`
+  [.rejected] ++ cmds 1 startupN 1 ++ ticks (deadlineTicks + 1) ++ [.rejected] ++
+    cmds 10 recoverN 1,
+  gripping ++ ticks (deadlineTicks + 1) ++ [.rejected] ++ cmds 20 recoverN 2,
+  -- session replacement in `holdSafe`
+  gripping ++ ticks (deadlineTicks + 1) ++ [.replaceSession] ++ cmds 0 recoverN 2 ++ ticks 2
 ]
 
 /-! ## Random traces -/
@@ -140,9 +178,12 @@ def randomTrace (out : IO.FS.Stream) (seed choices : Nat) : IO Unit := do
     else
       s ← emitAll out s (ticks (holdTimeout + 10))
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  unless args == [] || args == ["directed"] do
+    throw (IO.userError "usage: tracegen [directed]")
   let out ← IO.getStdout
   for t in directed do
     trace out t
-  for seed in [1:41] do
-    randomTrace out (seed * 7919) 2500
+  if args == [] then
+    for seed in [1:41] do
+      randomTrace out (seed * 7919) 2500

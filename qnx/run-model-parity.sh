@@ -9,8 +9,11 @@
 # synthetic case with the largest score difference on the host, and full scale. In the guest:
 # the built-in checks, then --dump of every file. The dumps come back to build/qnx/model-parity/
 # and are compared with Python: same samples, same features, scores within the limit, same class.
-# Each guest dump is also compared with the host binary's dump of the same file; a difference
-# there is reported and is not a failure (the limit is against Python).
+# Each guest dump is also compared with the host binary's dump of the same file
+# (tests/compare_parity_dumps.py): header lines, line and field counts, window positions, CRC-32,
+# the 40 features and the class must be the same text; only the six scores may differ, by no
+# more than the Python limit. The largest host-to-guest score difference is reported; anything
+# else that differs, or a larger score difference, is a failure.
 #
 # Needs: `make build/model_parity_test build/qnx/model_parity_test` done (make model-parity-qnx
 # does it), guest running (qnx/run-guest.sh). Report in build/qnx/model-parity/report.txt; its
@@ -74,7 +77,7 @@ fi
 
 # 2. Every window of every file, guest against Python; then guest dump against host dump.
 check_file() {  # <label> <file.emg> <segment> <windows>
-    local label="$1" emg="$2" segment="$3" windows="$4" result n
+    local label="$1" emg="$2" segment="$3" windows="$4" result status
     if ! "${GUEST[@]}" "cd $GUEST_DIR && ./model_parity_test --dump $(basename "$emg") $segment" \
          > "$OUT/$label.dump" 2> "$OUT/$label.err"; then
         rc=1
@@ -84,12 +87,22 @@ check_file() {  # <label> <file.emg> <segment> <windows>
     result="$(python3 "$ROOT/tests/check_model_parity.py" --name "guest $label" --emg "$emg" \
               --segment "$segment" --expect-windows "$windows" "$OUT/$label.dump" 2>&1)" || rc=1
     say "$result"
-    "$ROOT/build/model_parity_test" --dump "$emg" "$segment" > "$OUT/$label.host.dump"
+    if ! "$ROOT/build/model_parity_test" --dump "$emg" "$segment" > "$OUT/$label.host.dump" 2> "$OUT/$label.host.err"; then
+        rc=1
+        say "FAIL guest $label: --dump failed on the host: $(head -1 "$OUT/$label.host.err")"
+        return
+    fi
     if cmp -s "$OUT/$label.dump" "$OUT/$label.host.dump"; then
         say "guest $label: identical to the host dump"
     else
-        n="$(diff "$OUT/$label.host.dump" "$OUT/$label.dump" | grep -c '^>')"
-        say "guest $label: differs from the host dump in $n lines (reported, not a failure)"
+        result="$(python3 "$ROOT/tests/compare_parity_dumps.py" --name "guest $label" \
+                  "$OUT/$label.host.dump" "$OUT/$label.dump" 2>&1)"
+        status=$?
+        if [ "$status" -ne 0 ]; then
+            rc=1
+            case "$result" in FAIL*) ;; *) result="FAIL guest $label: host-to-guest comparison exit $status: $result" ;; esac
+        fi
+        say "$result"
     fi
 }
 check_file replay "$REPLAY" "$REPLAY_SEGMENT" "$REPLAY_WINDOWS"

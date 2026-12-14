@@ -1,0 +1,138 @@
+# steadyhand's security policy: one type per program the launcher starts, and the launcher's.
+#
+# Compiled on the host (`secpolcompile -m`) into build/secpol/steadyhand.bin and pushed into
+# the running guest by qnx/secpol-push.sh, which `make guest-up` calls; gone at the next boot.
+# The compiled policy is never committed. How it gets into the guest, and what is not yet
+# shown: docs/security.md. The type names are also in launcher/lifecycle.{h,cpp} (typeFor).
+#
+# Every process is root under this policy except the classifier, which the launcher starts
+# under user id and group id 2001 (launch::kClassifierUid, kClassifierGid; no name in the
+# guest). A typed process has only the abilities its type lists; an untyped root process
+# (type `default`) reaches every typed one without a rule.
+#
+# | type            | program     | may do                                            | why                                    |
+# |-----------------|-------------|---------------------------------------------------|----------------------------------------|
+# | default         | every       | what root and non-root processes may do without   | the guest's own services, ssh logins,  |
+# |                 | untyped     | a policy (default_priv, nonroot_priv); attach and | the scenario harness, its fixtures and |
+# |                 | process     | link any path; become sh_launcher_t               | faultctl go on working; the launcher   |
+# |                 |             |                                                   | is started untyped, takes its own type |
+# | sh_launcher_t   | launcher    | start a process under each of the five types      | it starts the pipeline, the load and,  |
+# |                 |             | below; name_attach steadyhand/launcher; connect   | on a request, the rogue; control       |
+# |                 |             | to the supervisor's channel and to emg-resmgr's   | requests; status, events, authorize,   |
+# |                 |             |                                                   | restart, quit; the sensor fault devctl |
+# |                 |             |                                                   | on /dev/emg                            |
+# |                 |             | start a process under user id 2001 and group id   | the classifier's ids, as spawn         |
+# |                 |             | 2001, no other (spawn_setuid, spawn_setgid)       | attributes; SPAWN_SETUID(2001), then   |
+# |                 |             |                                                   | SPAWN_SETGID(2001) were named          |
+# |                 |             | give a file to another user (iofunc/chown).       | the two record files of an audit run's |
+# |                 |             | NOT limited to 2001: with `:2001` the chown was   | classifier, made by the launcher in a  |
+# |                 |             | still refused                                     | directory only root may write          |
+# |                 |             | send signal 0, 9 (SIGKILL) and 23 (SIGSTOP) to a  | is the classifier there, kill, freeze; |
+# |                 |             | process of another user id. NOT limited to 2001:  | SIGNAL(9), SIGNAL(23), SIGNAL(0) were  |
+# |                 |             | the ability's range is the signal number. SIGCONT | named, in that order                   |
+# |                 |             | to the classifier needed no rule                  |                                        |
+# |                 |             | read the memory of a process of user id 2001, no  | the classifier's start time for the    |
+# |                 |             | other (xprocess_mem_read)                         | children record (-k): DCMD_PROC_INFO   |
+# |                 |             |                                                   | on /proc/<pid>/as, opened read-only;   |
+# |                 |             |                                                   | XPROCESS_MEM_READ(2001) was named      |
+# | sh_supervisor_t | supervisor  | name_attach steadyhand-supervisor                 | the one name every sender opens        |
+# | sh_handsim_t    | hand-sim    | connect to the supervisor's channel; io-sock's    | force samples, limit replies; the one  |
+# |                 |             | ability network/jailroot                          | outgoing TCP socket of the telemetry   |
+# |                 |             |                                                   | thread (-t): without it connect() is   |
+# |                 |             |                                                   | refused, "Operation not permitted"     |
+# | sh_resmgr_t     | emg-resmgr  | attach the path /dev/emg; connect to the          | the device; window registrations       |
+# |                 |             | supervisor's channel                              | (source receipts)                      |
+# | sh_classifier_t | classifier; | connect to emg-resmgr's channel and to the        | reads /dev/emg, sends commands;        |
+# |                 | rogue, on a | supervisor's                                      | nothing else. The rogue (`faultctl     |
+# |                 | request     |                                                   | rogue`) shows what the type is refused |
+# | sh_load_t       | cpu-load    | nothing beyond running                            | it only uses its CPU                   |
+#
+# The devctls of /dev/emg that change what readers get. Not rules of this file's language:
+# the kernel has no rule per devctl code, and an ability named here would have to be created
+# by emg-resmgr, for which sh_resmgr_t would need able_create (no range: any ability). So
+# emg-resmgr compares the sender's type id, which the kernel puts into every message, with the
+# ids of the names below, found in this policy when it starts (emg-resmgr/main.cpp,
+# common/emg_stream.h). Any other type: EPERM, nothing changed. Reads and DCMD_EMG_INFO:
+# every opener.
+#
+# | devctl          | served to                | why                                             |
+# |-----------------|--------------------------|-------------------------------------------------|
+# | DCMD_EMG_REWIND | default                  | the scenario harness's reader (clf-replay); no  |
+# |                 |                          | pipeline process may rewind, the launcher       |
+# |                 |                          | included (owner, Dec 10)                        |
+# | DCMD_EMG_FAULT  | default, sh_launcher_t   | the harness's reader (emg-fault); the           |
+# |                 |                          | launcher's sensor fault request. `default`      |
+# |                 |                          | reaches every typed process without a rule      |
+# |                 |                          | anyway, so refusing it here would close nothing |
+#
+# No pipeline type has a rule to connect to the launcher's channel. Scenario policy-denied
+# (fixtures/rogue.cpp) shows the kernel refusing that connect, a name_attach and a kill of
+# hand-sim to a process of sh_classifier_t under user id 2001; the other types' refusals are
+# read from this table, not tested (docs/security.md).
+# Files (the records under -o, the replay file) and stdout needed no rule: a typed root
+# process opens them as before. Every rule but network/jailroot was written from the probe's
+# findings before the first run; that one was added after `secpolmonitor -apun` named it, and
+# so was each of the launcher's five abilities for the non-root classifier (iofunc/chown,
+# spawn_setuid, spawn_setgid, signal, xprocess_mem_read), one at a time.
+# The classifier's type has no rule for its user id: /dev/emg is mode 0666, its program and
+# the run directory are readable and searchable by others (which is why the run directories
+# are not under /data/home/root), and connect is not changed by a user id.
+
+type default;
+type sh_launcher_t;
+type sh_supervisor_t;
+type sh_handsim_t;
+type sh_resmgr_t;
+type sh_classifier_t;
+type sh_load_t;
+
+# Abilities created by name (io-sock's; the resource manager library's, asked of a process
+# that gives a file to another user); the compiler knows only the kernel's own.
+ability network/jailroot;
+ability iofunc/chown;
+
+allow default self:ability {
+    default_priv
+    nonroot_priv
+    settypeid:sh_launcher_t
+};
+allow_attach default /...;
+allow_link default /...;
+# sshd-auth, once a policy is in force, asks the policy file for the type derived from its
+# own type and the name `privsep`, and ends the login when there is none.
+derive_type default privsep default;
+
+allow sh_launcher_t self:ability {
+    settypeid:sh_supervisor_t,sh_handsim_t,sh_resmgr_t,sh_classifier_t,sh_load_t
+    pathspace
+    public_channel
+    iofunc/chown
+    spawn_setuid:2001
+    spawn_setgid:2001
+    signal:0,9,23
+    xprocess_mem_read:2001
+};
+allow_attach sh_launcher_t /dev/name/local/steadyhand/launcher;
+allow sh_launcher_t sh_supervisor_t:channel connect;
+allow sh_launcher_t sh_resmgr_t:channel connect;
+
+allow sh_supervisor_t self:ability {
+    pathspace
+    public_channel
+};
+allow_attach sh_supervisor_t /dev/name/local/steadyhand-supervisor;
+
+allow sh_handsim_t sh_supervisor_t:channel connect;
+allow sh_handsim_t self:ability {
+    network/jailroot
+};
+
+allow sh_resmgr_t self:ability {
+    pathspace
+    public_channel
+};
+allow_attach sh_resmgr_t /dev/emg;
+allow sh_resmgr_t sh_supervisor_t:channel connect;
+
+allow sh_classifier_t sh_resmgr_t:channel connect;
+allow sh_classifier_t sh_supervisor_t:channel connect;

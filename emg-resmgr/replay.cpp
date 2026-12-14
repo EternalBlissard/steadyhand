@@ -125,6 +125,10 @@ void advance(Replay& r, std::uint64_t dueSamples, std::uint64_t nowNs) {
         m.flags = r.startNext ? kSegmentStart : 0;
         r.ring[k % r.ring.size()] = m;
         r.hopsDone = k;
+        if (r.fault.mode == kFaultFlatline && k == r.fault.firstHop) {
+            r.fault.flatSource = m.sourceIndex;   // only now certain: a rewind may have moved it
+            r.fault.flatKnown = true;
+        }
 
         // Where the next hop starts. File length and joins are multiples of alignSamples, and
         // so is the distance from any hop boundary to a later one that many samples on: the
@@ -164,9 +168,13 @@ const HopMeta* nextHop(Replay& r, Cursor& c) {
         c.overruns += static_cast<std::uint32_t>(skipped);
         r.overrunsTotal += skipped;
         c.next = oldest;
+        c.contiguous = 0;   // nothing handed out before the skip belongs to a window after it
     }
     if (c.next > r.hopsDone) return nullptr;
-    return &r.ring[c.next++ % r.ring.size()];
+    const HopMeta* m = &r.ring[c.next++ % r.ring.size()];
+    if ((m->flags & kSegmentStart) != 0) c.contiguous = 1;
+    else if (c.contiguous < kHopsPerWindow) ++c.contiguous;
+    return m;
 }
 
 void rewind(Replay& r) {
@@ -179,7 +187,41 @@ void rewind(Replay& r) {
     }
 }
 
-HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c) {
+FaultResult setFault(Replay& r, std::uint32_t mode, std::uint32_t hops, FaultReply& reply) {
+    if ((mode != kFaultNoise && mode != kFaultFlatline) || hops == 0 || hops > kFaultMaxHops) return FaultResult::Invalid;
+    if (r.fault.mode != 0 && r.hopsDone < r.fault.lastHop + r.ring.size()) return FaultResult::Busy;
+    r.fault = Fault{};
+    r.fault.mode = mode;
+    r.fault.firstHop = r.hopsDone + 1;
+    r.fault.lastHop = r.hopsDone + hops;
+    reply.firstHop = r.fault.firstHop;
+    reply.lastHop = r.fault.lastHop;
+    return FaultResult::Set;
+}
+
+std::uint32_t faultOf(const Replay& r, std::uint64_t hop) {
+    return r.fault.mode != 0 && hop >= r.fault.firstHop && hop <= r.fault.lastHop ? r.fault.mode : 0;
+}
+
+bool applyFault(const Replay& r, const HopMeta& m, const std::int16_t* fileSamples, std::int16_t* out) {
+    const std::uint32_t mode = faultOf(r, m.hop);
+    if (mode == 0) return false;
+    const std::size_t nCh = r.file.nChannels;
+    if (mode == kFaultFlatline) {
+        // A hop is complete before it is handed out, and the fault's first hop before any
+        // later one: flatKnown holds here. If it ever did not, this hop's own first frame.
+        const std::uint64_t frame = r.fault.flatKnown ? r.fault.flatSource : m.sourceIndex;
+        for (std::uint32_t i = 0; i < m.nSamples; ++i)
+            for (std::size_t ch = 0; ch < nCh; ++ch) out[i * nCh + ch] = fileSamples[frame * nCh + ch];
+        return true;
+    }
+    for (std::uint32_t i = 0; i < m.nSamples; ++i)
+        for (std::size_t ch = 0; ch < nCh; ++ch)
+            out[i * nCh + ch] = noisy(fileSamples[(m.sourceIndex + i) * nCh + ch], m.firstSample + i, static_cast<std::uint32_t>(ch));
+    return true;
+}
+
+HopHeader makeHeader(const Replay& r, const HopMeta& m, std::uint32_t overruns, std::uint64_t receiptId) {
     HopHeader h{};
     h.magic = kHopMagic;
     h.flags = m.flags;
@@ -189,7 +231,8 @@ HopHeader makeHeader(const Replay& r, const HopMeta& m, const Cursor& c) {
     h.completedNs = m.completedNs;
     h.nSamples = m.nSamples;
     h.nChannels = r.file.nChannels;
-    h.overruns = c.overruns;
+    h.overruns = overruns;
+    h.receiptId = receiptId;
     return h;
 }
 

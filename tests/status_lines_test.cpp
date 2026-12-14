@@ -29,9 +29,9 @@ void expect(bool ok, const std::string& what) {
     }
 }
 
-std::string statusLine(const msg::StatusReply& r, std::uint64_t ms, std::uint64_t held) {
+std::string statusLine(const msg::StatusReply& r, std::uint64_t ms, std::uint64_t held, std::uint32_t classifier = 1) {
     char buf[launch::kLineMax];
-    return std::string(buf, launch::formatStatus(r, ms, held, buf, sizeof buf));
+    return std::string(buf, launch::formatStatus(r, ms, held, classifier, buf, sizeof buf));
 }
 
 std::string eventsLine(const msg::EventsReply& r, std::uint64_t ms) {
@@ -54,16 +54,19 @@ void statusText() {
     r.unauthorized = 3;
     expect(statusLine(r, 12345, 4) ==
                "@status {\"v\":1,\"ms\":12345,\"tickMs\":10,\"source\":\"RecordedEmg\",\"runId\":7,\"run\":\"Failed\","
-               "\"failReason\":\"ForceStale\",\"mode\":\"HOLD_SAFE\",\"target\":2,\"refused\":3,\"held\":4}\n",
+               "\"failReason\":\"ForceStale\",\"mode\":\"HOLD_SAFE\",\"target\":2,\"refused\":3,\"held\":4,"
+               "\"classifier\":1}\n",
            "status line of a failed run");
+    expect(statusLine(r, 12345, 4, 2).find(",\"held\":4,\"classifier\":2}\n") != std::string::npos,
+           "the classifier's number is the line's last key");
 
     msg::StatusReply first{};
     first.mode = 2;
-    expect(statusLine(first, 0, 0) ==
+    expect(statusLine(first, 0, 0, 0) ==
                "@status {\"v\":1,\"ms\":0,\"tickMs\":10,\"source\":\"RecordedEmg\",\"runId\":0,"
                "\"run\":\"WaitingForForce\",\"failReason\":\"None\",\"mode\":\"RELAX_SAFE\",\"target\":0,"
-               "\"refused\":0,\"held\":0}\n",
-           "status line before the first run");
+               "\"refused\":0,\"held\":0,\"classifier\":0}\n",
+           "status line before the first run and the first classifier");
 
     const char* const modes[] = {"ACTIVE", "HOLD_SAFE", "RELAX_SAFE", "RECOVERING"};
     for (std::uint8_t m = 0; m < 4; ++m) {
@@ -93,14 +96,14 @@ void statusText() {
     big.runId = big.target = big.unauthorized = m32;
     big.failReason = msg::FailReason::ForceTimestamp;
     big.mode = 3;
-    const std::string longest = statusLine(big, m64, m64);
-    expect(longest.size() == 239 && longest.back() == '\n',
-           "every status field at its largest value: 239 bytes (" + std::to_string(longest.size()) + ")");
+    const std::string longest = statusLine(big, m64, m64, m32);
+    expect(longest.size() == 263 && longest.size() < launch::kLineMax && longest.back() == '\n',
+           "every status field at its largest value: 263 bytes, inside kLineMax (" + std::to_string(longest.size()) + ")");
 
     char tight[512];
     const std::string exact = statusLine(r, 12345, 4);
-    expect(launch::formatStatus(r, 12345, 4, tight, exact.size() + 1) == exact.size(), "a buffer of exactly line + 0 is enough");
-    expect(launch::formatStatus(r, 12345, 4, tight, exact.size()) == 0, "one byte less is reported as 0");
+    expect(launch::formatStatus(r, 12345, 4, 1, tight, exact.size() + 1) == exact.size(), "a buffer of exactly line + 0 is enough");
+    expect(launch::formatStatus(r, 12345, 4, 1, tight, exact.size()) == 0, "one byte less is reported as 0");
 }
 
 void eventsText() {

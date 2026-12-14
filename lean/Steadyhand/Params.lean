@@ -50,10 +50,16 @@ def relaxJointRate : Nat := 5
 /-- Counters saturate here instead of wrapping. Must exceed every limit above. -/
 def counterMax : Nat := 65535
 
-/-- Wrapper only, not in the model. A force sample older than this fails the run. Provisional. -/
+/-- Wrapper only, not in the model. A force sample older than this fails the run. Chosen value; margin: docs/qemu-timing.md, Limits chosen. -/
 def forceMaxAgeMs : Nat := 100
 
 /-- Wrapper only, not in the model. Largest force value the sensor can report. -/
 def forceSensorMax : Nat := 1023
+
+/-- Wrapper only, not in the model. Margin: docs/qemu-timing.md, Limits chosen. A command citing a source receipt whose window ended longer ago than this is rejected. Strict: expired when age > limit. -/
+def receiptMaxAgeMs : Nat := 100
+
+/-- Wrapper only, not in the model. Margin: docs/qemu-timing.md, Limits chosen. Source receipts the supervisor holds; the oldest is evicted when full. -/
+def receiptCapacity : Nat := 16
 
 end Steadyhand.Params

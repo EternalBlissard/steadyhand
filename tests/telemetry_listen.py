@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Listen for hand-sim's telemetry lines and check them. A test tool, not the bridge.
 
-    telemetry_listen.py <port> <seconds>
+    telemetry_listen.py <port> <seconds> [<stamp file>]
 
 Listens on 127.0.0.1:<port> for <seconds>, accepting one connection after another (hand-sim
 connects again after it lost one). Every complete line must be a JSON object with exactly
@@ -12,8 +12,21 @@ are counted, not checked. Nothing is ever written to a connection.
 Prints every line, then a summary: lines, connections, gaps in seq, whether the joints left
 the rest pose, and the last line. Exit status 1 on a bad line or when no line came, 2 on a
 usage error. Standard library only.
+
+With a stamp file (qnx/measure.sh, tests/host_gaps.py): one line per complete telemetry line,
+in the order they are printed,
+
+    <host time.monotonic_ns()> <connection number> <seq>
+
+The time is read once after the recv() that completed the line, so every line a recv()
+completed carries the same stamp; <seq> is the digits after the line's first `"seq":`, or `-`.
+Both outputs are then flushed after every recv(), so a listener that is killed leaves as many
+stamps as printed lines. The checks, the printed lines and the exit status are the same with
+and without it. Arrival times on the host of lines from a QEMU guest on a laptop, never
+hardware figures.
 """
 import json
+import re
 import socket
 import sys
 import time
@@ -56,7 +69,7 @@ def problem(text, last_seq):
 
 
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(__doc__.strip().split("\n\n")[1].strip(), file=sys.stderr)
         return 2
     try:
@@ -64,6 +77,8 @@ def main(argv):
     except ValueError:
         print("telemetry_listen: port and seconds must be numbers", file=sys.stderr)
         return 2
+
+    stamps = open(argv[3], "w") if len(argv) == 4 else None
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -95,11 +110,15 @@ def main(argv):
                     data = b""
                 if not data:
                     break
+                arrived = time.monotonic_ns() if stamps is not None else None
                 pending += data
                 *whole, pending = pending.split(b"\n")
                 for raw in whole:
                     text = raw.decode("utf-8", "replace")
                     print(text)
+                    if stamps is not None:
+                        seq = re.search(r'"seq":(\d+)', text)
+                        stamps.write(f"{arrived} {connections} {seq.group(1) if seq else '-'}\n")
                     lines += 1
                     why = problem(text, last_seq)
                     if why is not None:
@@ -112,9 +131,14 @@ def main(argv):
                     last_seq = line["seq"]
                     last_text = text
                     moved = moved or any(j != 0 for j in line["joints"])
+                if stamps is not None:
+                    sys.stdout.flush()
+                    stamps.flush()
         if pending:
             unfinished += 1
     server.close()
+    if stamps is not None:
+        stamps.close()
 
     print(f"telemetry_listen: {lines} line(s) on {connections} connection(s); {gaps} gap(s) in seq, "
           f"{missed} sample(s) not seen; {unfinished} unfinished line(s) at a connection's end; "

@@ -4,7 +4,7 @@ SHELL    := /bin/bash
 CXX      ?= g++
 CXXFLAGS ?= -std=c++20 -O2 -Wall -Wextra -Werror
 
-.PHONY: params proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run
+.PHONY: params proofs trace coverage run-control receipts event-ring plant telemetry emg-replay classifier launcher status-lines model model-parity model-parity-qnx trace-qnx qnx scenarios test-host clean check check-host dashboard-check status guest-up guest-down run replay measure measure-load measure-events measure-ladder starve-emg starve-trace
 
 QNX_SDP   ?= $(HOME)/qnx800
 IMAGE_DIR ?= $(HOME)/qnx-img
@@ -32,12 +32,19 @@ build/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h
 	$(CXX) $(CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
 
 build/run_control_test: tests/run_control_test.cpp supervisor/run_control.cpp supervisor/run_control.h \
-                        supervisor/step.h common/messages.h common/params.h
+                        supervisor/receipts.cpp supervisor/receipts.h supervisor/step.h common/messages.h common/params.h
 	mkdir -p build
-	$(CXX) $(CXXFLAGS) -o $@ tests/run_control_test.cpp supervisor/run_control.cpp
+	$(CXX) $(CXXFLAGS) -o $@ tests/run_control_test.cpp supervisor/run_control.cpp supervisor/receipts.cpp
 
 run-control: build/run_control_test         ## host tests for the supervisor's run control
 	./build/run_control_test
+
+build/receipts_test: tests/receipts_test.cpp supervisor/receipts.cpp supervisor/receipts.h common/params.h
+	mkdir -p build
+	$(CXX) $(CXXFLAGS) -o $@ tests/receipts_test.cpp supervisor/receipts.cpp
+
+receipts: build/receipts_test               ## host tests for the supervisor's receipt registry
+	./build/receipts_test
 
 build/event_ring_test: tests/event_ring_test.cpp supervisor/event_ring.cpp supervisor/event_ring.h common/messages.h
 	mkdir -p build
@@ -53,7 +60,7 @@ build/plant_test: tests/plant_test.cpp hand-sim/plant.cpp hand-sim/plant.h commo
 plant: build/plant_test                     ## host tests for the simulated hand
 	./build/plant_test
 
-build/telemetry_test: tests/telemetry_test.cpp hand-sim/telemetry.cpp hand-sim/telemetry.h common/messages.h
+build/telemetry_test: tests/telemetry_test.cpp hand-sim/telemetry.cpp hand-sim/telemetry.h common/messages.h common/sched.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -pthread -o $@ tests/telemetry_test.cpp hand-sim/telemetry.cpp
 
@@ -75,7 +82,7 @@ build/classifier_test: tests/classifier_test.cpp classifier/window.cpp classifie
 classifier: build/classifier_test           ## host tests for the classifier's window
 	./build/classifier_test
 
-build/launcher_test: tests/launcher_test.cpp launcher/lifecycle.cpp launcher/lifecycle.h
+build/launcher_test: tests/launcher_test.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/control.h common/messages.h common/sched.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) -o $@ tests/launcher_test.cpp launcher/lifecycle.cpp
 
@@ -118,6 +125,25 @@ model-parity-qnx: build/model_parity_test build/qnx/model_parity_test   ## featu
 trace: build/trace.txt build/trace_replay   ## replay Lean traces through the C++ twin
 	./build/trace_replay < build/trace.txt
 
+# The same replay on a host build with coverage counters (-O0, so that a source branch is a
+# branch of the binary). Fails when a line or branch of supervisor/step.cpp is not run by
+# the traces and is not in tests/step_coverage_allowed.txt. See docs/correspondence.md.
+build/coverage/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h common/params.h
+	mkdir -p build/coverage
+	$(CXX) -std=c++20 -O0 --coverage -Wall -Wextra -Werror -o $@ tests/trace_replay.cpp supervisor/step.cpp
+
+# The directed traces by themselves (the start of build/trace.txt, without the random ones).
+build/trace-directed.txt: lean/TraceGen.lean lean/Steadyhand/Step.lean lean/Steadyhand/Params.lean
+	mkdir -p build
+	cd lean && lake exe tracegen directed > ../build/trace-directed.txt
+
+# Twice: on the whole trace file, then on the directed traces alone, so that no line or
+# branch of step.cpp is left to the random traces only.
+coverage: build/trace.txt build/trace-directed.txt build/coverage/trace_replay   ## every line and branch of step.cpp is run by the traces, and by the directed ones alone
+	python3 tests/check_step_coverage.py
+	@echo "the directed traces alone:"
+	python3 tests/check_step_coverage.py --trace build/trace-directed.txt
+
 build/qnx/trace_replay: tests/trace_replay.cpp supervisor/step.cpp supervisor/step.h common/params.h
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ tests/trace_replay.cpp supervisor/step.cpp
@@ -133,21 +159,24 @@ trace-qnx: build/trace.txt build/trace_replay build/qnx/trace_replay   ## replay
 	@head -1 build/qnx/replay.out; echo "guest report identical to host report"
 
 QNX_BINS = build/qnx/supervisor build/qnx/producer build/qnx/force_fixture build/qnx/hand-sim \
-           build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/scenario
-QNX_DEPS = common/messages.h common/params.h supervisor/step.h
+           build/qnx/emg-resmgr build/qnx/emg_reader build/qnx/classifier build/qnx/launcher build/qnx/faultctl \
+           build/qnx/scenario build/qnx/clock_probe build/qnx/cpu-load build/qnx/event_flood \
+           build/qnx/secpol_target build/qnx/secpol_actor build/qnx/rogue
+QNX_DEPS = common/messages.h common/params.h common/sched.h supervisor/step.h
 
 build/qnx/supervisor: supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/run_control.h \
+                      supervisor/receipts.cpp supervisor/receipts.h \
                       supervisor/event_ring.cpp supervisor/event_ring.h supervisor/step.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/event_ring.cpp supervisor/step.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ supervisor/wrapper.cpp supervisor/run_control.cpp supervisor/receipts.cpp supervisor/event_ring.cpp supervisor/step.cpp
 
 build/qnx/hand-sim: hand-sim/main.cpp hand-sim/plant.cpp hand-sim/plant.h hand-sim/telemetry.cpp hand-sim/telemetry.h $(QNX_DEPS)
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ hand-sim/main.cpp hand-sim/plant.cpp hand-sim/telemetry.cpp -lsocket
 
-build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h
+build/qnx/emg-resmgr: emg-resmgr/main.cpp emg-resmgr/replay.cpp emg-resmgr/replay.h common/emg_stream.h common/messages.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ emg-resmgr/main.cpp emg-resmgr/replay.cpp -lsecpol
 
 build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/window.h classifier/features.h \
                       classifier/model_eval.h classifier/hold.h common/model.h common/emg_stream.h common/messages.h
@@ -155,16 +184,34 @@ build/qnx/classifier: classifier/main.cpp classifier/window.cpp classifier/windo
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ classifier/main.cpp classifier/window.cpp
 
 build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.h launcher/status_lines.cpp \
-                    launcher/status_lines.h common/messages.h common/params.h
+                    launcher/status_lines.h launcher/control.h common/messages.h common/params.h common/emg_stream.h common/sched.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp -lsecpol
 
-build/qnx/emg_reader: common/emg_stream.h
+build/qnx/faultctl: faultctl/main.cpp launcher/control.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp
+
+build/qnx/cpu-load: load/main.cpp launcher/control.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ load/main.cpp
+
+build/qnx/emg_reader: common/emg_stream.h emg-resmgr/replay.h
 
 # The scenario runner listens on a TCP port for hand-sim's telemetry.
-build/qnx/scenario: fixtures/scenario.cpp $(QNX_DEPS)
+build/qnx/scenario: fixtures/scenario.cpp launcher/control.h $(QNX_DEPS)
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsocket -lsecpol
+
+# Scenario policy-denied: what the classifier's type and user id are refused (docs/security.md).
+build/qnx/rogue: fixtures/rogue.cpp common/emg_stream.h launcher/control.h
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsecpol
+
+# The T5h toy-policy probe (docs/qnx-feature-check.md); started by hand, in no scenario.
+build/qnx/secpol_target build/qnx/secpol_actor: build/qnx/%: fixtures/%.cpp
+	mkdir -p build/qnx
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ $< -lsecpol
 
 build/qnx/%: fixtures/%.cpp $(QNX_DEPS)
 	mkdir -p build/qnx
@@ -178,7 +225,7 @@ SCENARIO ?= all
 scenarios: qnx
 	qnx/run-scenarios.sh $(SCENARIO)
 
-test-host: proofs trace run-control event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
+test-host: proofs trace coverage run-control receipts event-ring plant telemetry emg-replay classifier launcher status-lines model-parity   ## everything that runs without QNX
 	python3 -m pytest tests -q
 
 # Short reports for day-to-day use; full output lands in build/check/.
@@ -198,7 +245,51 @@ status:                                     ## branch, working tree, guest, last
 run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address
 	@qnx/run.sh start
 
-guest-up:                                   ## start the guest if needed and wait for it
+# Timing distributions of the unloaded real pipeline (qnx/measure.sh, docs/qemu-timing.md):
+# restarts the guest, five valid runs of 120 s, report written anew under build/measure/baseline/.
+# Not part of `make check`. Chooses no limit. This machine only.
+measure: qnx                                ## baseline timing series in the guest; report in build/measure/baseline/
+	@qnx/measure.sh baseline
+
+# The same quantities under the starvation load (qnx/measure.sh load, docs/qemu-timing.md):
+# restarts the guest, five valid runs of 120 s with 10 loads each, report written anew under
+# build/measure/load/. Not part of `make check`. Chooses no limit. This machine only.
+measure-load: qnx                           ## timing series under the starvation load; report in build/measure/load/
+	@qnx/measure.sh load
+
+# The same quantities under a flood of refused event requests (qnx/measure.sh events,
+# fixtures/event_flood.cpp, docs/qemu-timing.md): restarts the guest, five valid runs of 120 s
+# with 10 floods each, report written anew under build/measure/events/. Not part of `make check`.
+# Chooses no limit. This machine only.
+measure-events: qnx                         ## timing series under refused event requests; report in build/measure/events/
+	@qnx/measure.sh events
+
+# The event-request flood at rising rates (qnx/flood-ladder.sh, docs/qemu-timing.md): per rate
+# one series of `qnx/measure.sh events` with FLOOD_RATE on a fresh guest, 2 valid runs of 120 s
+# with 10 floods each; summary by tests/flood_ladder.py under build/measure/ladder/. Not part of
+# `make check`. Chooses no limit. This machine only. About 40 minutes.
+measure-ladder: qnx                         ## event-request flood at rising rates; summary in build/measure/ladder/
+	@qnx/flood-ladder.sh
+
+# The EMG stream under classifier starvation (qnx/run-scenarios.sh starve-emg, docs/scheduling.md):
+# restarts the guest, three arms of 20 valid runs, report written anew under
+# build/measure/starve-emg/. Not part of `make check`. Chooses nothing. This machine only.
+starve-emg: qnx                             ## starvation series in the guest; report in build/measure/starve-emg/
+	@qnx/run-scenarios.sh starve-emg
+
+# Arm B of that series under the kernel tracer (qnx/run-scenarios.sh starve-trace, docs/trace.md):
+# restarts the guest, five valid runs, each capture printed and read by tests/trace_lift.py,
+# report written anew under build/measure/starve-trace/. Not part of `make check`. Order and
+# priorities only. This machine only.
+starve-trace: qnx                           ## arm B under the kernel tracer; report in build/measure/starve-trace/
+	@qnx/run-scenarios.sh starve-trace
+
+# A recording of a run (host/sessions/, written by `make run`) on the page. Needs no QNX.
+replay:                                     ## make replay REC=<file>: a recorded run as TELEMETRY REPLAY
+	@test -n "$(REC)" || { echo "usage: make replay REC=<recording under host/sessions/>" >&2; exit 2; }
+	@python3 host/bridge.py --replay "$(REC)"
+
+guest-up:                                   ## start the guest if needed, wait for it, push the security policy
 	@qnx/check.sh guest-up
 
 guest-down:
