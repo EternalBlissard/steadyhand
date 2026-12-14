@@ -2028,6 +2028,96 @@ After a load on Dec 11: 50 of the 849 samples are the first window after each lo
 - No limit is chosen in this section. On the day of the series the two values went to the
   owner for a decision; what was decided is in "Limits chosen", "Source receipts".
 
+## Baseline repeated at the G3 gate (2026-12-11 and 2026-12-14)
+
+**Status: two more baseline series (`make measure`), each 5 valid runs of the 5 wanted in 5
+attempts, none VOID, none REFUSED, with the standing 500 MB swap limit. In both, the largest
+value of several quantities is above the largest value the sections above give for the
+baseline. No limit is changed here.**
+
+Every figure in this section is a QEMU guest time on a laptop, taken from the guest's
+`CLOCK_MONOTONIC`. None is a hardware figure and none is a worst case. The series of Dec 10
+and Dec 11 in the sections above are left as they were written.
+
+### Environment of the day
+
+| Item | Dec 11 | Dec 14 |
+|---|---|---|
+| Revision | `0bf3567` | `0bf3567` |
+| Series started | gate day, before the gate's check | 03:29 UTC |
+| Host | the laptop of the table at the top | the same; last restarted 2026-12-13 16:31 UTC, so not on the day; other agent sessions were open on the host during the series |
+| QEMU, guest | as in "Baseline, unloaded pipeline" | QEMU 8.2.2, KVM nested under WSL2, 2 virtual CPUs, 1 GB; QNX 8.0.0 x86_64, started fresh by the series |
+| Host memory | not kept | swap 7 MB in use at every reading; 2821 to 3077 MB available |
+| Report | written over by the later series; only the four largest values below were recorded at the time | `build/measure/baseline/report.md` of the day (not in the repository) |
+
+### Figures
+
+Largest value over all 5 valid runs of each series. "Documented" is the largest baseline value
+in the sections above: Dec 10 for 1, 2a, 2b, 3a, 4a and 5a; Dec 11 (with the window
+registration in the pipeline) for 3c and 3e.
+
+| Quantity | Documented | Dec 11 | Dec 14 |
+|---|---:|---:|---:|
+| 1 Force age, microseconds | 1538 | not recorded | 1137 |
+| 2a Force cadence at the source, microseconds | 13610.1 | not recorded | 19276.8 |
+| 2b Force cadence at the supervisor, microseconds | 13875 | 19.7 ms (recorded as "force cadence", 2a or 2b not said) | 18967 |
+| 3a Command gap, consecutive hops, microseconds | 53245 | 55.9 ms | 55661 |
+| 3c Window age at the send, microseconds | 3442 | 4655 | 5880 |
+| 3e Receipt age at admission, microseconds | 5535 | 6024 | 7645 |
+| 4a Command-to-application delay, every command, microseconds | 6349.9 | not recorded | 9723.2 |
+| 5a Tick lateness, spacing minus the period, microseconds | 6474 | not recorded | 3994 |
+
+Dec 14, over all 5 valid runs (microseconds):
+
+| Quantity | count | smallest | median | 99th | 99.9th | largest |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 Force age | 59984 | 1 | 2 | 16 | 167 | 1137 |
+| 2a Force cadence at the source | 59984 | 3977.9 | 9998.8 | 10256.1 | 11349.3 | 19276.8 |
+| 2b Force cadence at the supervisor | 59979 | 3981 | 9999 | 10261 | 11429 | 18967 |
+| 3a Command gap, consecutive hops | 11508 | 42679 | 50001 | 50579 | 51758 | 55661 |
+| 3c Window age at the send | 11628 | 96 | 301 | 594 | 1703 | 5880 |
+| 3e Receipt age at admission | 11628 | 129 | 450 | 877 | 2433 | 7645 |
+| 4a Command-to-application delay, every command | 11628 | 53.1 | 5268.8 | 8879.3 | 9110.0 | 9723.2 |
+| 5a Tick lateness, spacing minus the period | 59981 | -3897 | -1 | 204 | 774 | 3994 |
+
+### What the figures say, as facts
+
+- On Dec 14 the largest values of 2a, 2b, 3a, 3c and 3e are all in run 2, the run that also
+  has the series' largest force age (1137). The largest 4a is in run 4 (9723.2), whose median
+  is 8674.9; the medians of the other four runs are 4417.7 to 6341.4.
+- Medians and 99th percentiles of 1, 2a, 2b, 3a and 5a are within a few microseconds to a few
+  tens of microseconds of the Dec 10 baseline. The median of 4a is 5268.8 against 3797.7 on
+  Dec 10; Dec 10 was taken before the window registration was in the pipeline.
+- All 11628 commands of Dec 14 were admitted; none was answered `receipt expired`. No run
+  had a timer overrun or a command with no application seen. The largest tick spacing was
+  13994, below the 16474 of Dec 10.
+- The four quantities recorded on Dec 11 were above the documented value on both days.
+  Window age at the send and receipt age were higher on Dec 14 than on Dec 11; force cadence
+  and command gap were within 0.8 ms of Dec 11.
+- Against "Limits chosen": two rows name a largest figure that Dec 14 exceeds. Window age at
+  the send outside a load, 3.00 ms there, was 5.88 ms: 400 / 5.88 = 68 times for
+  `kDefaultRingHops` in place of 133. Receipt age at admission, 6.59 ms there, was 7.65 ms:
+  100 / 7.65 = 13 times for `receiptMaxAgeMs`. The figures named for `forceMaxAgeMs`
+  (29.36 ms and 35.16 ms, in the event-flood series) and for the command-to-application
+  delay (21.70 ms) are not exceeded.
+- Decided by the project owner on 2026-12-14, after reading the figures above: the higher
+  largest values are taken as spread of the QEMU setup and recorded here; their cause is not
+  looked for. Every limit keeps its value. For the two rows named above the margins are now
+  68 times and 13 times; the tables of "Limits chosen" are left as they were written.
+
+### Limits
+
+- Two series of five runs of 120 s, each on one boot of the guest. The largest of a column is
+  the largest seen in those runs, nothing more.
+- Of the Dec 11 series only four largest values were kept. Which runs they came from, the
+  other quantities and the host's memory that day cannot be read back.
+- The Dec 14 host was not a clean one in the sense of the gate rule: it had not been
+  restarted that day and other agent sessions were open. What those sessions did to the
+  figures was not examined. Swap in use was 7 MB throughout.
+- Why the largest values are higher than on Dec 10 and Dec 11 was not examined. Run 2 of
+  Dec 14 was not read against the host probe or a kernel trace.
+- The limits of "Baseline, unloaded pipeline" apply here as well.
+
 ## Limits chosen (2026-12-10)
 
 The project owner set these limits on 2026-12-10 after reading the sections above. Every one
