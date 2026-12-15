@@ -80,10 +80,21 @@
 // connect to a process of the classifier's type (scenario policy-denied: name_open fails,
 // "Operation not permitted") and, by the same table but not tested, to hand-sim's, the
 // supervisor's, emg-resmgr's and the load's.
-// KNOWN LIMIT: any untyped process in the guest (faultctl, the scenario harness, an ssh
-// login) may still open this name and send a request. The launcher does not check who the
-// caller is; it only logs the caller's pid.
-// What a caller can cause is bounded by the rules below: one restart of a
+// An untyped process (type `default`: the scenario harness, an ssh login) reaches every typed
+// one without a rule, so the kernel lets it open this name too. The launcher therefore checks
+// the caller itself: the kernel puts the sender's type id into every message, and a
+// well-formed request is answered only when that id is the one of sh_faultctl_t
+// (launch::kFaultctlType), looked up in the policy when the launcher starts. Any other type:
+// `rejected: caller's type is not faultctl's` (Reason::CallerNotFaultctl), before any other
+// rule, nothing done. Every request line names the caller's pid and type id. faultctl takes
+// that type itself (faultctl/main.cpp); the policy gives the type the connect to this channel
+// and nothing else of the pipeline.
+// KNOWN LIMIT: the type keeps out the pipeline's own types and an untyped sender that does
+// not take it; it does not keep out root. The policy lets every untyped process take
+// sh_faultctl_t the way faultctl does (`default` holds settypeid for it), and any untyped
+// process may start faultctl. An id is looked up once: a policy pushed while the launcher
+// runs that numbers its types differently is not noticed.
+// What a caller of faultctl's type can cause is bounded by the rules below: one restart of a
 // run that has already Failed, the end of the current classifier, which is started again, and
 // one freeze of the current classifier at a time, each of the launcher's fixed length (so a
 // caller that asks again and again can keep the classifier stopped most of the time), and one
@@ -185,6 +196,7 @@ enum class Reason : std::uint16_t {
     SensorFaultActive = 10,
     LoadActive = 11,
     RogueActive = 12,
+    CallerNotFaultctl = 13,
 };
 
 inline const char* reasonText(Reason r) {
@@ -202,6 +214,7 @@ inline const char* reasonText(Reason r) {
         case Reason::SensorFaultActive: return "sensor fault active";
         case Reason::LoadActive: return "load active";
         case Reason::RogueActive: return "rogue active";
+        case Reason::CallerNotFaultctl: return "caller's type is not faultctl's";
     }
     return "?";
 }

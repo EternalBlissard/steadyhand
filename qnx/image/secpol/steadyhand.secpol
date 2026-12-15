@@ -1,4 +1,5 @@
-# steadyhand's security policy: one type per program the launcher starts, and the launcher's.
+# steadyhand's security policy: one type per program the launcher starts, the launcher's, and
+# faultctl's.
 #
 # Compiled on the host (`secpolcompile -m`) into build/secpol/steadyhand.bin and pushed into
 # the running guest by qnx/secpol-push.sh, which `make guest-up` calls; gone at the next boot.
@@ -13,9 +14,10 @@
 # | type            | program     | may do                                            | why                                    |
 # |-----------------|-------------|---------------------------------------------------|----------------------------------------|
 # | default         | every       | what root and non-root processes may do without   | the guest's own services, ssh logins,  |
-# |                 | untyped     | a policy (default_priv, nonroot_priv); attach and | the scenario harness, its fixtures and |
-# |                 | process     | link any path; become sh_launcher_t               | faultctl go on working; the launcher   |
-# |                 |             |                                                   | is started untyped, takes its own type |
+# |                 | untyped     | a policy (default_priv, nonroot_priv); attach and | the scenario harness and its fixtures  |
+# |                 | process     | link any path; become sh_launcher_t or            | go on working; the launcher and        |
+# |                 |             | sh_faultctl_t                                     | faultctl are started untyped and each  |
+# |                 |             |                                                   | takes its own type                     |
 # | sh_launcher_t   | launcher    | start a process under each of the five types      | it starts the pipeline, the load and,  |
 # |                 |             | below; name_attach steadyhand/launcher; connect   | on a request, the rogue; control       |
 # |                 |             | to the supervisor's channel and to emg-resmgr's   | requests; status, events, authorize,   |
@@ -46,6 +48,10 @@
 # |                 | rogue, on a | supervisor's                                      | nothing else. The rogue (`faultctl     |
 # |                 | request     |                                                   | rogue`) shows what the type is refused |
 # | sh_load_t       | cpu-load    | nothing beyond running                            | it only uses its CPU                   |
+# | sh_faultctl_t   | faultctl    | connect to the launcher's channel. Nothing more:  | control requests: the launcher answers |
+# |                 |             | `secpolmonitor -apun` named nothing beside one    | one only to a caller of this type, by  |
+# |                 |             | `faultctl noise 1` that was accepted (start,      | its own comparison of the sender's     |
+# |                 |             | take the type, connect, print, exit; QEMU guest)  | type id (launcher/control.h)           |
 #
 # The devctls of /dev/emg that change what readers get. Not rules of this file's language:
 # the kernel has no rule per devctl code, and an ability named here would have to be created
@@ -65,10 +71,15 @@
 # |                 |                          | reaches every typed process without a rule      |
 # |                 |                          | anyway, so refusing it here would close nothing |
 #
-# No pipeline type has a rule to connect to the launcher's channel. Scenario policy-denied
-# (fixtures/rogue.cpp) shows the kernel refusing that connect, a name_attach and a kill of
-# hand-sim to a process of sh_classifier_t under user id 2001; the other types' refusals are
-# read from this table, not tested (docs/security.md).
+# No type the launcher starts has a rule to connect to the launcher's channel; sh_faultctl_t
+# alone has one. Scenario policy-denied (fixtures/rogue.cpp) shows the kernel refusing that
+# connect, a name_attach and a kill of hand-sim to a process of sh_classifier_t under user id
+# 2001; the other types' refusals are read from this table, not tested (docs/security.md).
+# sh_faultctl_t has no rule for the supervisor's channel, emg-resmgr's or /dev/emg: read from
+# this table, not tested. The kernel lets an untyped root process connect to the launcher
+# without any rule, so the launcher itself refuses a request whose sender's type id is not
+# sh_faultctl_t's (scenario launch-kill-recover). Not closed: `default` may take sh_faultctl_t
+# (the settypeid below), as faultctl does, and any untyped process may start faultctl.
 # Files (the records under -o, the replay file) and stdout needed no rule: a typed root
 # process opens them as before. Every rule but network/jailroot was written from the probe's
 # findings before the first run; that one was added after `secpolmonitor -apun` named it, and
@@ -85,6 +96,7 @@ type sh_handsim_t;
 type sh_resmgr_t;
 type sh_classifier_t;
 type sh_load_t;
+type sh_faultctl_t;
 
 # Abilities created by name (io-sock's; the resource manager library's, asked of a process
 # that gives a file to another user); the compiler knows only the kernel's own.
@@ -94,7 +106,7 @@ ability iofunc/chown;
 allow default self:ability {
     default_priv
     nonroot_priv
-    settypeid:sh_launcher_t
+    settypeid:sh_launcher_t,sh_faultctl_t
 };
 allow_attach default /...;
 allow_link default /...;
@@ -136,3 +148,5 @@ allow sh_resmgr_t sh_supervisor_t:channel connect;
 
 allow sh_classifier_t sh_resmgr_t:channel connect;
 allow sh_classifier_t sh_supervisor_t:channel connect;
+
+allow sh_faultctl_t sh_launcher_t:channel connect;

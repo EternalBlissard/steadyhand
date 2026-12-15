@@ -1,0 +1,19 @@
+# Files added to the boot image (/proc/boot in the guest) for the security policy.
+# secpol.bin is the project's policy as build-image.sh compiled it (secpolcompile -m of
+# qnx/image/secpol/steadyhand.secpol), kept under the image work directory, never in the
+# repository. /proc/boot/secpol.bin is the only place libsecpol reads type names from.
+secpol.bin=local/misc_files/steadyhand-secpol.bin
+# The SDP's own secpolpush; the stock image has none.
+secpolpush=bin/secpolpush
+# Run once at boot from post_start.custom, after the system's services and before the
+# self-test. The mark is
+# a second name of the policy file and is made only when the push succeeded; qnx/secpol-push.sh
+# reads it to tell that the policy in /proc/boot is the one in force.
+steadyhand-secpol.sh = {
+if secpolpush /proc/boot/secpol.bin; then
+    ln -sP /proc/boot/secpol.bin /proc/boot/steadyhand-secpol.boot
+    echo "---> steadyhand security policy pushed at boot"
+else
+    echo "---> steadyhand security policy NOT pushed at boot"
+fi
+}

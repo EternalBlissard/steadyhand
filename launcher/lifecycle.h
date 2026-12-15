@@ -97,6 +97,16 @@ std::string rogueOutputFile(const Config& c, int number);
 const char* typeFor(Role role);
 inline constexpr char kLauncherType[] = "sh_launcher_t";
 inline constexpr char kLoadType[] = "sh_load_t";
+// The type faultctl (faultctl/main.cpp) takes itself before it opens the launcher's name. The
+// launcher looks its id up in the policy at its start and answers a control request only to a
+// caller of that type (callerVerdict).
+inline constexpr char kFaultctlType[] = "sh_faultctl_t";
+
+// Who may ask: the verdict on the caller of a well-formed control request, given before
+// verdict()'s rules and whatever the request says. `callerType` is the type id the kernel
+// put into the message, `faultctlType` the id of kFaultctlType in the policy. None: go on to
+// the request's own rules. Else CallerNotFaultctl: answered so, nothing done.
+control::Reason callerVerdict(std::uint32_t callerType, std::uint32_t faultctlType);
 
 // The user id and group id a child is started under, as a posix_spawn attribute beside its
 // type and row. Only the classifier has one: the supervisor, hand-sim, emg-resmgr, the load

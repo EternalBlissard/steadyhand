@@ -19,8 +19,9 @@ MODE="${1:-all}"
 guest_answers() { qnx/run-guest.sh ssh true >/dev/null 2>&1; }
 
 # The guest answers and the project's security policy is in force in it (qnx/secpol-push.sh:
-# pushed after every start, left alone when the same policy is already there). A push that
-# fails is a guest that is not up: the launcher starts nothing without the policy.
+# the image pushes its own at boot; pushed here only when the source differs from what is in
+# force). A push that fails is a guest that is not up: the launcher starts nothing without
+# the policy.
 guest_up() {
     if guest_answers; then echo "guest      up (already running)"; qnx/secpol-push.sh; return $?; fi
     qnx/run-guest.sh start >"$OUT/guest.log" 2>&1

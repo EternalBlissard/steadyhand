@@ -265,6 +265,10 @@ const char* typeFor(Role role) {
     return "";   // not reached; no policy has a type of this name, so the spawn would fail
 }
 
+control::Reason callerVerdict(std::uint32_t callerType, std::uint32_t faultctlType) {
+    return callerType == faultctlType ? control::Reason::None : control::Reason::CallerNotFaultctl;
+}
+
 std::vector<std::string> rogueArgs(std::int32_t handSimPid) {
     return {kRogueProgram, std::to_string(handSimPid), control::kRogueName};
 }

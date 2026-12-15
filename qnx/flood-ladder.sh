@@ -52,7 +52,7 @@ mkdir -p "$OUT" || exit 1
     echo "# steadyhand flood ladder: steps $STEPS; $RUNS valid runs wanted per step, at most $ATTEMPTS attempts"
     echo "# date:      $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "# revision:  $(git rev-parse --short HEAD)$(git diff --quiet || echo ' (uncommitted changes)')"
-    echo "# void rule: host swap used above ${SWAP_LIMIT_MB:-500} MB or less than 1500 MB available, at either reading of a run"
+    echo "# void rule: host swap used above ${SWAP_LIMIT_MB:-1000} MB or less than 1500 MB available, at either reading of a run"
     echo "# host before: $(free -m | sed -n 's/^Mem: *//p' | tr -s ' ') | swap $(free -m | sed -n 's/^Swap: *//p' | tr -s ' ')"
     echo "# All times are QEMU guest times on a laptop, not hardware measurements."
 } > "$OUT/steps.txt"

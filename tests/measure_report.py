@@ -32,7 +32,8 @@ Verdict of a run:
     VOID     a `free -m` reading before or after it shows swap used above the run's limit or
              less than 1500 MB available. The swap limit is 500 MB unless the run's host.txt
              has a line `swap_limit_mb <n>` (qnx/measure.sh writes the limit the series was
-             started with); the limit of every run is printed. Listed, in no figure.
+             started with, by default 1000 since Dec 14; 500 stays the reading of an old
+             record without that line); the limit of every run is printed. Listed, in no figure.
     REFUSED  the step log is INCOMPLETE or the records do not agree: the force sample numbers
              of .times, .meas and the M lines that say `run`; the command inputs of the log
              and the windows the classifiers sent and had answered `run`; the `c` lines of

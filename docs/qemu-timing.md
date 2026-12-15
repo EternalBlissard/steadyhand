@@ -66,7 +66,10 @@ window, after the reply or before the send as their headers say.
 
 A run is VOID, and in no figure, if either `free -m` reading shows swap used above the swap
 limit or less than 1500 MB available. The swap limit is 500 MB unless the series is started
-with another (`SWAP_LIMIT_MB`); the script writes the limit into every run's record and the
+with another (`SWAP_LIMIT_MB`; from Dec 14 on the scripts' own default is 1000 MB by the
+project owner's decision, so a series started after that day without the variable is judged
+at 1000 MB, while every series in this document was judged at the limit its section names,
+"standing limit" meaning 500 MB throughout); the script writes the limit into every run's record and the
 report prints it. This series was started with `SWAP_LIMIT_MB=1000`, the project owner's
 limit for 2026-12-10 only: the host had 803 MB of swap in use before the series and no
 restart that day. By the standing 500 MB limit all five runs would be VOID. A run whose records

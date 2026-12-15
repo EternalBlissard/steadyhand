@@ -2,16 +2,29 @@
 # The demo run: the pipeline in the QNX guest under `launcher -s -l`, the bridge on this
 # machine, one terminal. `make run` builds the programs and calls `run.sh start`.
 #
-#   qnx/run.sh start     start the guest if needed, copy the programs and the replay segment,
+#   qnx/run.sh start [<file.emg>]
+#                        start the guest if needed, copy the programs and the replay file,
 #                        start the launcher over one ssh session and the bridge reading its
 #                        "@" lines; prints the page's address. Ctrl-C stops both ends.
+#                        Without <file.emg> the replay file is data/sample/replay_p18.emg
+#                        (`make run EMG=<file.emg>` names another). Its joins file is the same
+#                        path with .joins for .emg and must exist (empty for a file without a
+#                        splice): the resource manager would serve a splice it is not told of
+#                        as continuous EMG. Both are copied to the guest under their own base
+#                        names, over a file of that name from an earlier run. The base name
+#                        must be letters, digits, "_", "." and "-" ending in .emg, not
+#                        starting with "-" or "."; the file and its joins file must be
+#                        readable. Else one REFUSED line, exit 2, and the guest is not touched.
+#                        The format is not checked here: what the launcher or emg-resmgr
+#                        refuses is in run.log.
 #   qnx/run.sh restart <runId>
 #                        `faultctl restart <runId>` in the guest: one restart request for that
 #                        run, which the launcher accepts or rejects. This is the bridge's
 #                        --restart-command; the bridge adds the run id as one word it wrote
 #                        itself from a number. The id must be 1 to 10 digits, else exit 2 and
 #                        nothing is sent. Exit status is faultctl's: 0 accepted, 1 rejected,
-#                        3 no launcher or no answer (255: ssh failed). faultctl's one line
+#                        3 no policy or no type for faultctl, no launcher or no answer (255:
+#                        ssh failed). faultctl's one line
 #                        (accepted, or rejected: <reason>) is on stdout.
 #   qnx/run.sh fault <action> <runId> [<classifier>]
 #                        `faultctl <action> <runId> [<classifier>]` in the guest: one fault
@@ -51,7 +64,7 @@ COPY_TRIES=8        # see the copy below
 guest() { "$ROOT/qnx/run-guest.sh" ssh "$@"; }
 
 usage() {
-    echo "usage: run.sh start|restart <runId>|fault <action> <runId> [<classifier>]|stop" >&2
+    echo "usage: run.sh start [<file.emg>]|restart <runId>|fault <action> <runId> [<classifier>]|stop" >&2
     exit 2
 }
 
@@ -89,11 +102,46 @@ stop)
     guest "kill -TERM \$(cat $PID_FILE 2>/dev/null) 2>/dev/null; true"
     exit $?
     ;;
-start) [ $# -eq 1 ] || usage ;;
+start) [ $# -le 2 ] || usage ;;
 *) usage ;;
 esac
 
+# The replay file. A path given is taken against the caller's directory; the default against
+# the repository.
+if [ $# -eq 2 ]; then
+    EMG_GIVEN="$2"
+    case "$2" in
+    /*) EMG_FILE="$2" ;;
+    *) EMG_FILE="$PWD/$2" ;;
+    esac
+else
+    EMG_GIVEN=data/sample/replay_p18.emg
+    EMG_FILE="$EMG_GIVEN"
+fi
 cd "$ROOT"
+# The base name is written into the launcher's command line in the guest, so only a name of
+# these characters gets there; the directory part stays on this machine, quoted. All three
+# refusals come before the guest is started or asked anything.
+EMG_NAME="${EMG_FILE##*/}"
+plain_emg_name() {
+    local LC_ALL=C
+    [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.emg$ ]]
+}
+if ! plain_emg_name "$EMG_NAME"; then
+    printf 'run        REFUSED: %s: the name of a replay file must be letters, digits, "_", "." and "-", end in .emg and not start with "-" or "."\n' "$EMG_GIVEN" >&2
+    exit 2
+fi
+if [ ! -f "$EMG_FILE" ] || [ ! -r "$EMG_FILE" ]; then
+    printf 'run        REFUSED: %s: no such replay file, or not readable\n' "$EMG_GIVEN" >&2
+    exit 2
+fi
+JOINS_FILE="${EMG_FILE%.emg}.joins"
+JOINS_NAME="${EMG_NAME%.emg}.joins"
+if [ ! -f "$JOINS_FILE" ] || [ ! -r "$JOINS_FILE" ]; then
+    printf 'run        REFUSED: %s: no readable joins file %s beside it (an empty one for a file without a splice)\n' "$EMG_GIVEN" "${EMG_GIVEN%.emg}.joins" >&2
+    exit 2
+fi
+
 qnx/check.sh guest-up || exit 1
 if guest "kill -0 \$(cat $PID_FILE 2>/dev/null) 2>/dev/null"; then
     echo "run        REFUSED: a launcher of an earlier run is still alive in the guest (pid in $PID_FILE); stop it with qnx/run.sh stop" >&2
@@ -123,7 +171,7 @@ copied=no
 for _ in $(seq 1 $COPY_TRIES); do
     if said="$(scp -q -P 2222 -i "$IMAGE_DIR/guest_key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl,cpu-load,rogue} data/sample/replay_p18.{emg,joins} \
+        build/qnx/{supervisor,hand-sim,emg-resmgr,classifier,launcher,faultctl,cpu-load,rogue} "$EMG_FILE" "$JOINS_FILE" \
         "root@127.0.0.1:$GUEST_DIR/" 2>&1)"; then
         copied=yes
         break
@@ -135,6 +183,7 @@ if [ $copied = no ]; then
     echo "run        FAILED: could not copy the programs to the guest ($COPY_TRIES tries, 1 s apart)" >&2
     exit 1
 fi
+echo "run        replay file $EMG_GIVEN"
 
 # Ctrl-C reaches every process of the terminal's foreground group. The pipeline is started
 # with SIGINT ignored, so ssh and the bridge live through it; this script alone takes the
@@ -146,7 +195,7 @@ printf -v FAULT '%q fault' "$ROOT/qnx/run.sh"
 mkdir -p host/sessions || exit 1
 RECORDING="host/sessions/$(date -u +%Y%m%dT%H%M%SZ).jsonl"
 trap '' INT
-guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.log -k launcher.children -b . -f replay_p18.emg -j replay_p18.joins -t 10.0.2.2:9200" | (
+guest "cd $GUEST_DIR && echo \$\$ > launcher.pid && exec ./launcher -s -l run.log -k launcher.children -b . -f $EMG_NAME -j $JOINS_NAME -t 10.0.2.2:9200" | (
     # The braces keep bash's own "Terminated" for the bridge off the terminal; the bridge's
     # stderr stays on it. Status 143: stopped by finish() below, nothing to say or do.
     { python3 host/bridge.py --launcher-lines - --restart-command "$RESTART" --fault-command "$FAULT" --record "$RECORDING" 2>&3; status=$?; } 3>&2 2>/dev/null

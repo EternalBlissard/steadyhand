@@ -10,16 +10,17 @@ type, what the type may do and why. In short:
 
 | type | program | started by | rules of its own |
 |---|---|---|---|
-| `default` (type 0) | everything untyped: the guest's services, ssh logins, the scenario runner, the fixtures, `faultctl` | — | what a process may do without a policy; may become `sh_launcher_t` |
+| `default` (type 0) | everything untyped: the guest's services, ssh logins, the scenario runner, the fixtures | — | what a process may do without a policy; may become `sh_launcher_t` or `sh_faultctl_t` |
 | `sh_launcher_t` | `launcher` | itself, at start | start the five types below; attach the name `steadyhand/launcher`; connect to the supervisor's channel and to emg-resmgr's; for the non-root classifier: start a process as user and group 2001 only, read the memory of a process of user 2001 only, give a file to another user (any user), send signals 0, 9 and 23 to a process of another user (any user) |
 | `sh_supervisor_t` | `supervisor` | launcher | attach the name `steadyhand-supervisor` |
 | `sh_handsim_t` | `hand-sim` | launcher | connect to the supervisor's channel; io-sock's ability `network/jailroot` (the telemetry socket) |
 | `sh_resmgr_t` | `emg-resmgr` | launcher | attach the path `/dev/emg`; connect to the supervisor's channel |
 | `sh_classifier_t` | `classifier` | launcher | connect to emg-resmgr's channel and to the supervisor's |
 | `sh_load_t` | `cpu-load` | launcher | none |
+| `sh_faultctl_t` | `faultctl` | itself, before it opens the launcher's name | connect to the launcher's channel, nothing else (`secpolmonitor -apun` named nothing more beside an accepted `faultctl noise 1`) |
 
-The type names are also in `launcher/lifecycle.cpp` (`typeFor`, `kLauncherType`, `kLoadType`),
-with a host test per name.
+The type names are also in `launcher/lifecycle.cpp` and `lifecycle.h` (`typeFor`, `kLauncherType`,
+`kLoadType`, `kFaultctlType`), with a host test per name.
 
 ## Who may send the devctls of `/dev/emg`
 
@@ -73,20 +74,47 @@ What had to change for it (QEMU guest, Dec 11):
 
 ## How the policy gets into the guest
 
-The image has no policy and no `secpolpush` (it was built without them; a rebuild is a later
-task). `make guest-up`, and so `make check`, `make run` and the measure targets, calls
+The image carries the policy and pushes it at boot (since Dec 14; images built before that had
+none). `qnx/build-image.sh` compiles the source with the SDP's `secpolcompile -m` and places
+the result in the boot image as `/proc/boot/secpol.bin` (the only place libsecpol reads type
+names from), with the SDP's `secpolpush` beside it. `mkqnximage`'s own `--policy` and `--secpol`
+stay at `none` and `no`: no generated types, no type for any system service. The compiled
+policy lives in the image work directory, never in the repository.
+
+At boot, one snippet of ours (`qnx/image/post_start.custom`) runs after the system's services
+and sshd are started and before the self-test: it starts the USB driver, runs `secpolpush`,
+and, only if that succeeded, makes the mark `/proc/boot/steadyhand-secpol.boot` and prints
+`---> steadyhand security policy pushed at boot` on the console. A guest started by hand
+(`qnx/run-guest.sh start`) therefore has the policy in force; `launch-types` and
+`policy-denied` pass in it with no push (seen Dec 14, QEMU guest).
+
+Why not earlier, and why the USB driver is there: pushed from the boot script before the
+services, the system did not come up (Dec 14: pci-server, the disk driver and the mounts
+failed, no `/system`, no ssh; the cause in the policy was not looked for). And `mkqnximage`
+starts `io-usb-otg` after our snippet, where the policy refuses it (`type default failed to
+attach to path /dev/usb/io-usb-otg: no rule`); so the snippet starts it first with the stock
+arguments, and the stock start that follows fails and changes nothing. The guest runs the same
+23 processes as before the rebuild.
+
+`make guest-up`, and so `make check`, `make run` and the measure targets, still calls
 `qnx/secpol-push.sh` once the guest answers:
 
-1. the host compiles the source with the SDP's `secpolcompile -m` into
+1. the host compiles the source with the same `secpolcompile -m` call into
    `build/secpol/steadyhand.bin` (never committed);
-2. if the guest's `/proc/boot/secpol.bin` and the mark of a completed push both have that
-   file's checksum, nothing is done: "policy already in force";
-3. otherwise the policy and the SDP's `secpolpush` are copied to the guest's `/tmp`, the policy
-   is linked to `/proc/boot/secpol.bin` (`ln -sP`; the only place libsecpol reads type names
-   from) and pushed; a new ssh login must then answer.
+2. if the guest's `/proc/boot/secpol.bin` has that file's checksum and so has the boot mark, or
+   the mark of a completed push, nothing is done: "policy already in force from boot", or
+   "already in force, pushed earlier";
+3. otherwise the source has changed since the image was built (or the image has no policy):
+   both marks are removed, the policy and the SDP's `secpolpush` are copied to the guest's
+   `/tmp`, the policy is linked over `/proc/boot/secpol.bin` (`ln -sP`) and pushed; a new ssh
+   login must then answer. The line says what it was pushed over. Seen Dec 14 with one unused
+   type added to the source: pushed over the boot policy, logins answered, `launch-types`
+   passed after the source was put back and pushed again. A change of comments alone compiles
+   to the same bytes and pushes nothing.
 
-A failed push makes `make guest-up` fail. The pushed policy, the link and the mark are gone at
-the next boot; `make guest-up` pushes again. `make scenarios` alone does not push.
+A failed push makes `make guest-up` fail. A pushed policy, its link and its mark are gone at
+the next boot: the guest then has its image's policy again, and `make guest-up` pushes the
+changed source again until the image is rebuilt. `make scenarios` alone does not push.
 
 ## What the launcher does
 
@@ -140,8 +168,21 @@ run the typed pipeline; the other scenarios start their fixtures untyped, as bef
 Every fault is asked for with `faultctl <word> <runId> [<classifier>]`, a client of the
 launcher's control name (`launcher/control.h`). The launcher checks the request against the
 supervisor's newest status and its own record, answers `accepted` or `rejected: <reason>`,
-and only then acts; the caller names no program, pid, signal, length or seed. The six fault
-names of the plan, and what stands for each:
+and only then acts; the caller names no program, pid, signal, length or seed.
+
+Who may ask (T5hf, Dec 14). `faultctl` takes the type `sh_faultctl_t` itself before it opens
+the name; with no policy in force or the type refused it prints one line, sends nothing and
+exits 3. The kernel lets an untyped root process connect to the launcher without a rule, so
+the launcher compares: the type id the kernel puts into the message against the id of
+`sh_faultctl_t`, which it looks up in the policy file once, at its start (not found: nothing
+started, exit 1). A well-formed request from any other type is answered `rejected: caller's
+type is not faultctl's` (reason 13) before any other rule, and nothing is done. Every request
+line of the launcher names `pid <n> type <id>`. Scenario `launch-kill-recover` checks this:
+the six `faultctl` calls carry the policy file's id for `sh_faultctl_t` (7 in the QEMU guest),
+and a kill request for the current classifier that the untyped runner sends itself is
+refused with type 0, the pipeline unchanged. A message of the wrong size is rejected first,
+whatever the type. Through ssh (`qnx/run.sh restart`, `fault`) the answers and exit statuses
+are as before (by hand, Dec 14). The six fault names of the plan, and what stands for each:
 
 | plan's name | `faultctl` word | launcher action (`control.h`) | what the launcher does | scenario of its own | in `launch-all-faults` |
 |---|---|---|---|---|---|
@@ -189,8 +230,20 @@ new policy rule: it already starts a process of that type and user id (the class
   hand-sim's type (the launcher's start line says so), and to the supervisor's, emg-resmgr's
   and the load's, is claimed from the policy table (no connect rule), not tested. No scenario
   tries anything as another type.
-- **Any untyped process may open the launcher's control name** and send requests, as before
-  the policy (`launcher/control.h`). `faultctl` is untyped (no type decided for it).
+- **The type for `faultctl` does not keep out root.** Any untyped process may still open the
+  launcher's control name (the kernel needs no rule for it); the launcher refuses its request
+  by comparing type ids, not the kernel. And `default` may take `sh_faultctl_t` the way
+  `faultctl` does, or simply start `faultctl`: an untyped root process (an ssh login, the
+  scenario runner, a fixture) can therefore still ask for faults and a restart. What the type
+  keeps out is the pipeline's own types and an untyped sender that does not take the type.
+  That the kernel refuses `sh_faultctl_t` the supervisor's channel, emg-resmgr's and
+  `/dev/emg` is claimed from the policy table (no rule), not tested; no fixture runs as that
+  type. The launcher looks the type id up once: a policy pushed while it runs that numbers
+  the types differently is not noticed. `faultctl` has no user id of its own (root).
+  Not run on a target, and for lack of time possibly never: `faultctl`'s exit 3 when no policy
+  is in force or the type is refused, and the launcher's exit 1 on a policy without the type
+  (two short branches each). The page's fault and restart buttons were not pressed after the
+  change; the two ssh routes they use (`qnx/run.sh restart`, `fault`) were tried by hand.
 - **The rogue request** starts a real process of the classifier's kind beside the pipeline. It
   is one more reader of `/dev/emg` for one hop, at the classifier's priority on the
   classifier's CPU; in `launch-all-faults` the mode did not change. It is not written to the
@@ -219,12 +272,19 @@ new policy rule: it already starts a process of that type and user id (the class
   between two root processes is not denied by types. `posix_spawn` cannot be taken from a type.
 - The rewind and the fault devctl of `/dev/emg` are refused by emg-resmgr's own comparison of
   type ids, not by the kernel. An untyped root process (the scenario runner, its fixtures,
-  `faultctl`, an ssh login) sends both. emg-resmgr looks the two type ids up once, at its
+  an ssh login) sends both. `faultctl` sends neither, and its type has no rule to connect to
+  emg-resmgr (from the table, not tested). emg-resmgr looks the two type ids up once, at its
   start: a policy pushed while it runs that numbers the types differently is not noticed.
   Of the refusals, the rewind refused to the classifier's type is a check in `make check`
   (`policy-denied`); the fault devctl's refusals and the other types' are shown by hand only.
-- The policy is pushed at run time, so a process started between boot and the push is untyped,
-  and a guest that was restarted by hand has no policy until `make guest-up`.
+- The policy is pushed at boot, but after the system's own services and sshd: those are
+  started without a policy in force (pushed before them, the system did not boot). They are
+  type `default` like every login and fixture; what differs for them is only that their start
+  was not subject to the policy. Everything started after the push, the pipeline included, is.
+  A guest restarted by hand has the policy its image was built with, which is the source's
+  only if the image was rebuilt after the last change; `make guest-up` compares and pushes.
+- The USB driver is started by our boot snippet because the stock start after the push is
+  refused; that refused start still happens at every boot. Nothing in the project uses USB.
 - The classifier's user id is shown to be set and to leave the pipeline working; what user
   2001 is refused is shown for a kill of hand-sim and for the 0700 file, nothing else.
   `iofunc/chown` and `signal` of the launcher's

@@ -881,12 +881,24 @@ void policyTypes() {
     expect(std::string(typeFor(Role::Classifier)) == "sh_classifier_t", "type: the classifier is started as sh_classifier_t");
     expect(std::string(kLauncherType) == "sh_launcher_t", "type: the launcher's own is sh_launcher_t");
     expect(std::string(kLoadType) == "sh_load_t", "type: the CPU load is started as sh_load_t");
+    expect(std::string(kFaultctlType) == "sh_faultctl_t", "type: faultctl's own is sh_faultctl_t");
     const std::vector<std::string> all = {typeFor(Role::Supervisor), typeFor(Role::HandSim), typeFor(Role::Resmgr),
-                                          typeFor(Role::Classifier), kLauncherType, kLoadType};
+                                          typeFor(Role::Classifier), kLauncherType, kLoadType, kFaultctlType};
     bool distinct = true;
     for (std::size_t i = 0; i < all.size(); ++i)
         for (std::size_t k = i + 1; k < all.size(); ++k) distinct = distinct && all[i] != all[k];
-    expect(distinct, "type: six programs, six different types");
+    expect(distinct, "type: seven programs, seven different types");
+    // Who may ask a control request: the caller's type id against faultctl's, nothing else.
+    namespace ctl = steadyhand::control;
+    expect(static_cast<int>(ctl::Reason::CallerNotFaultctl) == 13 &&
+               std::string(ctl::reasonText(ctl::Reason::CallerNotFaultctl)) == "caller's type is not faultctl's",
+           "control.h: reason 13 is caller's type is not faultctl's");
+    expect(callerVerdict(7, 7) == ctl::Reason::None, "caller: faultctl's type id goes on to the request's own rules");
+    expect(callerVerdict(0, 7) == ctl::Reason::CallerNotFaultctl, "caller: an untyped caller (type 0) is refused");
+    expect(callerVerdict(5, 7) == ctl::Reason::CallerNotFaultctl && callerVerdict(1, 7) == ctl::Reason::CallerNotFaultctl,
+           "caller: a pipeline type's id, the launcher's own included, is refused");
+    expect(callerVerdict(7, 0) == ctl::Reason::CallerNotFaultctl && callerVerdict(0xffffffffu, 7) == ctl::Reason::CallerNotFaultctl,
+           "caller: only the looked-up id counts, not a particular number");
 }
 
 // Only the classifier is started under a user id of its own; its two record files of an

@@ -188,9 +188,9 @@ build/qnx/launcher: launcher/main.cpp launcher/lifecycle.cpp launcher/lifecycle.
 	mkdir -p build/qnx
 	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ launcher/main.cpp launcher/lifecycle.cpp launcher/status_lines.cpp -lsecpol
 
-build/qnx/faultctl: faultctl/main.cpp launcher/control.h
+build/qnx/faultctl: faultctl/main.cpp launcher/control.h launcher/lifecycle.h
 	mkdir -p build/qnx
-	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp
+	$(QNX_CXX) $(QNX_CXXFLAGS) -o $@ faultctl/main.cpp -lsecpol
 
 build/qnx/cpu-load: load/main.cpp launcher/control.h
 	mkdir -p build/qnx
@@ -242,8 +242,10 @@ status:                                     ## branch, working tree, guest, last
 	@qnx/check.sh status
 
 # The demo: guest, launcher and bridge from one command (qnx/run.sh). This machine only.
-run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address
-	@qnx/run.sh start
+# EMG=<file.emg> names another replay file than data/sample/replay_p18.emg; its .joins file
+# lies beside it.
+run: qnx                                    ## pipeline in the guest, bridge here; prints the page's address (EMG=<file.emg>: another replay file)
+	@qnx/run.sh start $(EMG)
 
 # Timing distributions of the unloaded real pipeline (qnx/measure.sh, docs/qemu-timing.md):
 # restarts the guest, five valid runs of 120 s, report written anew under build/measure/baseline/.

@@ -85,6 +85,7 @@
 
 #include "../common/messages.h"
 #include "../launcher/control.h"
+#include "../launcher/lifecycle.h"
 #include "../common/params.h"
 #include "../common/sched.h"
 
@@ -2209,6 +2210,30 @@ void expectFaultctl(const std::vector<std::string>& args, const std::string& ans
 // Failed, a restart request starts run 2, a second one for run 1 is rejected; then a stop.
 std::string kernelTypeText(pid_t pid);   // below, with launch-types
 
+// The id the policy file in force gives a type name; -1: no policy file, or no such type.
+long policyTypeId(const char* typeName) {
+    secpol_file_t* policy = secpol_open(nullptr, 0);
+    if (policy == nullptr) return -1;
+    const std::uint32_t id = secpol_get_type_id(policy, typeName);
+    secpol_close(policy);
+    return id == SECPOL_INVALID_TYPE ? -1 : static_cast<long>(id);
+}
+
+// The lines of a file that contain `text`.
+std::vector<std::string> linesWith(const std::string& file, const std::string& text) {
+    std::vector<std::string> out;
+    FILE* f = fopen(file.c_str(), "r");
+    if (f == nullptr) return out;
+    char buf[1024];
+    while (fgets(buf, sizeof buf, f) != nullptr) {
+        std::string one = buf;
+        while (!one.empty() && (one.back() == '\n' || one.back() == '\r')) one.pop_back();
+        if (one.find(text) != std::string::npos) out.push_back(one);
+    }
+    fclose(f);
+    return out;
+}
+
 void launchKillRecover() {
     const std::string name = "launch-kill-recover";
     Launched l;
@@ -2228,17 +2253,24 @@ void launchKillRecover() {
         finishLauncher(l, SIGTERM, 3000);
         return;
     }
-    const bool limitSaid = waitForLine(log, "refused by the kernel to the classifier's and hand-sim's types; any untyped process may open it", 0, &line) > 0;
-    check(limitSaid && waitForLine(log, "SIGUSR1 is ignored", 0) > 0,
-          "the launcher's start lines say which types the kernel refuses the control name and that any untyped process may open it, and that SIGUSR1 is ignored",
-          limitSaid ? lineText(line) : "no such line");
+    // The ids the policy file gives faultctl's type and `default`; the launcher's lines name ids.
+    const long faultctlType = policyTypeId(launch::kFaultctlType);
+    const long defaultType = policyTypeId("default");
+    const std::string typed = " type " + num(faultctlType) + ": ";
+    const bool limitSaid = waitForLine(log, "refused by the kernel to the classifier's and hand-sim's types; answered only to a caller of type " +
+                                                std::string(launch::kFaultctlType) + " (id " + num(faultctlType) + ")", 0, &line) > 0;
+    check(faultctlType > 0 && defaultType == 0 && limitSaid && waitForLine(log, "SIGUSR1 is ignored", 0) > 0,
+          "the launcher's start lines say which types the kernel refuses the control name and that a request is answered only to faultctl's type, with the id the policy file gives it, and that SIGUSR1 is ignored",
+          (limitSaid ? lineText(line) : std::string("no such line")) + "; policy file: " + launch::kFaultctlType + " is id " + num(faultctlType) +
+              ", default is id " + num(defaultType));
 
     printf("scenario   -- 500 ms later: kill request for classifier 1 of run 1\n");
     sleepMs(500);
     expectFaultctl({"kill-classifier", "1", "1"}, "accepted", 0, "the launcher accepts the kill of classifier 1 in run 1");
     std::string askedLine, endedLine, leftLine, spawn2Line, auth2Line, active2Line;
     const long firstAsk = waitForLine(log, "request: kill-classifier run 1 classifier 1 from pid ", 1000, &askedLine, active1);
-    check(firstAsk > 0 && askedLine.find(": accepted") != std::string::npos, "the launcher's log has the request and its outcome",
+    check(firstAsk > 0 && askedLine.find(typed + "accepted") != std::string::npos,
+          "the launcher's log has the request, the caller's type id (faultctl's) and its outcome",
           firstAsk > 0 ? lineText(askedLine) : "no such line");
     const long ended = waitForLine(log, "classifier 1 pid " + num(clf1) + " ended (signal 9)", 1000, &endedLine, active1);
     check(ended > 0, "the launcher reports the end of classifier 1", ended > 0 ? lineText(endedLine) : "no such line");
@@ -2285,6 +2317,30 @@ void launchKillRecover() {
           "a message of the wrong size is rejected with a log line",
           malformed > 0 ? lineText(line) : "no such line; send returned " + num(sendRc));
 
+    // A request that is well formed and that the launcher would accept from faultctl (the same
+    // words kill classifier 2), sent by this untyped runner itself.
+    printf("scenario   -- a well-formed kill request for classifier 2 of run 1, sent by this untyped runner itself\n");
+    {
+        const int own = name_open(control::kLauncherName, 0);
+        const control::Request ask{control::kRequestType, static_cast<std::uint16_t>(control::Action::KillClassifier), 1, 2};
+        control::Reply answer{9, 9};
+        const long rc = own == -1 ? -1 : MsgSend(own, &ask, sizeof ask, &answer, sizeof answer);
+        const int rcErrno = errno;
+        if (own != -1) name_close(own);
+        const std::string answered = rc == -1 ? std::string("no answer: ") + strerror(rcErrno)
+                                     : answer.result == 1 ? std::string("accepted")
+                                     : std::string("rejected: ") + control::reasonText(static_cast<control::Reason>(answer.reason));
+        check(own != -1 && rc != -1 && answer.result == 0 && answer.reason == static_cast<std::uint16_t>(control::Reason::CallerNotFaultctl) &&
+                  answered == "rejected: caller's type is not faultctl's",
+              "the kernel lets this untyped runner connect and send; the launcher itself answers its well-formed request `rejected: caller's type is not faultctl's` (reason 13)",
+              answered);
+        const std::string wanted = "request: kill-classifier run 1 classifier 2 from pid " + num(static_cast<long>(getpid())) +
+                                   " type 0: rejected: caller's type is not faultctl's";
+        const long refusedAt = waitForLine(log, wanted, 1000, &line, malformed);
+        check(refusedAt > 0, "the launcher's log has that request with this runner's pid and type 0 and the refusal",
+              refusedAt > 0 ? lineText(line) : "no such line: " + wanted);
+    }
+
     sleepMs(300);
     const bool noneYet = waitForLine(log, "restart sent", 0) == -1 && waitForLine(log, "runId=2", 0) == -1;
     const bool clf2Gone = waitForLine(log, "classifier 2 pid " + num(clf2) + " ended", 0) > 0;
@@ -2318,6 +2374,22 @@ void launchKillRecover() {
     check(active3 > 0, "run 2 reaches ACTIVE with classifier 2", active3 > 0 ? lineText(active3Line) : "not ACTIVE in run 2");
     const int again = faultctl({"restart", "1"}, said);
     check(again == 1 && said.compare(0, 10, "rejected: ") == 0, "a second restart request for run 1 is rejected", said + ", exit " + num(again));
+    {
+        // Every request line so far: six faultctl calls reached the launcher (two more sent
+        // nothing: exit 2), and the runner's own two messages.
+        sleepMs(50);
+        const std::vector<std::string> asks = linesWith(log, "  request: ");
+        long fromFaultctl = 0, fromRunner = 0, other = 0;
+        for (const std::string& one : asks) {
+            if (one.find(" from pid ") == std::string::npos) ++other;
+            else if (one.find(typed) != std::string::npos) ++fromFaultctl;
+            else if (numberAfter(one, " from pid ") == static_cast<long>(getpid()) && one.find(" type 0") != std::string::npos) ++fromRunner;
+            else ++other;
+        }
+        check(fromFaultctl == 6 && fromRunner == 2 && other == 0,
+              "every request line names the caller's type: the six faultctl calls carry the id the policy file gives sh_faultctl_t, the runner's two messages type 0",
+              num(fromFaultctl) + " line(s) with type " + num(faultctlType) + ", " + num(fromRunner) + " of this runner with type 0, " + num(other) + " other");
+    }
     sleepMs(300);
 
     printf("scenario   -- SIGTERM to the launcher: stop request\n");
@@ -2342,7 +2414,7 @@ void launchKillRecover() {
     }
     check(restartsSent == 1 && firstRun2 > asked, "exactly one restart was sent in the whole log, and run 2 appears only after the request",
           num(restartsSent) + " sent; request on line " + num(asked) + ", first runId=2 on line " + num(firstRun2));
-    check(requests == 7, "seven request lines: six from faultctl, one malformed", num(requests) + " request line(s)");
+    check(requests == 8, "eight request lines: six from faultctl, one malformed and one refused for its caller's type, both of this runner", num(requests) + " request line(s)");
     check(spawns == 5, "five spawns in all: supervisor, hand-sim, emg-resmgr and two classifiers", num(spawns) + " spawn line(s)");
 
     // The supervisor's own lines: who it takes for its launcher, and whether it refused it.
@@ -5436,7 +5508,7 @@ void policyDenied() {
     const int coid = name_open(control::kLauncherName, 0);
     const int coidErr = errno;
     if (coid != -1) name_close(coid);
-    check(coid != -1, "control: the same connect by this untyped runner succeeds, so the name is there (nothing is sent)",
+    check(coid != -1, "control: the same connect by this untyped runner succeeds, so the name is there (nothing is sent); that is the kernel's answer to an untyped process, which needs no rule: the launcher answers a request only to faultctl's type (launch-kill-recover)",
           coid != -1 ? "name_open -> connected" : std::string("name_open -> -1 ") + strerror(coidErr));
 
     const std::string rewindLine = lineStarting(said, "rewind /dev/emg ");
